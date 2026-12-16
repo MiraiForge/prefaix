@@ -2,7 +2,7 @@
   "name": "@miraiforge/prefaix",
   "version": "0.0.0",
   "private": true,
-  "description": "PrefAIx — Forge-class : shell UX with a swappable AI agent backend (pi first)",
+  "description": "PrefAIx \u2014 Forge-class : shell UX with a swappable AI agent backend (pi first)",
   "license": "Apache-2.0",
   "type": "module",
   "bin": {
@@ -52,6 +52,7 @@
     "tsup": "8.5.1",
     "typescript": "6.0.3",
     "typescript-eslint": "8.70.1",
+    "vite": "8.3.7",
     "vitest": "5.0.1"
   },
   "repository": {
