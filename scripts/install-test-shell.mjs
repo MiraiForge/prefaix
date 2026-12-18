@@ -182,6 +182,17 @@ try {
         ),
       );
     }
+    // CMake 4.5 rejects fish's `install(SCRIPT CODE ...)`, which names no
+    // script. Use the CODE signature earlier CMake applied, as upstream fish
+    // did in 95dccbe55e; directory creation at install time is unchanged.
+    const installCmake = join(unpacked, "cmake/Install.cmake");
+    writeFileSync(
+      installCmake,
+      readFileSync(installCmake, "utf8").replaceAll(
+        "install(SCRIPT CODE ",
+        "install(CODE ",
+      ),
+    );
     const build = join(work, "build");
     run("cmake", [
       "-S",

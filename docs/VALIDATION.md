@@ -319,8 +319,9 @@ macOS also exercises `/bin/bash` 3.2's degraded `pfx` command. Version builds us
 checks pinned SHA-256 digests. They run natively on both OSes instead of placing
 old bash inside a Linux-only container. Compatibility adjustments for modern
 build tools are explicit in that script: CMake's reserved test-target name,
-a libc++ macro collision, and fish 4.0's existing portable pipe fallback on new
-Darwin SDKs. They do not change shell interception behavior.
+CMake 4.5's rejection of fish's file-less `install(SCRIPT CODE …)` (backported
+from upstream fish), a libc++ macro collision, and fish 4.0's existing portable
+pipe fallback on new Darwin SDKs. They do not change shell interception behavior.
 
 Example isolated installation and invocation:
 
