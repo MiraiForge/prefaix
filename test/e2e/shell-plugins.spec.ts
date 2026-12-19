@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { defaultConfig } from "../../src/core/config/schema.js";
 import { resolvePaths } from "../../src/core/paths.js";
+import { readLockPid } from "../../src/daemon/lock.js";
 import { initShell } from "../../src/shells/plugins/index.js";
 import { ShellSession, TEST_SHELLS, type ShellKind } from "./harness.js";
 
@@ -90,10 +91,12 @@ async function session(
 afterEach(async () => {
   for (const s of open.splice(0)) await s.close();
   for (const h of homes.splice(0)) {
-    const lock = join(h, "run/prefaix/daemon.lock");
-    if (existsSync(lock)) {
+    // readLockPid rejects an empty or partly written lock: Number("") is 0,
+    // and signalling pid 0 would hit this whole process group.
+    const pid = await readLockPid(join(h, "run/prefaix/daemon.lock"));
+    if (pid !== undefined) {
       try {
-        process.kill(Number(readFileSync(lock, "utf8").trim()), "SIGTERM");
+        process.kill(pid, "SIGTERM");
       } catch {
         /* already stopped */
       }
@@ -571,9 +574,8 @@ for (const shell of TEST_SHELLS)
       const row = s.promptRow();
       s.sendLine(": survive failure");
       await s.waitFor("Streaming a long answer", { timeoutMs: 15000 });
-      const pid = Number(
-        readFileSync(join(home, "run/prefaix/daemon.lock"), "utf8").trim(),
-      );
+      const pid = await readLockPid(join(home, "run/prefaix/daemon.lock"));
+      if (pid === undefined) throw new Error("daemon lock holds no pid");
       process.kill(pid, "SIGKILL");
       await s.waitForPrompt({ afterRow: row, timeoutMs: 15000 });
       const next = s.promptRow();
