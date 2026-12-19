@@ -2,7 +2,6 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import {
   cpSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -15,6 +14,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { readLockPid } from "../../src/daemon/lock.js";
 
 const source = fileURLToPath(new URL("../../dist/", import.meta.url));
 const node = process.execPath.includes("bun") ? "node" : process.execPath;
@@ -197,11 +197,18 @@ it.each(["foreground", "autospawn"] as const)(
       );
       expect(text).toContain("Hello from the fake backend");
     }
+    // The daemon creates its lock before writing the pid into it, so wait for
+    // a pid, not for the file. An empty read used to become pid 0, and the
+    // SIGTERM in afterEach then hit this whole process group, runner included.
     const lock = join(installed, "run/prefaix/daemon.lock");
     const deadline = Date.now() + 10_000;
-    while (!existsSync(lock) && Date.now() < deadline) await delay(10);
-    daemonPid = Number(readFileSync(lock, "utf8"));
-    expect(daemonPid).toBeGreaterThan(0);
+    let pid = await readLockPid(lock);
+    while (pid === undefined && Date.now() < deadline) {
+      await delay(10);
+      pid = await readLockPid(lock);
+    }
+    expect(pid).toBeGreaterThan(0);
+    daemonPid = pid;
     if (foreground !== undefined) expect(daemonPid).toBe(foreground.pid);
     const command = execFileSync(
       "ps",
