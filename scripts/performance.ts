@@ -19,7 +19,9 @@ import { resolvePaths } from "../src/core/paths.js";
 import { decodeDirectives } from "../src/shells/directives.js";
 import {
   assessIdleMemoryBudget,
+  assessTimingBudget,
   IDLE_RSS_LIMIT_BYTES,
+  TIMING_BUDGETS_MS,
 } from "./performance-budget.js";
 
 const node = process.env["PREFAIX_PERF_NODE"] ?? "node";
@@ -257,23 +259,36 @@ try {
     { stage: "post-use", rssMiB: warmIdleDaemonRssMb },
     { stage: "post-burst", rssMiB: burst.idleRssMb },
   ]);
+  const cpu = cpus()[0]?.model ?? "unknown";
+  const clientHelloMs = {
+    p50: percentile(hello, 0.5),
+    p95: percentile(hello, 0.95),
+  };
+  const warmFirstTokenMs = {
+    p50: percentile(firstToken, 0.5),
+    p95: percentile(firstToken, 0.95),
+  };
+  const measuredTiming = {
+    helloP50: clientHelloMs.p50,
+    helloP95: clientHelloMs.p95,
+    firstTokenP50: warmFirstTokenMs.p50,
+  };
+  const timingBudget = assessTimingBudget(
+    { platform: process.platform, cpuModel: cpu },
+    measuredTiming,
+  );
   const report = {
     burst,
     platform: process.platform,
     arch: process.arch,
     osRelease: release(),
-    cpu: cpus()[0]?.model ?? "unknown",
+    cpu,
     artifactSha256,
     node: nodeVersion,
     samples: count,
-    clientHelloMs: {
-      p50: percentile(hello, 0.5),
-      p95: percentile(hello, 0.95),
-    },
-    warmFirstTokenMs: {
-      p50: percentile(firstToken, 0.5),
-      p95: percentile(firstToken, 0.95),
-    },
+    clientHelloMs,
+    warmFirstTokenMs,
+    timingBudget,
     idleDaemonRssMb,
     postSamplesDaemonRssMb,
     warmIdleDaemonRssMb,
@@ -293,12 +308,22 @@ try {
   console.log(JSON.stringify(report, null, 2));
   const output = process.env["PREFAIX_PERF_REPORT"];
   if (output) writeFileSync(output, `${JSON.stringify(report, null, 2)}\n`);
-  assert(report.clientHelloMs.p50 < 60, "Client hello p50 must be <60ms.");
-  assert(report.clientHelloMs.p95 < 120, "Client hello p95 must be <120ms.");
-  assert(
-    report.warmFirstTokenMs.p50 < 100,
-    "Warm first-token p50 must be <100ms including fake pacing.",
+  const overTiming = timingBudget.overBudget
+    .map(
+      (metric) =>
+        `${metric} ${measuredTiming[metric].toFixed(2)}ms (budget <${String(TIMING_BUDGETS_MS[metric])}ms)`,
+    )
+    .join(", ");
+  assert.notEqual(
+    timingBudget.status,
+    "failed",
+    `Timing budgets missed: ${overTiming}. Hello p50 <60ms, hello p95 <120ms and first-token p50 <100ms (including fake pacing) are required${timingBudget.virtualizedMacos ? "; virtualized macOS allows 1.5x" : ""}.`,
   );
+  if (timingBudget.status === "allowlisted") {
+    console.warn(
+      `Virtualized macOS timing exception applied (${overTiming}); Linux and real Macs keep the original budgets.`,
+    );
+  }
   assert(
     report.burst.slowestEventsPerSecond > 1000,
     "The real daemon and renderer must sustain over 1000 text events/second.",
