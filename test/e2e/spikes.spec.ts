@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { defaultConfig } from "../../src/core/config/schema.js";
 import { resolvePaths } from "../../src/core/paths.js";
+import { readLockPid } from "../../src/daemon/lock.js";
 import { initShell } from "../../src/shells/plugins/index.js";
 import { ShellSession, TEST_SHELLS, type ShellKind } from "./harness.js";
 
@@ -74,10 +75,12 @@ async function fixture(
 afterEach(async () => {
   for (const s of sessions.splice(0)) await s.close();
   for (const home of homes.splice(0)) {
-    const lock = join(home, "run/prefaix/daemon.lock");
-    if (existsSync(lock)) {
+    // readLockPid rejects an empty or partly written lock: Number("") is 0,
+    // and signalling pid 0 would hit this whole process group.
+    const pid = await readLockPid(join(home, "run/prefaix/daemon.lock"));
+    if (pid !== undefined) {
       try {
-        process.kill(Number(readFileSync(lock, "utf8").trim()), "SIGTERM");
+        process.kill(pid, "SIGTERM");
       } catch {
         /* stopped */
       }
