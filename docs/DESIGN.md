@@ -858,6 +858,15 @@ allowlisted its idle-RSS overrun. Reports retain all measurements and mark an
 overrun as `idleMemoryBudget.status = "allowlisted"`, rather than a measured
 pass. Timing, throughput, valid RSS measurements, and other Node majors retain
 their gates. The burst also validates throughput and exact rendered output.
+
+GitHub's hosted macOS runners are virtualized M1 machines (their CPU reads
+`Apple M1 (Virtual)`). A bare Node process that only spawns and connects a socket
+has measured over 60 ms on them by itself, so a timing overrun on virtualized
+macOS is allowlisted up to 1.5× each timing budget: hello p50 < 90 ms, p95 < 180
+ms, and first-token p50 < 150 ms. Allan approved this headroom on 2026-12-20.
+Reports keep every timing and mark such a run `timingBudget.status =
+"allowlisted"`, rather than a pass. Linux and real Macs keep the budgets in the
+table, which remain the M3-12 target.
 The daemon uses interpreter mode and a small young generation to avoid
 retaining JIT code; clients and pi children keep their normal runtimes.
 See [VALIDATION.md](VALIDATION.md) for the exact method, measured results,
