@@ -655,9 +655,11 @@ describe("pi transport close with a default grace period", () => {
   it("uses the default SIGTERM grace when none is configured", async () => {
     const rpc = new PiRpc({
       bin: process.execPath,
+      // The handshake proves the signal handler is installed before close. A
+      // child still starting when SIGTERM arrives dies with the signal, not 143.
       args: [
         "-e",
-        'process.stdin.resume(); setInterval(() => {}, 1000); process.on("SIGTERM", () => process.exit(143));',
+        'setInterval(() => {}, 1000); process.on("SIGTERM", () => process.exit(143)); process.stdin.on("data", () => console.log(JSON.stringify({id:"r1",type:"response",command:"get_state",success:true,data:{}})));',
       ],
       cwd: ROOT,
       env: {},
@@ -665,7 +667,7 @@ describe("pi transport close with a default grace period", () => {
       // which the child satisfies immediately by dying on the signal.
       termGraceMs: 100,
     });
-    rpc.spawn();
+    await rpc.waitReady();
     await expect(rpc.close()).resolves.toMatchObject({
       escalatedTo: "SIGTERM",
       exit: { code: 143 },
