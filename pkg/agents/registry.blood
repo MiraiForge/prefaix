@@ -1,0 +1,516 @@
+namespace prefaix.agents
+
+pub struct Registry {
+    pub backend: prefaix.core.BackendId
+    pub pi_config: prefaix.core.PiConfig
+    pub runtime_dir: str
+    pub fake_scenario: str
+    pub fake_proposal: Option<str>
+    pub next_handle: u64
+    pub fake_sessions: Map<u64, FakeSession>
+    pub pi_handles: Map<u64, u64>
+    pub pi_slots: Vec<Option<PiSession>>
+    pub ulid_gen: prefaix.core.UlidGen
+}
+
+pub fn Registry.from_config(
+    config: prefaix.core.PrefaixConfig,
+    runtime_dir: str,
+    env: Map<str, str>,
+) -> Registry {
+    let scenario = match env.get_view("PREFAIX_FAKE_SCENARIO") {
+        .Some(v) => v.to_owned()
+        .None => DEFAULT_SCENARIO
+    }
+    let proposal: Option<str> = if scenario == DEFAULT_SCENARIO {
+        match env.get_view("PREFAIX_FAKE_PROPOSAL") {
+            .Some(v) => .Some(v.to_owned())
+            .None => .Some("printf '%s\\n' 'fake suggestion'")
+        }
+    } else {
+        .None
+    }
+    Registry {
+        backend: config.agent.backend,
+        pi_config: config.agent.pi.clone(),
+        runtime_dir: runtime_dir.clone(),
+        fake_scenario: scenario,
+        fake_proposal: proposal,
+        next_handle: 0,
+        fake_sessions: Map.new(),
+        pi_handles: Map.new(),
+        pi_slots: Vec.new_linear<Option<PiSession>>(),
+        ulid_gen: prefaix.core.UlidGen.new(),
+    }
+}
+
+priv fn take_pi_slot(mut r: Registry, id: u64) -> Option<PiSession> {
+    let .Some(idx) = r.pi_handles.get_view(id) else { return .None }
+    let none_val: Option<PiSession> = .None
+    std.mem.replace(mut r.pi_slots[idx], move none_val)
+}
+
+priv fn put_pi_slot(mut r: Registry, id: u64, move s: PiSession) needs { std.sys.Process } {
+    if r.pi_handles.get_view(id) is .Some(idx) {
+        let old = std.mem.replace(mut r.pi_slots[idx], .Some(move s))
+        match move old {
+            .Some(prev) => prev.dispose()
+            .None => ()
+        }
+        return
+    }
+    s.dispose()
+}
+
+pub fn Registry.dispose(move r: Registry) needs { std.sys.Process } {
+    r.pi_slots.drain_with { move opt =>
+        match move opt {
+            .Some(s) => s.dispose()
+            .None => ()
+        }
+    }
+}
+
+pub fn Registry.backend_id(r: Registry) -> str {
+    r.backend.as_str()
+}
+
+pub fn Registry.capabilities(r: Registry) -> prefaix.core.Capabilities {
+    match r.backend {
+        .Fake => fake_capabilities()
+        .Pi => pi_capabilities()
+    }
+}
+
+pub fn Registry.probe(r: Registry) -> prefaix.core.ProbeResult needs { std.sys.Process } {
+    match r.backend {
+        .Fake => {
+            if !is_scenario_name(r.fake_scenario) {
+                prefaix.core.ProbeResult {
+                    installed: true,
+                    usable: false,
+                    problem: .Some("unknown fake scenario \"${r.fake_scenario}\""),
+                    hint: .Some("Set PREFAIX_FAKE_SCENARIO to one of: ${scenario_names_str()}"),
+                }
+            } else {
+                prefaix.core.ProbeResult {
+                    installed: true,
+                    usable: true,
+                    version: .Some("fake/${r.fake_scenario}"),
+                }
+            }
+        }
+        .Pi => probe_pi(r.pi_config.bin)
+    }
+}
+
+pub fn Registry.open(
+    mut r: Registry,
+    options: prefaix.core.OpenOptions,
+    now_ms: u64,
+    rand_bytes: [u8; 10],
+) -> prefaix.core.SessionHandle needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
+    r.next_handle += 1
+    let id = r.next_handle
+    match r.backend {
+        .Fake => {
+            let _ = scenario_steps(r.fake_scenario)?
+            let sid = match options.resume {
+                .Some(nr) => match nr.session_id {
+                    .Some(existing) => existing.clone()
+                    .None => {
+                        let u = r.ulid_gen.next(now_ms, rand_bytes)?
+                        "pfx-$u"
+                    }
+                }
+                .None => {
+                    let u = r.ulid_gen.next(now_ms, rand_bytes)?
+                    "pfx-$u"
+                }
+            }
+            let s = FakeSession.new(sid, options, r.fake_scenario, r.fake_proposal)
+            r.fake_sessions.insert(id, move s)
+        }
+        .Pi => {
+            let s = PiSession.open(r.pi_config, r.runtime_dir, options)?
+            let idx = r.pi_slots.len_linear()
+            r.pi_slots.push_linear(.Some(move s))
+            r.pi_handles.insert(id, idx)
+        }
+    }
+    prefaix.core.SessionHandle { id }
+}
+
+pub fn Registry.is_alive(mut r: Registry, h: prefaix.core.SessionHandle) -> bool needs { std.sys.Process } {
+    if r.fake_sessions.get_view(h.id) is .Some(s) {
+        return !s.closed
+    }
+    match take_pi_slot(mut r, h.id) {
+        .Some(s) => {
+            let alive = s.is_alive()
+            put_pi_slot(mut r, h.id, move s)
+            return alive
+        }
+        .None => ()
+    }
+    false
+}
+
+pub fn Registry.native_ref(r: Registry, h: prefaix.core.SessionHandle) -> prefaix.core.NativeRef {
+    if r.fake_sessions.get_view(h.id) is .Some(s) {
+        return prefaix.core.NativeRef { session_id: .Some(s.session_id.clone()) }
+    }
+    if r.pi_handles.get_view(h.id) is .Some(idx) {
+        let slots = r.pi_slots.view_linear()
+        if idx < slots.len() {
+            if slots[idx] is .Some(s) {
+                return s.native.clone()
+            }
+        }
+    }
+    prefaix.core.NativeRef {}
+}
+
+pub fn Registry.start_prompt(
+    mut r: Registry,
+    h: prefaix.core.SessionHandle,
+    input: prefaix.core.PromptInput,
+) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    if r.fake_sessions.remove(h.id) is .Some(s) {
+        let res = try s.start_prompt(input)
+        r.fake_sessions.insert(h.id, move s)
+        if res is .Err(e) { fail e }
+        return
+    }
+    match take_pi_slot(mut r, h.id) {
+        .Some(s) => {
+            let res = try s.start_prompt(input)
+            put_pi_slot(mut r, h.id, move s)
+            if res is .Err(e) { fail e }
+            return
+        }
+        .None => ()
+    }
+    fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
+}
+
+pub fn Registry.poll_events(
+    mut r: Registry,
+    h: prefaix.core.SessionHandle,
+    timeout_ms: u64,
+    now_ms: u64,
+) -> Vec<prefaix.core.AgentEvent> needs { std.sys.Process } {
+    if r.fake_sessions.remove(h.id) is .Some(s) {
+        let evs = s.poll_events()
+        r.fake_sessions.insert(h.id, move s)
+        return evs
+    }
+    match take_pi_slot(mut r, h.id) {
+        .Some(s) => {
+            let evs = s.poll_events(timeout_ms, now_ms)
+            put_pi_slot(mut r, h.id, move s)
+            return evs
+        }
+        .None => ()
+    }
+    []
+}
+
+pub fn Registry.abort(mut r: Registry, h: prefaix.core.SessionHandle) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    if r.fake_sessions.remove(h.id) is .Some(s) {
+        s.abort()
+        r.fake_sessions.insert(h.id, move s)
+        return
+    }
+    match take_pi_slot(mut r, h.id) {
+        .Some(s) => {
+            let res = try s.abort()
+            put_pi_slot(mut r, h.id, move s)
+            if res is .Err(e) { fail e }
+        }
+        .None => ()
+    }
+}
+
+pub fn Registry.respond_ui(
+    mut r: Registry,
+    h: prefaix.core.SessionHandle,
+    request_id: str,
+    resp: prefaix.core.UiResponse,
+) needs { std.sys.Process } {
+    if r.fake_sessions.remove(h.id) is .Some(s) {
+        s.respond_ui(request_id, resp)
+        r.fake_sessions.insert(h.id, move s)
+        return
+    }
+    match take_pi_slot(mut r, h.id) {
+        .Some(s) => {
+            s.respond_ui(request_id, resp)
+            put_pi_slot(mut r, h.id, move s)
+        }
+        .None => ()
+    }
+}
+
+pub fn Registry.state(r: Registry, h: prefaix.core.SessionHandle) -> prefaix.core.AgentState fails { prefaix.core.PrefaixError } {
+    if r.fake_sessions.get_view(h.id) is .Some(s) {
+        return s.state()
+    }
+    if r.pi_handles.get_view(h.id) is .Some(idx) {
+        let slots = r.pi_slots.view_linear()
+        if idx < slots.len() {
+            if slots[idx] is .Some(s) {
+                return s.state()
+            }
+        }
+    }
+    fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
+}
+
+pub fn Registry.list_models(mut r: Registry, h: prefaix.core.SessionHandle) -> Vec<prefaix.core.ModelInfo> needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    if r.fake_sessions.contains(h.id) {
+        return fake_models()
+    }
+    match take_pi_slot(mut r, h.id) {
+        .Some(s) => {
+            let res = try s.list_models()
+            put_pi_slot(mut r, h.id, move s)
+            return match res {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+        }
+        .None => ()
+    }
+    fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
+}
+
+pub fn Registry.set_model(mut r: Registry, h: prefaix.core.SessionHandle, model: prefaix.core.ModelRef) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    if r.fake_sessions.remove(h.id) is .Some(s) {
+        let res = try s.set_model(model)
+        r.fake_sessions.insert(h.id, move s)
+        if res is .Err(e) { fail e }
+        return
+    }
+    match take_pi_slot(mut r, h.id) {
+        .Some(s) => {
+            let res = try s.set_model(model)
+            put_pi_slot(mut r, h.id, move s)
+            if res is .Err(e) { fail e }
+            return
+        }
+        .None => ()
+    }
+    fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
+}
+
+pub fn Registry.list_thinking_levels(r: Registry, _h: prefaix.core.SessionHandle) -> Vec<str> {
+    match r.backend {
+        .Fake => fake_thinking_levels()
+        .Pi => ["off", "minimal", "low", "medium", "high", "xhigh"]
+    }
+}
+
+pub fn Registry.set_thinking(mut r: Registry, h: prefaix.core.SessionHandle, level: str) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    if r.fake_sessions.remove(h.id) is .Some(s) {
+        let res = try s.set_thinking(level)
+        r.fake_sessions.insert(h.id, move s)
+        if res is .Err(e) { fail e }
+        return
+    }
+    match take_pi_slot(mut r, h.id) {
+        .Some(s) => {
+            let res = try s.set_thinking(level)
+            put_pi_slot(mut r, h.id, move s)
+            if res is .Err(e) { fail e }
+            return
+        }
+        .None => ()
+    }
+    fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
+}
+
+pub fn Registry.list_commands(mut r: Registry, h: prefaix.core.SessionHandle) -> Vec<prefaix.core.AgentCommand> needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    if r.fake_sessions.contains(h.id) {
+        return fake_commands()
+    }
+    match take_pi_slot(mut r, h.id) {
+        .Some(s) => {
+            let res = try s.list_commands()
+            put_pi_slot(mut r, h.id, move s)
+            return match res {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+        }
+        .None => ()
+    }
+    fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
+}
+
+pub fn Registry.compact(mut r: Registry, h: prefaix.core.SessionHandle, focus: Option<str>) -> prefaix.core.CompactResult fails { prefaix.core.PrefaixError } {
+    if r.fake_sessions.remove(h.id) is .Some(s) {
+        let res = s.compact(focus)
+        r.fake_sessions.insert(h.id, move s)
+        return res
+    }
+    if r.pi_handles.contains(h.id) {
+        fail prefaix.core.unsupported("pi", "compact")
+    }
+    fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
+}
+
+pub fn Registry.last_assistant_text(r: Registry, h: prefaix.core.SessionHandle) -> Option<str> {
+    if r.fake_sessions.get_view(h.id) is .Some(s) {
+        return s.last_assistant_text()
+    }
+    if r.pi_handles.get_view(h.id) is .Some(idx) {
+        let slots = r.pi_slots.view_linear()
+        if idx < slots.len() {
+            if slots[idx] is .Some(s) {
+                return s.last_text.clone()
+            }
+        }
+    }
+    .None
+}
+
+pub fn Registry.set_persona(mut r: Registry, h: prefaix.core.SessionHandle, persona: Option<prefaix.core.PersonaSpec>) fails { prefaix.core.PrefaixError } {
+    if r.fake_sessions.remove(h.id) is .Some(s) {
+        s.persona = persona.clone()
+        r.fake_sessions.insert(h.id, move s)
+        return
+    }
+    if r.pi_handles.contains(h.id) {
+        return
+    }
+    fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
+}
+
+pub fn Registry.rename(mut r: Registry, h: prefaix.core.SessionHandle, title: str) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    if r.fake_sessions.remove(h.id) is .Some(s) {
+        s.title = title.clone()
+        r.fake_sessions.insert(h.id, move s)
+        return
+    }
+    match take_pi_slot(mut r, h.id) {
+        .Some(s) => {
+            let res = try s.rename(title)
+            put_pi_slot(mut r, h.id, move s)
+            if res is .Err(e) { fail e }
+            return
+        }
+        .None => ()
+    }
+    fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
+}
+
+pub fn Registry.close(mut r: Registry, h: prefaix.core.SessionHandle) needs { std.sys.Process } {
+    if r.fake_sessions.remove(h.id) is .Some(s) {
+        s.close()
+        return
+    }
+    match take_pi_slot(mut r, h.id) {
+        .Some(s) => {
+            let _ = r.pi_handles.remove(h.id)
+            s.dispose()
+        }
+        .None => ()
+    }
+}
+
+priv fn release_registry_store(move store: std.sync.Shared<std.sync.Mutex<Registry>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move store) { move reg => reg.dispose() }
+}
+
+pub layer Registry.Layer(move reg: Registry): prefaix.core.AgentDriver needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let store: std.sync.Shared<std.sync.Mutex<Registry>> = std.sync.Shared.new_mutex(move reg)
+    defer release_registry_store(move store)
+
+    fn backend_id() -> str {
+        store.with_mutex { r => r.backend_id() }
+    }
+
+    fn capabilities() -> prefaix.core.Capabilities {
+        store.with_mutex { r => r.capabilities() }
+    }
+
+    fn probe() -> prefaix.core.ProbeResult {
+        store.with_mutex { r => r.probe() }
+    }
+
+    fn open(opts: prefaix.core.OpenOptions) -> prefaix.core.SessionHandle fails { prefaix.core.PrefaixError } {
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        let rb: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        store.with_mutex { mut r => r.open(opts, now_ms, rb)? }
+    }
+
+    fn is_alive(h: prefaix.core.SessionHandle) -> bool {
+        store.with_mutex { mut r => r.is_alive(h) }
+    }
+
+    fn native_ref(h: prefaix.core.SessionHandle) -> prefaix.core.NativeRef {
+        store.with_mutex { r => r.native_ref(h) }
+    }
+
+    fn start_prompt(h: prefaix.core.SessionHandle, input: prefaix.core.PromptInput) fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut r => r.start_prompt(h, input)? }
+    }
+
+    fn poll_events(h: prefaix.core.SessionHandle, timeout_ms: u64) -> Vec<prefaix.core.AgentEvent> fails { prefaix.core.PrefaixError } {
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        store.with_mutex { mut r => r.poll_events(h, timeout_ms, now_ms) }
+    }
+
+    fn abort(h: prefaix.core.SessionHandle) fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut r => r.abort(h)? }
+    }
+
+    fn respond_ui(h: prefaix.core.SessionHandle, request_id: str, response: prefaix.core.UiResponse) {
+        store.with_mutex { mut r => r.respond_ui(h, request_id, response) }
+    }
+
+    fn state(h: prefaix.core.SessionHandle) -> prefaix.core.AgentState fails { prefaix.core.PrefaixError } {
+        store.with_mutex { r => r.state(h)? }
+    }
+
+    fn list_models(h: prefaix.core.SessionHandle) -> Vec<prefaix.core.ModelInfo> fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut r => r.list_models(h)? }
+    }
+
+    fn set_model(h: prefaix.core.SessionHandle, model: prefaix.core.ModelRef) fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut r => r.set_model(h, model)? }
+    }
+
+    fn list_thinking_levels(h: prefaix.core.SessionHandle) -> Vec<str> fails { prefaix.core.PrefaixError } {
+        store.with_mutex { r => r.list_thinking_levels(h) }
+    }
+
+    fn set_thinking(h: prefaix.core.SessionHandle, level: str) fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut r => r.set_thinking(h, level)? }
+    }
+
+    fn list_commands(h: prefaix.core.SessionHandle) -> Vec<prefaix.core.AgentCommand> fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut r => r.list_commands(h)? }
+    }
+
+    fn compact(h: prefaix.core.SessionHandle, focus: Option<str>) -> prefaix.core.CompactResult fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut r => r.compact(h, focus)? }
+    }
+
+    fn last_assistant_text(h: prefaix.core.SessionHandle) -> Option<str> fails { prefaix.core.PrefaixError } {
+        store.with_mutex { r => r.last_assistant_text(h) }
+    }
+
+    fn set_persona(h: prefaix.core.SessionHandle, persona: Option<prefaix.core.PersonaSpec>) fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut r => r.set_persona(h, persona)? }
+    }
+
+    fn rename(h: prefaix.core.SessionHandle, title: str) fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut r => r.rename(h, title)? }
+    }
+
+    fn close(h: prefaix.core.SessionHandle) {
+        store.with_mutex { mut r => r.close(h) }
+    }
+}

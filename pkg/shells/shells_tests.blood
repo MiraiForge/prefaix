@@ -1,0 +1,63 @@
+namespace prefaix.shells
+
+test "grammar classifies prompts, commands, agent commands, and passthroughs" {
+    let opts = GrammarOptions {}
+    assert parse_line("ls -la", opts) is .Pass { .. }
+    assert parse_line(":", opts) is .Pass { .. }
+    assert parse_line(": >file", opts) is .Pass { .. }
+    assert parse_line(r": ${X:=1}", opts) is .Pass { .. }
+    assert parse_line(" : leading space", opts) is .Pass { .. }
+    assert parse_line("\\: escaped", opts) is .Pass { .. }
+
+    let p = parse_line(": explain this repo", opts)
+    assert p == .Prompt { text: "explain this repo", new_conversation: false, persona: .None }
+
+    let c = parse_line(":model gemini", opts)
+    assert c is .Command { name: "model", args: "gemini", known: true, .. }
+
+    let a = parse_line(":/skill:review src/", opts)
+    assert a == .Agent { name: "skill:review", args: "src/" }
+
+    let u = parse_line(":modle gemini", opts)
+    assert u is .Command { name: "modle", known: false, .. }
+    let sugs = suggestions("modle", command_names())
+    assert sugs.len() >= 1 && sugs[0] == "model"
+
+    let ask = parse_line(":ask what is this?", opts)
+    assert ask == .Prompt { text: "what is this?", new_conversation: false, persona: .Some("ask") }
+}
+
+test "directives encode, decode, reject NUL, and ignore unknown keys" {
+    let d = Directives {
+        nonce: "n-1",
+        conversation: .Some("c_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+        status: .Some("pfx"),
+        buffer: .Some("git status"),
+        cursor: .Some(3),
+    }
+    let encoded = encode_directives(d)?
+    let decoded = decode_directives(encoded.view_of())
+    assert decoded == .Some(d)
+    assert nonce_matches(decoded, "n-1")
+    assert !nonce_matches(decoded, "wrong")
+    assert buffer_action(decoded) == .Edit
+
+    let run_d = Directives { nonce: "n-2" }
+    assert buffer_action(.Some(run_d)) == .Run
+
+    let bad = Directives { nonce: "n-3", buffer: .Some("a\0b") }
+    assert (try encode_directives(bad)).is_err()
+}
+
+test "init_shell generates zsh, fish, and bash scripts" {
+    let cfg = prefaix.core.default_config()
+    let paths = prefaix.core.resolve_paths(Map.new(), "/home/alice", 1000, .Linux)?
+    let z = init_shell(.Zsh, cfg, paths)?
+    assert z.contains("__prefaix_runtime='/home/alice/.local/state/prefaix/run'")
+    assert z.contains("prefaix-accept-line")
+    let f = init_shell(.Fish, cfg, paths)?
+    assert f.contains("set -g __prefaix_runtime")
+    assert f.contains("__prefaix_accept_line")
+    let b = init_shell(.Bash, cfg, paths)?
+    assert b.contains("__prefaix_dispatch")
+}

@@ -1,0 +1,82 @@
+namespace prefaix.daemon
+
+@derive(Eq, Show)
+pub struct LockHandle {
+    pub path: str
+    pub pid: u32
+}
+
+pub fn process_is_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    match try std.sys.Process.kill(pid.to_u64(), 0) {
+        .Ok(_) => true
+        .Err(e) => e.code == std.os.EPERM
+    }
+}
+
+pub fn read_lock_pid(path: str) -> Option<u32> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = text_opt else { return .None }
+    let trimmed = raw.trim()
+    let parsed: Option<u64> = try std.num.parse_u64(trimmed)
+    match parsed {
+        .Some(v) if v > 0 && v <= 4_294_967_295 => .Some(v.to_u32())
+        _ => .None
+    }
+}
+
+pub fn lock_is_stale(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    match read_lock_pid(path) {
+        .Some(pid) => !process_is_alive(pid)
+        .None => true
+    }
+}
+
+pub fn try_lock(path: str) -> LockHandle needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let my_pid = std.sys.Process.pid()
+    try_lock_with_pid(path, my_pid)?
+}
+
+pub fn try_lock_with_pid(path: str, pid: u32) -> LockHandle needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
+    for _ in 0..2u64 {
+        let open_res = try std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)
+        match move open_res {
+            .Ok(fd) => {
+                let body = "$pid\n"
+                let w_res = try std.sys.Fs.write_all(fd, body)
+                std.sys.Fs.close_quiet(move fd)
+                if w_res is .Err(e) {
+                    let _ = (try std.sys.Fs.remove(path)).ok()
+                    fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "could not write daemon lock: ${e.kind.message()}")
+                }
+                return LockHandle { path: path.clone(), pid }
+            }
+            .Err(e) => {
+                if e.kind != .Exists {
+                    fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "could not open daemon lock at $path: ${e.kind.message()}")
+                }
+            }
+        }
+        if read_lock_pid(path) is .Some(held_by) {
+            if process_is_alive(held_by) {
+                fail prefaix.core.PrefaixError.with_hint(
+                    .DaemonUnavailable,
+                    "another prefaix daemon is starting (lock held by pid $held_by)",
+                    "Wait a moment and retry. prefaix daemon --foreground shows its log.",
+                )
+            }
+        }
+        let _ = (try std.sys.Fs.remove(path)).ok()
+    }
+    fail prefaix.core.PrefaixError.with_hint(
+        .DaemonUnavailable,
+        "could not take the daemon lock at $path",
+        "If no daemon is running, delete the file and retry.",
+    )
+}
+
+pub fn LockHandle.release(lock: LockHandle) needs { std.sys.Fs } {
+    if read_lock_pid(lock.path) == .Some(lock.pid) {
+        let _ = (try std.sys.Fs.remove(lock.path)).ok()
+    }
+}

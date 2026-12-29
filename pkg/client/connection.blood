@@ -1,0 +1,257 @@
+namespace prefaix.client
+
+pub const AUTOSPAWN_BUDGET_MS: u64 = 3_000
+const FIRST_RETRY_MS: u64 = 25
+const MAX_RETRY_MS: u64 = 200
+const HELLO_TIMEOUT_MS: u64 = 2_000
+const RESTART_DAEMON_HINT: str = "Stop the old daemon with its original CLI, or terminate the PID recorded in daemon.lock, then retry."
+
+pub struct HelloInfo {
+    pub version: str
+    pub pid: u64
+}
+
+pub struct Conn {
+    pub fd: std.os.Fd
+    pub read_buf: str
+    pub next_id: u64
+    pub closed: bool
+    pub queued: Vec<prefaix.core.DaemonMessage>
+    pub hello: HelloInfo
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move c.fd)
+}
+
+pub fn Conn.send_client_msg(c: Conn, msg: prefaix.core.ClientMessage) needs { std.sys.Net } fails { prefaix.core.PrefaixError } {
+    let encoded = prefaix.core.encode_client_record(msg)
+    let res = try std.sys.Net.send(c.fd, encoded)
+    if res is .Err(e) {
+        fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "failed writing to daemon socket: ${e.kind.message()}")
+    }
+}
+
+pub fn Conn.send_request(mut c: Conn, op: str, params_json: str) -> str needs { std.sys.Net } fails { prefaix.core.PrefaixError } {
+    c.next_id += 1
+    let id = "r${c.next_id}"
+    c.send_client_msg(.Req { id: id.clone(), op: op.clone(), params_json: params_json.clone() })?
+    id
+}
+
+pub fn Conn.read_available(mut c: Conn) -> Vec<prefaix.core.DaemonMessage> needs { std.sys.Net } {
+    let out: Vec<prefaix.core.DaemonMessage> = []
+    if c.closed { return out }
+    for _ in 0..16u64 {
+        let chunk = std.bytes.Bytes.new()
+        let res = try std.sys.Net.recv_upto(c.fd, mut chunk, 65536)
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    c.closed = true
+                    break
+                }
+                let text = std.text.from_utf8_lossy(chunk.view_of())
+                c.read_buf = "${c.read_buf}$text"
+            }
+            .Err(e) => {
+                if e.kind != .WouldBlock {
+                    c.closed = true
+                }
+                break
+            }
+        }
+    }
+    let split = prefaix.core.split_records(c.read_buf)
+    c.read_buf = split.rest
+    for line in split.lines {
+        if prefaix.core.parse_daemon_record(line) is .Some(msg) {
+            out.push(msg)
+        }
+    }
+    out
+}
+
+pub fn Conn.poll_messages(mut c: Conn, timeout_ms: u64) -> Vec<prefaix.core.DaemonMessage> needs { std.sys.Net, std.sys.Poll } {
+    let out = std.mem.take(mut c.queued)
+    let imm = c.read_available()
+    for m in imm { out.push(m.clone()) }
+    if !out.is_empty() || c.closed || timeout_ms == 0 {
+        return out
+    }
+    if (try std.sys.Poll.open()).ok() is .Some(poller) {
+        let _ = (try std.sys.Poll.register_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).ok()
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = (try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms * 1_000_000))).ok()
+        let _ = (try std.sys.Poll.close(mut poller)).ok()
+        let more = c.read_available()
+        for m in more { out.push(m.clone()) }
+    }
+    out
+}
+
+/// Sends a request and waits for its matching response, buffering interleaved turn events.
+pub fn Conn.call(mut c: Conn, op: str, params_json: str) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { prefaix.core.PrefaixError } {
+    let id = c.send_request(op, params_json)?
+    let deadline_ns = std.sys.Clock.now() + 15_000_000_000
+    while std.sys.Clock.now() < deadline_ns {
+        let msgs = c.poll_messages(50)
+        for msg in msgs {
+            match msg {
+                .ResOk { id: rid, data_json } if rid == id => return data_json.clone()
+                .ResErr { id: rid, error } if rid == id => {
+                    fail prefaix.core.PrefaixError {
+                        code: error.code,
+                        message: error.message.clone(),
+                        hint: error.hint.clone(),
+                    }
+                }
+                _ => c.queued.push(msg.clone())
+            }
+        }
+        if c.closed {
+            fail prefaix.core.PrefaixError.with_hint(
+                .DaemonUnavailable,
+                "the prefaix daemon closed the connection",
+                "The next `:` starts a new daemon.",
+            )
+        }
+    }
+    fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "timed out waiting for daemon response to $op")
+}
+
+priv fn open_and_hello(
+    socket_path: str,
+    version: str,
+) -> Conn needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { prefaix.core.PrefaixError } {
+    let conn_res = try std.sys.Unix.connect(socket_path)
+    let .Ok(fd) = move conn_res else {
+        fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "ENOENT/ECONNREFUSED connecting to $socket_path")
+    }
+    let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+    let client = Conn {
+        fd: move fd,
+        read_buf: "",
+        next_id: 0,
+        closed: false,
+        queued: [],
+        hello: HelloInfo { version: "", pid: 0 },
+    }
+    let send_res = try client.send_client_msg(.Hello {
+        v: prefaix.core.PROTOCOL_VERSION,
+        version: version.clone(),
+        pid: std.sys.Process.pid().to_u64(),
+    })
+    if send_res is .Err(e) {
+        client.close()
+        fail e
+    }
+
+    let deadline_ns = std.sys.Clock.now() + HELLO_TIMEOUT_MS * 1_000_000
+    while std.sys.Clock.now() < deadline_ns {
+        let msgs = client.poll_messages(25)
+        for msg in msgs {
+            match msg {
+                .Hello { v, version: dv, pid } => {
+                    if v != prefaix.core.PROTOCOL_VERSION {
+                        client.close()
+                        fail prefaix.core.PrefaixError.with_hint(
+                            .ProtocolMismatch,
+                            "this daemon speaks protocol v$v, the client requires v${prefaix.core.PROTOCOL_VERSION}",
+                            RESTART_DAEMON_HINT,
+                        )
+                    }
+                    client.hello = HelloInfo { version: dv.clone(), pid }
+                    return move client
+                }
+                .ResErr { error, .. } => {
+                    client.close()
+                    let hint: Option<str> = if error.code == .ProtocolMismatch { .Some(RESTART_DAEMON_HINT) } else { error.hint.clone() }
+                    fail prefaix.core.PrefaixError { code: error.code, message: error.message.clone(), hint }
+                }
+                _ => ()
+            }
+        }
+        if client.closed {
+            client.close()
+            fail prefaix.core.PrefaixError.with_hint(
+                .DaemonUnavailable,
+                "the prefaix daemon closed the connection",
+                "The next `:` starts a new daemon.",
+            )
+        }
+    }
+    client.close()
+    fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "the prefaix daemon accepted the connection but never said hello")
+}
+
+priv fn spawn_detached_daemon(paths: prefaix.core.PrefaixPaths, env: Map<str, str>) needs { std.sys.Process } {
+    let .Ok(self_bin) = try std.sys.Process.self_path() else { return }
+    let child_env = env.clone()
+    child_env.insert("PREFAIX_SOCKET", paths.socket.clone())
+    let cmd = std.sys.Command {
+        program: self_bin,
+        args: ["daemon"],
+        cwd: "",
+        env: .Some(prefaix.context.env_to_entries(child_env)),
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    match try std.sys.spawn_io(cmd, opts) {
+        .Ok(child) => {
+            let det = child.detach()
+            match move det {
+                .Ok(_) => ()
+                .Err(std.sys.IoDetachError { child: c, .. }) => c.abort()
+            }
+        }
+        .Err(_) => ()
+    }
+}
+
+/// Connects to the running daemon, autospawning a detached one if requested.
+pub fn connect_daemon(
+    paths: prefaix.core.PrefaixPaths,
+    version: str,
+    env: Map<str, str>,
+    autospawn: bool,
+) -> Conn needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { prefaix.core.PrefaixError } {
+    let first = try open_and_hello(paths.socket, version)
+    match move first {
+        .Ok(client) => return move client
+        .Err(err) => {
+            if !autospawn || err.code == .ProtocolMismatch {
+                fail err
+            }
+        }
+    }
+
+    spawn_detached_daemon(paths, env)
+    let deadline_ns = std.sys.Clock.now() + AUTOSPAWN_BUDGET_MS * 1_000_000
+    let wait_ms = FIRST_RETRY_MS
+    while std.sys.Clock.now() < deadline_ns {
+        std.time.sleep(std.time.millis(wait_ms.to_i64()))
+        wait_ms = if wait_ms * 2 > MAX_RETRY_MS { MAX_RETRY_MS } else { wait_ms * 2 }
+        let attempt = try open_and_hello(paths.socket, version)
+        match move attempt {
+            .Ok(client) => return move client
+            .Err(err) => {
+                if err.code == .ProtocolMismatch { fail err }
+            }
+        }
+    }
+    fail prefaix.core.PrefaixError.with_hint(
+        .DaemonUnavailable,
+        "the prefaix daemon did not come up within ${AUTOSPAWN_BUDGET_MS}ms",
+        "prefaix daemon --foreground shows its log",
+    )
+}

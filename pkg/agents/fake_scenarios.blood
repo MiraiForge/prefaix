@@ -1,0 +1,158 @@
+namespace prefaix.agents
+
+pub const DEFAULT_SCENARIO: str = "hello"
+
+@derive(Eq, Show)
+pub struct AwaitUiInto {
+    pub block: u64
+    pub prefix: str
+    pub suffix: str
+}
+
+@derive(Eq, Show)
+pub enum ScenarioStep {
+    Event { event: prefaix.core.AgentEvent }
+    AwaitUi { into: Option<AwaitUiInto> }
+}
+
+pub fn is_scenario_name(name: str) -> bool {
+    match name {
+        "hello" | "tools" | "long" | "dialog" | "error" | "retry" | "buffer" | "markdown" | "burst" => true
+        _ => false
+    }
+}
+
+pub fn scenario_names_str() -> str {
+    "burst, hello, tools, long, dialog, error, retry, buffer, markdown"
+}
+
+pub fn answer_text(resp: prefaix.core.UiResponse) -> str {
+    match resp {
+        .Value { value } => value.clone()
+        .Confirmed { confirmed } => if confirmed { "yes" } else { "no" }
+        .Cancelled => "cancelled"
+    }
+}
+
+priv fn pad3(n: u64) -> str {
+    if n < 10 { "00$n" }
+    else if n < 100 { "0$n" }
+    else { "$n" }
+}
+
+pub fn scenario_steps(name: str) -> Vec<ScenarioStep> fails { prefaix.core.PrefaixError } {
+    match name {
+        "hello" => [
+            .Event { event: .TurnStart },
+            .Event { event: .TextDelta { block: 0, text: "Hello from the fake backend.\n" } },
+            .Event { event: .TextDelta { block: 0, text: "This turn is scripted, so the output is byte-for-byte predictable.\n" } },
+            .Event { event: .TextEnd { block: 0 } },
+            .Event { event: .Usage { input: 128, output: 137, cost_usd: .Some(0.0) } },
+            .Event { event: .Settled { stop_reason: .Stop } },
+        ]
+        "tools" => [
+            .Event { event: .TurnStart },
+            .Event { event: .ToolStart { id: "t1", name: "read", summary: "src/core/config.ts" } },
+            .Event { event: .ToolUpdate { id: "t1", preview: .Some("import { parse } from \"smol-toml\";") } },
+            .Event { event: .ToolEnd { id: "t1", ok: true, summary: .Some("+241 −0"), ms: .Some(12) } },
+            .Event { event: .ToolStart { id: "t2", name: "bash", summary: "$ bun run check" } },
+            .Event { event: .ToolUpdate { id: "t2", preview: .Some("$ tsc --noEmit") } },
+            .Event { event: .ToolEnd { id: "t2", ok: true, summary: .Some("191 tests passed"), ms: .Some(740) } },
+            .Event { event: .ToolStart { id: "t3", name: "grep", summary: "loadConfig" } },
+            .Event { event: .ToolEnd { id: "t3", ok: false, summary: .Some("no matches"), ms: .Some(8) } },
+            .Event { event: .TextDelta { block: 0, text: "Read the config loader and ran the checks.\n" } },
+            .Event { event: .TextDelta { block: 0, text: "The grep found nothing, as scripted.\n" } },
+            .Event { event: .TextEnd { block: 0 } },
+            .Event { event: .Usage { input: 4210, output: 96, cost_usd: .Some(0.0) } },
+            .Event { event: .Settled { stop_reason: .Stop } },
+        ]
+        "long" => {
+            let out: Vec<ScenarioStep> = [
+                .Event { event: .TurnStart },
+                .Event { event: .TextDelta { block: 0, text: "Streaming a long answer, one line at a time:\n" } },
+            ]
+            for i in 1..=120u64 {
+                let p = pad3(i)
+                out.push(.Event { event: .TextDelta { block: 0, text: "  $p  line $i of 120\n" } })
+            }
+            out.push(.Event { event: .TextEnd { block: 0 } })
+            out.push(.Event { event: .Status { key: "fake", text: .Some("120 lines emitted; abort me and I stop mid-stream") } })
+            out.push(.Event { event: .Usage { input: 512, output: 1600, cost_usd: .Some(0.0) } })
+            out.push(.Event { event: .Settled { stop_reason: .Stop } })
+            out
+        }
+        "dialog" => [
+            .Event { event: .TurnStart },
+            .Event { event: .TextDelta { block: 0, text: "Before I change anything, I need one answer.\n" } },
+            .Event { event: .TextEnd { block: 0 } },
+            .Event { event: .UiRequest {
+                id: "d1",
+                kind: .Select,
+                title: "Which branch?",
+                message: .Some("Two branches match the failing test."),
+                options: .Some(["main", "release/2.1"]),
+            } },
+            .AwaitUi { into: .Some(AwaitUiInto { block: 1, prefix: "Working on ", suffix: ", as you chose.\n" }) },
+            .Event { event: .Usage { input: 260, output: 41, cost_usd: .Some(0.0) } },
+            .Event { event: .Settled { stop_reason: .Stop } },
+        ]
+        "error" => [
+            .Event { event: .TurnStart },
+            .Event { event: .TextDelta { block: 0, text: "Starting, then failing on purpose.\n" } },
+            .Event { event: .TextEnd { block: 0 } },
+            .Event { event: .Notice { level: .Warn, text: "fake: one retryable failure injected" } },
+            .Event { event: .Usage { input: 300, output: 12, cost_usd: .Some(0.0) } },
+            .Event { event: .Settled { stop_reason: .Error, error: .Some("fake backend: scripted failure (PREFAIX_FAKE_SCENARIO=error)") } },
+        ]
+        "retry" => [
+            .Event { event: .TurnStart },
+            .Event { event: .Retry { attempt: 1, max: 3, delay_ms: 500, reason: "fake: 429 rate limited" } },
+            .Event { event: .Retry { attempt: 2, max: 3, delay_ms: 1500, reason: "fake: 503 upstream unavailable" } },
+            .Event { event: .TextDelta { block: 0, text: "Recovered on the third attempt.\n" } },
+            .Event { event: .TextEnd { block: 0 } },
+            .Event { event: .Usage { input: 4100, output: 22, cost_usd: .Some(0.0) } },
+            .Event { event: .Settled { stop_reason: .Stop } },
+        ]
+        "buffer" => [
+            .Event { event: .TurnStart },
+            .Event { event: .TextDelta { block: 0, text: "Here is the command, unexecuted:\n" } },
+            .Event { event: .TextEnd { block: 0 } },
+            .Event { event: .SetBuffer { text: "git push --force-with-lease origin main" } },
+            .Event { event: .Usage { input: 220, output: 18, cost_usd: .Some(0.0) } },
+            .Event { event: .Settled { stop_reason: .Stop } },
+        ]
+        "markdown" => [
+            .Event { event: .TurnStart },
+            .Event { event: .TextDelta { block: 0, text: "# Heading one\n\n" } },
+            .Event { event: .TextDelta { block: 0, text: "## Heading two\n\n" } },
+            .Event { event: .TextDelta { block: 0, text: "Body text with **bo" } },
+            .Event { event: .TextDelta { block: 0, text: "ld**, *italic*, `inline code`, and a [a link](https://example.com) " } },
+            .Event { event: .TextDelta { block: 0, text: "inside a sentence.\n\n" } },
+            .Event { event: .TextDelta { block: 0, text: "- first item\n- second item\n  - nested item\n- third item\n\n" } },
+            .Event { event: .TextDelta { block: 0, text: "1. one\n2. two\n3. three\n\n" } },
+            .Event { event: .TextDelta { block: 0, text: "> a quote\n> over two lines\n\n" } },
+            .Event { event: .TextDelta { block: 0, text: "```ts\nconst answer: number = 42;\n```\n\n" } },
+            .Event { event: .TextDelta { block: 0, text: "A table:\n\n" } },
+            .Event { event: .TextDelta { block: 0, text: "| option | what it does |\n| --- | --- |\n| `:new` | start a conversation |\n| `:info` | show this one |\n\n" } },
+            .Event { event: .TextDelta { block: 0, text: "---\n\nThat is every shape.\n" } },
+            .Event { event: .TextEnd { block: 0 } },
+            .Event { event: .Usage { input: 900, output: 240, cost_usd: .Some(0.0) } },
+            .Event { event: .Settled { stop_reason: .Stop } },
+        ]
+        "burst" => {
+            let out: Vec<ScenarioStep> = [.Event { event: .TurnStart }]
+            for i in 0..2000u64 {
+                out.push(.Event { event: .TextDelta { block: 0, text: "burst:$i\n" } })
+            }
+            out.push(.Event { event: .TextEnd { block: 0 } })
+            out.push(.Event { event: .Usage { input: 1, output: 2000, cost_usd: .Some(0.0) } })
+            out.push(.Event { event: .Settled { stop_reason: .Stop } })
+            out
+        }
+        _ => fail prefaix.core.PrefaixError.with_hint(
+            .AgentUnavailable,
+            "unknown fake scenario \"$name\"",
+            "Set PREFAIX_FAKE_SCENARIO to one of: ${scenario_names_str()}",
+        )
+    }
+}

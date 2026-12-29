@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BUN_VERSION="1.3.14"
-BUN_INSTALL="${HOME}/.bun"
-export BUN_INSTALL
-export PATH="${BUN_INSTALL}/bin:${PATH}"
+BLOOD_VERSION="0.0.26"
+BLOOD_DIR="${HOME}/.local/blood"
+
+export PATH="${BLOOD_DIR}:${PATH}"
 
 tmp_dir=""
 tmp_rc=""
 cleanup() {
   if [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ]; then
+    if [ -d "${tmp_dir}/install/std-store" ]; then
+      find -P "${tmp_dir}/install/std-store" -type d -exec chmod u+w {} + 2>/dev/null || true
+    fi
     rm -rf "$tmp_dir"
   fi
   if [ -n "$tmp_rc" ] && [ -f "$tmp_rc" ]; then
@@ -18,12 +21,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Install shells (required for syntax/PTY E2E suites) and unzip if missing on Debian/Ubuntu.
+# Install shells (required for PTY E2E tests) and clang (required by Blood) if missing on Debian/Ubuntu.
 if command -v apt-get >/dev/null 2>&1; then
   set --
   command -v zsh >/dev/null 2>&1 || set -- "$@" zsh
   command -v fish >/dev/null 2>&1 || set -- "$@" fish
-  command -v unzip >/dev/null 2>&1 || set -- "$@" unzip
+  command -v clang >/dev/null 2>&1 || set -- "$@" clang
   if [ "$#" -gt 0 ]; then
     if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
       sudo env DEBIAN_FRONTEND=noninteractive apt-get update
@@ -34,39 +37,6 @@ if command -v apt-get >/dev/null 2>&1; then
     fi
   fi
 fi
-
-bun_release_info() {
-  local os arch
-  os="$(uname -s)"
-  arch="$(uname -m)"
-
-  case "${os}:${arch}" in
-    Linux:x86_64)
-      if grep -qiE '\bavx2\b' /proc/cpuinfo 2>/dev/null; then
-        printf '%s %s\n' "bun-linux-x64.zip" "951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f"
-      else
-        printf '%s %s\n' "bun-linux-x64-baseline.zip" "a063908ae08b7852ca10939bbdc6ceed3ddabce8fb9402dce83d65d73b36e6c7"
-      fi
-      ;;
-    Linux:aarch64 | Linux:arm64)
-      printf '%s %s\n' "bun-linux-aarch64.zip" "a27ffb63a8310375836e0d6f668ae17fa8d8d18b88c37c821c65331973a19a3b"
-      ;;
-    Darwin:arm64)
-      printf '%s %s\n' "bun-darwin-aarch64.zip" "d8b96221828ad6f97ac7ac0ab7e95872341af763001e8803e8267652c2652620"
-      ;;
-    Darwin:x86_64)
-      if sysctl -n hw.optional.avx2_0 2>/dev/null | grep -qx "1"; then
-        printf '%s %s\n' "bun-darwin-x64.zip" "4183df3374623e5bab315c547cfa0974533cd457d86b73b639f7a87974cd6633"
-      else
-        printf '%s %s\n' "bun-darwin-x64-baseline.zip" "3e35ad6f53971a9834bf9e6786e2adf72b5f1921cc9a9c5fde073d2972944076"
-      fi
-      ;;
-    *)
-      echo "Unsupported platform for pinned Bun ${BUN_VERSION} install: ${os}/${arch}" >&2
-      return 1
-      ;;
-  esac
-}
 
 verify_sha256() {
   local file="$1"
@@ -88,29 +58,6 @@ verify_sha256() {
   fi
 }
 
-# Install the pinned Bun release from a checksum-verified GitHub release archive.
-if [ "$(bun -v 2>/dev/null || true)" != "$BUN_VERSION" ]; then
-  release_info="$(bun_release_info)"
-  read -r asset expected_sha <<< "$release_info"
-  url="https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${asset}"
-  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/prefaix-bun.XXXXXX")"
-
-  curl -fsSL --proto '=https' --tlsv1.2 -o "${tmp_dir}/${asset}" "$url"
-  verify_sha256 "${tmp_dir}/${asset}" "$expected_sha"
-
-  unzip -qo "${tmp_dir}/${asset}" -d "${tmp_dir}/extract"
-  mkdir -p "${BUN_INSTALL}/bin"
-  install -m 0755 "${tmp_dir}/extract/${asset%.zip}/bun" "${BUN_INSTALL}/bin/bun"
-  ln -sfn bun "${BUN_INSTALL}/bin/bunx"
-  hash -r
-fi
-
-actual_bun="$(bun -v 2>/dev/null || true)"
-if [ "$actual_bun" != "$BUN_VERSION" ]; then
-  echo "Expected bun ${BUN_VERSION} on PATH, found '${actual_bun:-none}'" >&2
-  exit 1
-fi
-
 resolve_path() {
   local p="$1" link dir depth=0
   while [ -L "$p" ]; do
@@ -131,11 +78,12 @@ resolve_path() {
   printf '%s\n' "$p"
 }
 
-# Prepend PATH exports before any non-interactive guard in ~/.bashrc atomically
-# without replacing symlinks, altering permissions, or removing existing settings.
-if [ -x "${BUN_INSTALL}/bin/bun" ]; then
-  bashrc="${HOME}/.bashrc"
-  marker="# prefaix agent environment: bun"
+prepend_bashrc_block() {
+  local marker="$1"
+  shift
+  local bashrc="${HOME}/.bashrc"
+  local target target_dir
+
   if [ ! -f "$bashrc" ] || ! grep -qxF "$marker" "$bashrc"; then
     target="$(resolve_path "$bashrc")"
     target_dir="$(dirname "$target")"
@@ -147,8 +95,9 @@ if [ -x "${BUN_INSTALL}/bin/bun" ]; then
     fi
     {
       printf '%s\n' "$marker"
-      printf 'export BUN_INSTALL="$HOME/.bun"\n'
-      printf 'export PATH="$BUN_INSTALL/bin:$PATH"\n'
+      for line in "$@"; do
+        printf '%s\n' "$line"
+      done
       if [ -f "$target" ]; then
         printf '\n'
         cat "$target"
@@ -157,7 +106,79 @@ if [ -x "${BUN_INSTALL}/bin/bun" ]; then
     mv -f "$tmp_rc" "$target"
     tmp_rc=""
   fi
+}
+
+blood_release_info() {
+  local os arch
+  os="$(uname -s)"
+  arch="$(uname -m)"
+
+  case "${os}:${arch}" in
+    Linux:x86_64)
+      printf '%s %s\n' "blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+      ;;
+    Linux:aarch64 | Linux:arm64)
+      printf '%s %s\n' "blood-${BLOOD_VERSION}-linux-arm64.tar.gz" "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"
+      ;;
+    Darwin:arm64)
+      printf '%s %s\n' "blood-${BLOOD_VERSION}-macos-arm64.tar.gz" "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+      ;;
+    *)
+      echo "Unsupported platform for pinned Blood ${BLOOD_VERSION} install: ${os}/${arch}" >&2
+      return 1
+      ;;
+  esac
+}
+
+# Install pinned Blood toolchain from a checksum-verified GitHub release archive.
+blood_version_line="$(blood --version 2>/dev/null || true)"
+case "$blood_version_line" in
+  "blood ${BLOOD_VERSION} "*) ;;
+  *)
+    release_info="$(blood_release_info)"
+    read -r asset expected_sha <<< "$release_info"
+    url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${asset}"
+    mkdir -p "${HOME}/.local"
+    tmp_dir="$(mktemp -d "${HOME}/.local/blood.XXXXXX")"
+
+    curl -fsSL --proto '=https' --tlsv1.2 -o "${tmp_dir}/${asset}" "$url"
+    verify_sha256 "${tmp_dir}/${asset}" "$expected_sha"
+
+    mkdir -m 0755 "${tmp_dir}/install"
+    tar -xzf "${tmp_dir}/${asset}" -C "${tmp_dir}/install"
+    if [ ! -x "${tmp_dir}/install/blood" ] || [ ! -s "${tmp_dir}/install/std-store/sysroot.k2" ]; then
+      echo "Expected blood binary and std-store/sysroot.k2 in ${asset}" >&2
+      exit 1
+    fi
+    if [ -e "$BLOOD_DIR" ] || [ -L "$BLOOD_DIR" ]; then
+      if [ -d "${BLOOD_DIR}/std-store" ]; then
+        find -P "${BLOOD_DIR}/std-store" -type d -exec chmod u+w {} + 2>/dev/null || true
+      fi
+      rm -rf "$BLOOD_DIR"
+    fi
+    mv -f "${tmp_dir}/install" "$BLOOD_DIR"
+    rm -rf "$tmp_dir"
+    tmp_dir=""
+    hash -r
+    ;;
+esac
+
+actual_blood="$(blood --version 2>/dev/null || true)"
+case "$actual_blood" in
+  "blood ${BLOOD_VERSION} "*) ;;
+  *)
+    echo "Expected blood ${BLOOD_VERSION} on PATH, found '${actual_blood:-none}'" >&2
+    exit 1
+    ;;
+esac
+
+if [ -x "${BLOOD_DIR}/blood" ]; then
+  prepend_bashrc_block "# prefaix agent environment: blood" \
+    'export PATH="$HOME/.local/blood:$PATH"'
 fi
 
-bun install --frozen-lockfile
-bun run build
+if [ -f "workspace.blood" ]; then
+  blood pkg fetch
+  mkdir -p build
+  blood build prefaix.main -o build/prefaix
+fi

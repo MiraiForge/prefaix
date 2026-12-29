@@ -1,0 +1,11 @@
+Package {
+    name: "prefaix.client"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio, .Tty]
+    deps: [
+        Dep { name: "prefaix.core" }
+        Dep { name: "prefaix.shells" }
+        Dep { name: "prefaix.context", caps: [.Env, .Fs, .Process] }
+        Dep { name: "ansi", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+    ]
+}

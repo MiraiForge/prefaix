@@ -1,0 +1,248 @@
+namespace prefaix.client
+
+@derive(Eq, Show)
+pub struct PickItem {
+    pub id: str
+    pub label: str
+    pub preview: Option<str> = .None
+}
+
+priv fn clip_line(text: str, width: u64) -> str {
+    if width <= 2 || text.len() <= width { return text.clone() }
+    let boundary = text.floor_char_boundary(width - 1)
+    let v: view str = text[0..boundary]
+    let p = v.to_owned()
+    "$p…"
+}
+
+priv fn filter_items(items: Vec<PickItem>, query: str) -> Vec<PickItem> {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() { return items.clone() }
+    let out: Vec<PickItem> = []
+    for item in items {
+        if std.text.ascii_lower_str(item.label).contains(q) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+priv fn draw_picker(
+    title: str,
+    query: str,
+    matches: Vec<PickItem>,
+    selected: u64,
+    height: u64,
+    width: u64,
+) needs { std.sys.Stdio } {
+    let preview_lines: Vec<str> = if selected < matches.len() {
+        match matches[selected].preview {
+            .Some(p) => p.lines()
+            .None => []
+        }
+    } else { [] }
+    let max_prev = if height > 5 { height - 5 } else { 0 }
+    let cap_prev = if max_prev > 5 { 5 } else { max_prev }
+    let preview_rows = if preview_lines.len() < cap_prev { preview_lines.len() } else { cap_prev }
+    let list_rows = if height > preview_rows + 2 { height - preview_rows - 2 } else { 1 }
+    let from = if selected + 1 > list_rows { selected + 1 - list_rows } else { 0 }
+
+    let lines: Vec<str> = ["${plain_text(title)}: ${plain_text(query)}"]
+    let shown: u64 = 0
+    while shown < list_rows && from + shown < matches.len() {
+        let idx = from + shown
+        let mark = if idx == selected { "›" } else { " " }
+        lines.push("$mark ${plain_text(matches[idx].label)}")
+        shown += 1
+    }
+    while lines.len() + preview_rows + 1 < height {
+        lines.push("")
+    }
+    for pi in 0..preview_rows {
+        lines.push(plain_text(preview_lines[pi]))
+    }
+    lines.push("↑↓ · Enter select · Esc cancel")
+
+    let clipped: Vec<str> = []
+    for l in lines { clipped.push(clip_line(l, width)) }
+    let body = std.text.join(clipped, "\r\n")
+    let seq = "\x1b8\r\x1b[J$body"
+    let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(seq)).ok()
+}
+
+/// Interactive picker: uses fzf when mode == .Auto and fzf is available, else builtin TTY picker.
+pub fn pick(
+    items: Vec<PickItem>,
+    title: str,
+    mode: prefaix.core.PickerMode,
+    env: Map<str, str>,
+    rows: u64,
+    cols: u64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { prefaix.core.PrefaixError } {
+    if items.is_empty() { return .None }
+    if mode == .Auto {
+        if find_executable("fzf", env) is .Some(fzf_bin) {
+            return pick_external(fzf_bin, items, title, env)?
+        }
+    }
+    pick_builtin(items, title, rows, cols)?
+}
+
+priv fn pick_external(
+    fzf_bin: str,
+    items: Vec<PickItem>,
+    title: str,
+    env: Map<str, str>,
+) -> Option<str> needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let fzf_env = env.clone()
+    fzf_env.insert("FZF_DEFAULT_OPTS", "")
+    fzf_env.insert("FZF_DEFAULT_OPTS_FILE", "")
+    fzf_env.insert("FZF_DEFAULT_COMMAND", "")
+
+    let cmd = std.sys.Command {
+        program: fzf_bin.clone(),
+        args: [
+            "--read0",
+            "--print0",
+            "--delimiter=\t",
+            "--with-nth=2..",
+            "--prompt=${plain_text(title)}> ",
+        ],
+        cwd: "",
+        env: .Some(prefaix.context.env_to_entries(fzf_env)),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let spawn_res = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move spawn_res else {
+        fail prefaix.core.PrefaixError.new(.AgentError, "fzf could not open the picker")
+    }
+    let payload = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        payload.push_str("$i\t${plain_text(items[i].label)}")
+        payload.push_byte(0u8)
+    }
+    let _ = (try child.write_all(payload.view_of())).ok()
+    child.close_stdin()
+    let out_res = try child.close()
+    let .Ok(out) = out_res else {
+        fail prefaix.core.PrefaixError.new(.AgentError, "fzf could not open the picker")
+    }
+    match out.status {
+        .Code { code: 1u8 } | .Code { code: 130u8 } => return .None
+        .Code { code: 0u8 } => ()
+        _ => fail prefaix.core.PrefaixError.new(.AgentError, "fzf could not open the picker")
+    }
+    let raw = out.stdout
+    let idx_str = match try raw.find("\t") {
+        .Ok(pos) => {
+            let v: view str = raw[0..pos]
+            v.to_owned()
+        }
+        .Err(_) => raw.trim()
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(idx_str)
+    match parsed {
+        .Some(idx) if idx < items.len() => .Some(items[idx].id.clone())
+        _ => .None
+    }
+}
+
+priv fn pick_builtin(
+    items: Vec<PickItem>,
+    title: str,
+    rows: u64,
+    cols: u64,
+) -> Option<str> needs { std.sys.Poll, std.sys.Stdio, std.sys.Tty } fails { prefaix.core.PrefaixError } {
+    if !std.sys.Stdio.is_tty(0i32) {
+        fail prefaix.core.PrefaixError.new(.Usage, "this picker needs an interactive terminal; supply a name or id")
+    }
+    let tty = TtySession.enter()
+    if !tty.raw {
+        fail prefaix.core.PrefaixError.new(.Usage, "could not enter raw mode for the picker")
+    }
+    let h_raw = if rows > 1 { rows - 1 } else { 3 }
+    let height = if h_raw < 3 { 3 } else if h_raw > 16 { 16 } else { h_raw }
+    let width = if cols > 9 { cols - 1 } else { 8 }
+
+    // Reserve inline region and save cursor origin.
+    let pad = std.bytes.Bytes.new()
+    for _ in 0..(height - 1) { pad.push_str("\r\n") }
+    let init_seq = "${pad.to_str() ?? ""}\x1b[${height - 1}A\r\x1b7"
+    let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(init_seq)).ok()
+
+    let selected: u64 = 0
+    let query = ""
+    let matches = items.clone()
+    let chosen: Option<str> = .None
+    let done = false
+
+    draw_picker(title, query, matches, selected, height, width)
+
+    let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
+    let poller_opt = (try std.sys.Poll.open()).ok()
+    if poller_opt is .Some(poller) {
+        let _ = (try std.sys.Poll.register_fd(mut poller, stdin_fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).ok()
+        let events: Vec<std.sys.PollEvent> = []
+        while !done {
+            events.clear()
+            let _ = (try std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000))).ok()
+            if events.is_empty() { continue }
+            let raw = read_stdin_chunk()
+            if raw.is_empty() { break }
+            let keys = decode_keys(raw.view_of())
+            for key in keys {
+                match key {
+                    .Esc | .CtrlC | .CtrlD => {
+                        chosen = .None
+                        done = true
+                        break
+                    }
+                    .Enter => {
+                        chosen = if selected < matches.len() { .Some(matches[selected].id.clone()) } else { .None }
+                        done = true
+                        break
+                    }
+                    .Up => {
+                        if selected > 0 { selected -= 1 }
+                    }
+                    .Down => {
+                        if selected + 1 < matches.len() { selected += 1 }
+                    }
+                    .Backspace => {
+                        if !query.is_empty() {
+                            let b = query.floor_char_boundary(query.len() - 1)
+                            let v: view str = query[0..b]
+                            query = v.to_owned()
+                            matches = filter_items(items, query)
+                            selected = 0
+                        }
+                    }
+                    .Char { text } => {
+                        query = "$query$text"
+                        matches = filter_items(items, query)
+                        selected = 0
+                    }
+                    .CtrlZ => ()
+                }
+            }
+            if !done {
+                draw_picker(title, query, matches, selected, height, width)
+            }
+        }
+        let _ = (try std.sys.Poll.close(mut poller)).ok()
+    }
+    let _ = std.os.into_raw(move stdin_fd)
+    tty.restore()
+    let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe("\r\n")).ok()
+    chosen
+}

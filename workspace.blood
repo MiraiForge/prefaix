@@ -1,0 +1,13 @@
+Workspace {
+    members: [
+        "app/prefaix",
+        "pkg/core",
+        "pkg/context",
+        "pkg/shells",
+        "pkg/client",
+        "pkg/daemon",
+        "pkg/agents",
+        "pkg/e2e",
+    ]
+    toolchain: "0.0.26"
+}

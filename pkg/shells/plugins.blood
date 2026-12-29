@@ -1,0 +1,537 @@
+namespace prefaix.shells
+
+priv const ZSH_PLUGIN: str = r###"# Prefaix uses a widget so the shell never parses an AI prompt.
+[[ -o interactive ]] || return
+zmodload zsh/datetime
+if [[ -z ${PREFAIX_SHELL_ID-} ]]; then
+  typeset -g PREFAIX_SHELL_ID="$$-${EPOCHSECONDS}-${RANDOM}${RANDOM}"
+  typeset -g PREFAIX_CONVERSATION_ID='' PREFAIX_PREVIOUS_CONVERSATION_ID='' PREFAIX_STATUS=''
+fi
+typeset +x PREFAIX_SHELL_ID PREFAIX_CONVERSATION_ID PREFAIX_PREVIOUS_CONVERSATION_ID PREFAIX_STATUS
+export PREFAIX_PLUGIN_LOADED=1 PREFAIX_SHELL=zsh PREFAIX_SHELL_VERSION=$ZSH_VERSION
+typeset -ga __prefaix_recent
+: ${__prefaix_sequence:=0}
+
+prefaix_prompt_info() {
+  local file="$__prefaix_runtime/shells/$PREFAIX_SHELL_ID/status" value
+  if [[ -f $file ]]; then IFS= read -r value < "$file"; PREFAIX_STATUS=$value; fi
+  print -rn -- "$PREFAIX_STATUS"
+}
+
+__prefaix_preexec() { __prefaix_command=$1; }
+__prefaix_precmd() {
+  local code=$?
+  if [[ -n ${__prefaix_command-} ]]; then
+    __prefaix_recent+=("$code:$__prefaix_command")
+    (( ${#__prefaix_recent} > __prefaix_limit )) && __prefaix_recent=("${(@)__prefaix_recent[-__prefaix_limit,-1]}")
+    (( __prefaix_limit == 0 )) && __prefaix_recent=()
+    __prefaix_command=''
+  fi
+  prefaix_prompt_info >/dev/null
+  __prefaix_prompt_status=${PREFAIX_STATUS//\%/%%}
+  return $code
+}
+
+__prefaix_directives() {
+  local key value nonce='' conversation=$PREFAIX_CONVERSATION_ID status_text=$PREFAIX_STATUS buffer='' cursor='' invalid=0
+  [[ -f $__prefaix_file ]] || return
+  while true; do
+    key=''
+    IFS= read -r -d '' key || { [[ -n $key ]] && invalid=1; break; }
+    IFS= read -r -d '' value || { invalid=1; break; }
+    case $key in
+      nonce) nonce=$value;; conversation) conversation=$value;; status) status_text=$value;;
+      buffer) buffer=$value;; cursor) cursor=$value;;
+    esac
+  done < "$__prefaix_file"
+  [[ $invalid == 0 && $nonce == $__prefaix_nonce ]] || return
+  if [[ -n $PREFAIX_CONVERSATION_ID && $conversation != $PREFAIX_CONVERSATION_ID ]]; then
+    PREFAIX_PREVIOUS_CONVERSATION_ID=$PREFAIX_CONVERSATION_ID
+  fi
+  PREFAIX_CONVERSATION_ID=$conversation PREFAIX_STATUS=$status_text
+  BUFFER=$buffer
+  CURSOR=${#BUFFER}
+  if [[ $cursor == <-> && ${#cursor} -le 8 ]] && (( 10#$cursor <= ${#BUFFER} )); then CURSOR=$((10#$cursor)); fi
+}
+
+__prefaix_osc() {
+  [[ $__prefaix_osc_mode == off ]] && return
+  if [[ $__prefaix_osc_mode == on || -n ${TERM_PROGRAM-}${GHOSTTY_RESOURCES_DIR-}${KITTY_WINDOW_ID-}${WEZTERM_PANE-} ]]; then
+    printf '\e]133;%s\a' "$1"
+  fi
+}
+
+__prefaix_accept_line() {
+  local line=$BUFFER first=${BUFFER%%$'\n'*}
+  if [[ $CONTEXT != start || $line != :* ]]; then zle accept-line; return; fi
+  if [[ $__prefaix_classify == 0 && $first =~ $__prefaix_passthrough ]]; then zle accept-line; return; fi
+  if [[ $__prefaix_classify == 1 || $first =~ $__prefaix_classify_hint ]]; then
+    zle -I
+    command prefaix classify -- "$line" </dev/null
+    local classification=$?
+    if (( classification == 1 )); then zle accept-line; return; fi
+    if (( classification != 0 )); then zle reset-prompt; return; fi
+  fi
+  local __prefaix_nonce="$PREFAIX_SHELL_ID-$((++__prefaix_sequence))-$RANDOM$RANDOM"
+  local __prefaix_file="$__prefaix_runtime/shells/$PREFAIX_SHELL_ID/directives"
+  local -a recent_args
+  local entry
+  for entry in "${__prefaix_recent[@]}"; do recent_args+=(--recent "$entry"); done
+  print -s -- "$line"
+  BUFFER=''
+  zle -I
+  __prefaix_osc B; __prefaix_osc C
+  command prefaix run --shell zsh --shell-version "$ZSH_VERSION" --shell-pid "$$" --shell-id "$PREFAIX_SHELL_ID" --conversation "$PREFAIX_CONVERSATION_ID" --previous-conversation "$PREFAIX_PREVIOUS_CONVERSATION_ID" --nonce "$__prefaix_nonce" --directives "$__prefaix_file" --cwd "$PWD" "${recent_args[@]}" -- "$line" </dev/tty >/dev/tty 2>/dev/tty
+  local code=$?
+  __prefaix_osc "D;$code"
+  __prefaix_directives
+  if [[ -n $BUFFER ]]; then zle reset-prompt; else zle accept-line; fi
+}
+
+__prefaix_bind() {
+  local map
+  zle -N prefaix-accept-line __prefaix_accept_line
+  for map in main emacs viins vicmd; do
+    bindkey -M "$map" '^M' prefaix-accept-line
+    bindkey -M "$map" '^J' prefaix-accept-line
+  done
+}
+__prefaix_bind
+typeset -ga precmd_functions preexec_functions zvm_after_init_commands
+precmd_functions=(__prefaix_precmd ${precmd_functions:#__prefaix_precmd})
+preexec_functions=(${preexec_functions:#__prefaix_preexec} __prefaix_preexec)
+zvm_after_init_commands=(${zvm_after_init_commands:#__prefaix_bind} __prefaix_bind)
+if [[ $__prefaix_rprompt == on && ${RPROMPT-} != *__prefaix_prompt_status* ]]; then
+  setopt promptsubst
+  RPROMPT='${__prefaix_prompt_status}'${RPROMPT:+" $RPROMPT"}
+elif [[ $__prefaix_rprompt == auto && -n ${RPROMPT-}${P9K_VERSION-}${STARSHIP_SHELL-} && -z ${__prefaix_prompt_hint-} ]]; then
+  print -u2 -- 'prefaix: keeping your right prompt; use prefaix_prompt_info in your theme.'
+  __prefaix_prompt_hint=1
+fi
+if (( $+functions[forge-accept-line] || $+functions[__forge_accept_line] )); then
+  export PREFAIX_FORGE_CONFLICT=1
+  print -u2 -- 'prefaix: remove the Forge shell plugin; both plugins bind Enter.'
+fi
+if (( ${ZSH_HIGHLIGHT_HIGHLIGHTERS[(Ie)pattern]} )); then
+  typeset -gA ZSH_HIGHLIGHT_PATTERNS
+  ZSH_HIGHLIGHT_PATTERNS[':*']='fg=green'
+fi
+"###
+
+priv const FISH_PLUGIN: str = r###"# Prefaix receives the complete commandline before fish parses it.
+status is-interactive; or return
+if not set -q PREFAIX_SHELL_ID
+  set -g PREFAIX_SHELL_ID "$fish_pid-"(date +%s)"-"(random)(random)
+  set -g PREFAIX_CONVERSATION_ID ''
+  set -g PREFAIX_PREVIOUS_CONVERSATION_ID ''
+  set -g PREFAIX_STATUS ''
+end
+set -gu PREFAIX_SHELL_ID $PREFAIX_SHELL_ID
+set -gu PREFAIX_CONVERSATION_ID "$PREFAIX_CONVERSATION_ID"
+set -gu PREFAIX_PREVIOUS_CONVERSATION_ID "$PREFAIX_PREVIOUS_CONVERSATION_ID"
+set -gu PREFAIX_STATUS "$PREFAIX_STATUS"
+set -gx PREFAIX_PLUGIN_LOADED 1
+set -gx PREFAIX_SHELL fish
+set -gx PREFAIX_SHELL_VERSION $version
+set -q __prefaix_sequence; or set -g __prefaix_sequence 0
+
+function prefaix_prompt_info
+  set -l file "$__prefaix_runtime/shells/$PREFAIX_SHELL_ID/status"
+  if test -f "$file"
+    read -l value < "$file"
+    set -g PREFAIX_STATUS "$value"
+  end
+  printf '%s' "$PREFAIX_STATUS"
+end
+function __prefaix_preexec --on-event fish_preexec
+  set -g __prefaix_command "$argv[1]"
+end
+function __prefaix_postexec --on-event fish_postexec
+  set -l code $status
+  if set -q __prefaix_command; and test -n "$__prefaix_command"
+    set -ga __prefaix_recent "$code:$__prefaix_command"
+    if test (count $__prefaix_recent) -gt $__prefaix_limit
+      set -g __prefaix_recent $__prefaix_recent[-$__prefaix_limit..-1]
+    end
+    test $__prefaix_limit -eq 0; and set -e __prefaix_recent
+    set -e __prefaix_command
+  end
+end
+function __prefaix_directives
+  test -f "$__prefaix_file"; or return
+  set -l fields (string split0 < "$__prefaix_file")
+  test (math (count $fields) % 2) -eq 0; or return
+  set -l nonce ''
+  set -l conversation "$PREFAIX_CONVERSATION_ID"
+  set -l status_text "$PREFAIX_STATUS"
+  set -l buffer ''
+  set -l cursor ''
+  set -l at 1
+  while test $at -le (count $fields)
+    set -l next (math $at + 1)
+    switch $fields[$at]
+      case nonce; set nonce "$fields[$next]"
+      case conversation; set conversation "$fields[$next]"
+      case status; set status_text "$fields[$next]"
+      case buffer; set buffer "$fields[$next]"
+      case cursor; set cursor "$fields[$next]"
+    end
+    set at (math $at + 2)
+  end
+  test "$nonce" = "$__prefaix_nonce"; or return
+  if test -n "$PREFAIX_CONVERSATION_ID"; and test "$conversation" != "$PREFAIX_CONVERSATION_ID"
+    set -g PREFAIX_PREVIOUS_CONVERSATION_ID "$PREFAIX_CONVERSATION_ID"
+  end
+  set -g PREFAIX_CONVERSATION_ID "$conversation"
+  set -g PREFAIX_STATUS "$status_text"
+  commandline --replace -- "$buffer"
+  commandline --cursor (string length -- "$buffer")
+  if string match -rq '^[0-9]{1,8}$' -- "$cursor"; and test "$cursor" -le (string length -- "$buffer")
+    commandline --cursor "$cursor"
+  end
+end
+function __prefaix_history --argument-names line
+  set -q fish_private_mode; and return
+  # fish 3.6 and 4.x lack history append. Import one YAML entry and merge it.
+  # fish's history encoding escapes only backslash and newline.
+  set -l escaped (string replace -a '\\' '\\\\' -- "$line" | string collect --no-trim-newlines)
+  printf '%s' "$escaped" | read --null --nchars (math (string length -- "$escaped") - 1) escaped
+  set escaped (string replace -a \n '\n' -- "$escaped" | string collect)
+  set -l data_home "$HOME/.local/share"
+  set -q XDG_DATA_HOME; and set data_home "$XDG_DATA_HOME"
+  set -l history_name fish
+  set -q fish_history; and set history_name "$fish_history"
+  test -n "$history_name"; or return
+  command mkdir -p -- "$data_home/fish"
+  builtin history save
+  set -g __prefaix_history_line "$line"
+  set -g __prefaix_history_epoch (date +%s)
+  set -l when $__prefaix_history_epoch
+  if string match -q '3.*' -- "$version"
+    set when (math $when + 1)
+  end
+  printf '- cmd: %s\n  when: %s\n' "$escaped" "$when" >> "$data_home/fish/$history_name"_history
+end
+function __prefaix_finish_history
+  set -q __prefaix_history_epoch; or return
+  # Merge until the reader can recall this entry. A separate date process can
+  # cross a clock boundary before fish does, so elapsed time is not readiness.
+  # Keep the existing bounded wait after the client has finished.
+  for attempt in 1 2 3 4 5 6 7 8 9 10 11
+    builtin history merge
+    set -l latest ''
+    builtin history search --null --max=1 | read --null latest
+    test "$latest" = "$__prefaix_history_line"; and break
+    command sleep 0.1
+  end
+  set -e __prefaix_history_line
+  set -e __prefaix_history_epoch
+end
+function __prefaix_accept_line
+  set -l line (commandline | string collect --no-trim-newlines)
+  # commandline adds one newline; read removes exactly that byte, preserving
+  # any trailing newlines the user actually pasted into the buffer.
+  printf '%s' "$line" | read --null --nchars (math (string length -- "$line") - 1) line
+  set -l first (string split -m1 \n -- "$line")[1]
+  if not string match -q ':*' -- "$line"
+    commandline -f execute
+    return
+  end
+  if test "$__prefaix_classify" = 0; and string match -rq -- "$__prefaix_passthrough" "$first"
+    commandline -f execute
+    return
+  end
+  if test "$__prefaix_classify" = 1; or string match -rq -- "$__prefaix_classify_hint" "$first"
+    command prefaix classify -- "$line" </dev/null
+    set -l classification $status
+    if test $classification -eq 1
+      commandline -f execute
+      return
+    else if test $classification -ne 0
+      commandline -f repaint
+      return
+    end
+  end
+  set -g __prefaix_sequence (math $__prefaix_sequence + 1)
+  set -g __prefaix_nonce "$PREFAIX_SHELL_ID-$__prefaix_sequence-"(random)(random)
+  set -g __prefaix_file "$__prefaix_runtime/shells/$PREFAIX_SHELL_ID/directives"
+  set -l recent_args
+  for entry in $__prefaix_recent
+    set -a recent_args --recent "$entry"
+  end
+  __prefaix_history "$line"
+  commandline --replace ''
+  printf '\n'
+  command prefaix run --shell fish --shell-version "$version" --shell-pid "$fish_pid" --shell-id "$PREFAIX_SHELL_ID" --conversation "$PREFAIX_CONVERSATION_ID" --previous-conversation "$PREFAIX_PREVIOUS_CONVERSATION_ID" --nonce "$__prefaix_nonce" --directives "$__prefaix_file" --cwd "$PWD" $recent_args -- "$line" </dev/tty >/dev/tty 2>/dev/tty
+  __prefaix_finish_history
+  __prefaix_directives
+  set -l next_buffer (commandline | string collect)
+  if test -n "$next_buffer"
+    commandline -f repaint
+  else
+    commandline -f execute
+  end
+end
+function __prefaix_bind --on-variable fish_key_bindings
+  for mode in default insert
+    bind -M $mode \r __prefaix_accept_line
+    bind -M $mode \n __prefaix_accept_line
+  end
+end
+__prefaix_bind
+function __prefaix_abbr
+  printf '%s\n' "$argv"
+end
+abbr --add __prefaix_command --position command --regex ':[A-Za-z][-A-Za-z0-9_]*' --function __prefaix_abbr
+function __prefaix_return_status --argument-names code
+  return $code
+end
+function __prefaix_wrap_prompt --on-event fish_prompt
+  test "$__prefaix_rprompt" != off; or return
+  functions -q __prefaix_right_prompt_wrapped; and return
+  if functions -q fish_right_prompt
+    functions --copy fish_right_prompt __prefaix_original_right_prompt
+  end
+  function fish_right_prompt
+    set -l previous_status $status
+    prefaix_prompt_info
+    if functions -q __prefaix_original_right_prompt
+      test -z "$PREFAIX_STATUS"; or printf ' '
+      __prefaix_return_status $previous_status
+      __prefaix_original_right_prompt
+    end
+  end
+  function __prefaix_right_prompt_wrapped; end
+end
+if functions -q __forge_accept_line; or functions -q _forge_accept_line
+  set -gx PREFAIX_FORGE_CONFLICT 1
+  printf '%s\n' 'prefaix: remove the Forge shell plugin; both plugins bind Enter.' >&2
+end
+"###
+
+priv const BASH_PLUGIN: str = r###"# Prefaix intercepts the raw readline buffer before bash parses it.
+[[ $- == *i* ]] || return
+if [[ -z ${PREFAIX_SHELL_ID-} ]]; then
+  printf -v __prefaix_epoch '%(%s)T' -1 2>/dev/null || __prefaix_epoch=$(command date +%s)
+  PREFAIX_SHELL_ID="$$-${__prefaix_epoch}-${RANDOM}${RANDOM}"
+  PREFAIX_CONVERSATION_ID='' PREFAIX_PREVIOUS_CONVERSATION_ID='' PREFAIX_STATUS=''
+fi
+export -n PREFAIX_SHELL_ID PREFAIX_CONVERSATION_ID PREFAIX_PREVIOUS_CONVERSATION_ID PREFAIX_STATUS
+export PREFAIX_PLUGIN_LOADED=1 PREFAIX_SHELL=bash PREFAIX_SHELL_VERSION=$BASH_VERSION
+: ${__prefaix_sequence:=0}
+
+prefaix_prompt_info() {
+  local file="$__prefaix_runtime/shells/$PREFAIX_SHELL_ID/status" value
+  if [[ -f $file ]]; then IFS= read -r value < "$file"; PREFAIX_STATUS=$value; fi
+  printf '%s' "$PREFAIX_STATUS"
+}
+__prefaix_ps1() { prefaix_prompt_info; }
+__prefaix_directives() {
+  local key value nonce='' conversation=$PREFAIX_CONVERSATION_ID status_text=$PREFAIX_STATUS buffer='' cursor='' invalid=0
+  [[ -f $__prefaix_file ]] || return
+  while true; do
+    key=''
+    IFS= read -r -d '' key || { [[ -n $key ]] && invalid=1; break; }
+    IFS= read -r -d '' value || { invalid=1; break; }
+    case $key in
+      nonce) nonce=$value;; conversation) conversation=$value;; status) status_text=$value;;
+      buffer) buffer=$value;; cursor) cursor=$value;;
+    esac
+  done < "$__prefaix_file"
+  [[ $invalid == 0 && $nonce == $__prefaix_nonce ]] || return
+  if [[ -n $PREFAIX_CONVERSATION_ID && $conversation != $PREFAIX_CONVERSATION_ID ]]; then
+    PREFAIX_PREVIOUS_CONVERSATION_ID=$PREFAIX_CONVERSATION_ID
+  fi
+  PREFAIX_CONVERSATION_ID=$conversation PREFAIX_STATUS=$status_text
+  READLINE_LINE=$buffer
+  READLINE_POINT=${#READLINE_LINE}
+  if [[ $cursor =~ ^[0-9]+$ && ${#cursor} -le 8 ]] && (( 10#$cursor <= ${#buffer} )); then READLINE_POINT=$((10#$cursor)); fi
+  # Bash 4 uses byte offsets; Bash 5 changed bind -x to character offsets.
+  if (( BASH_VERSINFO[0] < 5 )); then
+    local prefix=${buffer:0:READLINE_POINT}
+    local LC_ALL=C
+    READLINE_POINT=${#prefix}
+  fi
+}
+__prefaix_run() {
+  local line=$1 entry
+  local __prefaix_nonce="$PREFAIX_SHELL_ID-$((++__prefaix_sequence))-$RANDOM$RANDOM"
+  local __prefaix_file="$__prefaix_runtime/shells/$PREFAIX_SHELL_ID/directives"
+  local recent_args=()
+  for entry in "${__prefaix_recent[@]}"; do recent_args+=(--recent "$entry"); done
+  command prefaix run --shell bash --shell-version "$BASH_VERSION" --shell-pid "$$" --shell-id "$PREFAIX_SHELL_ID" --conversation "$PREFAIX_CONVERSATION_ID" --previous-conversation "$PREFAIX_PREVIOUS_CONVERSATION_ID" --nonce "$__prefaix_nonce" --directives "$__prefaix_file" --cwd "$PWD" "${recent_args[@]}" -- "$line" </dev/tty >/dev/tty 2>/dev/tty
+  __prefaix_directives
+}
+
+pfx() {
+  local line
+  if (( $# )); then line="$*"; else IFS= read -e -r -p ': ' line || return; fi
+  READLINE_LINE=''
+  __prefaix_run ": $line"
+  [[ -z $READLINE_LINE ]] || printf '%s\n' "$READLINE_LINE"
+}
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+  if [[ -z ${__prefaix_degraded_notice-} ]]; then
+    printf '%s\n' 'prefaix: bash 4.4+ enables : interception. Run brew install bash; use pfx meanwhile.' >&2
+    __prefaix_degraded_notice=1
+  fi
+  return
+fi
+
+declare -p __prefaix_recent >/dev/null 2>&1 || __prefaix_recent=()
+__prefaix_noop() { :; }
+__prefaix_step2() {
+  local map
+  for map in emacs-standard vi-insert vi-command; do
+    if [[ $1 == edit ]]; then bind -m "$map" -x '"\C-x\C-_2": __prefaix_noop';
+    else bind -m "$map" '"\C-x\C-_2": accept-line'; fi
+  done
+}
+__prefaix_dispatch() {
+  local line=$READLINE_LINE first=${READLINE_LINE%%$'\n'*}
+  __prefaix_step2 run
+  local pass=0 classification=0
+  if [[ $line != :* || ${__prefaix_continuation-} == 1 ]]; then pass=1
+  elif [[ $__prefaix_classify == 0 && $first =~ $__prefaix_passthrough ]]; then pass=1
+  elif [[ $__prefaix_classify == 1 || $first =~ $__prefaix_classify_hint ]]; then
+    command prefaix classify -- "$line" </dev/null
+    classification=$?
+    if (( classification == 1 )); then pass=1
+    elif (( classification != 0 )); then __prefaix_step2 edit; return; fi
+  fi
+  if (( pass )); then
+    if [[ ${__prefaix_continuation-} == 1 ]]; then
+      __prefaix_pending+=$'\n'"$line"
+    else __prefaix_pending=$line; fi
+    __prefaix_command=$__prefaix_pending
+    return
+  fi
+  __prefaix_in_turn=1
+  history -s -- "$line"
+  READLINE_LINE=''
+  printf '\n'
+  __prefaix_run "$line"
+  [[ -z $READLINE_LINE ]] || __prefaix_step2 edit
+  __prefaix_in_turn=''
+}
+__prefaix_bind() {
+  local map
+  for map in emacs-standard vi-insert vi-command; do
+    bind -m "$map" -x '"\C-x\C-_1": __prefaix_dispatch'
+    bind -m "$map" '"\C-x\C-_2": accept-line'
+    bind -m "$map" '"\C-m": "\C-x\C-_1\C-x\C-_2"'
+    bind -m "$map" '"\C-j": "\C-x\C-_1\C-x\C-_2"'
+  done
+}
+__prefaix_preexec() { __prefaix_command=$1; }
+__prefaix_debug() {
+  [[ -z ${__prefaix_at_prompt-} || -n ${__prefaix_in_turn-} || $BASH_COMMAND == __prefaix_* ]] && return
+  __prefaix_at_prompt=''
+  __prefaix_command=${__prefaix_pending-}
+  __prefaix_pending=''
+}
+__prefaix_precmd() {
+  local code=$?
+  if [[ -n ${__prefaix_command-} ]]; then
+    __prefaix_recent+=("$code:$__prefaix_command")
+    (( ${#__prefaix_recent[@]} > __prefaix_limit )) && __prefaix_recent=("${__prefaix_recent[@]: -__prefaix_limit}")
+    (( __prefaix_limit == 0 )) && __prefaix_recent=()
+    __prefaix_command=''
+  fi
+  __prefaix_at_prompt=1 __prefaix_continuation=''
+  prefaix_prompt_info >/dev/null
+  return "$code"
+}
+__prefaix_bind
+# Expanding PS2 marks continuation without spawning or printing anything.
+declare -a __prefaix_empty
+if [[ $PS2 != *'__prefaix_continuation=1'* ]]; then
+  PS2='${__prefaix_empty[__prefaix_continuation=1]}'"$PS2"
+fi
+if [[ ${__prefaix_hooks_loaded-} != 1 ]]; then
+  if declare -p preexec_functions >/dev/null 2>&1; then
+    preexec_functions+=(__prefaix_preexec)
+    precmd_functions=(__prefaix_precmd "${precmd_functions[@]}")
+  else
+    if [[ -z $(trap -p DEBUG) ]]; then trap '__prefaix_debug' DEBUG; fi
+    if declare -p PROMPT_COMMAND 2>/dev/null | builtin read -r _; then
+      if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a '* ]]; then
+        PROMPT_COMMAND=(__prefaix_precmd "${PROMPT_COMMAND[@]}")
+      else PROMPT_COMMAND="__prefaix_precmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}"; fi
+    else PROMPT_COMMAND=__prefaix_precmd; fi
+  fi
+  __prefaix_hooks_loaded=1
+fi
+if [[ -n ${BLE_VERSION-}${_ble_version-} ]]; then
+  export PREFAIX_BLE_CONFLICT=1
+  printf '%s\n' 'prefaix: ble.sh is unsupported; disable one of the two integrations.' >&2
+fi
+if declare -F __forge_accept_line >/dev/null || declare -F _forge_accept_line >/dev/null; then
+  export PREFAIX_FORGE_CONFLICT=1
+  printf '%s\n' 'prefaix: remove the Forge shell plugin; both plugins bind Enter.' >&2
+fi
+"###
+
+priv fn shell_quote(value: str, shell: prefaix.core.ShellKind) -> str fails { prefaix.core.PrefaixError } {
+    for i in 0..value.len() {
+        if value.byte(i) == 0 {
+            fail prefaix.core.PrefaixError.new(.Usage, "Shell configuration cannot contain NUL")
+        }
+    }
+    let quoted = match shell {
+        .Fish => value.replace("\\", "\\\\").replace("'", "\\'")
+        .Zsh | .Bash => value.replace("'", "'\\''")
+    }
+    "'$quoted'"
+}
+
+priv fn push_setting(
+    mut out: std.bytes.Bytes,
+    shell: prefaix.core.ShellKind,
+    key: str,
+    val: str,
+) fails { prefaix.core.PrefaixError } {
+    let q = shell_quote(val, shell)?
+    match shell {
+        .Fish => {
+            out.push_str("set -g __prefaix_")
+            out.push_str(key)
+            out.push_str(" ")
+            out.push_str(q)
+            out.push_byte('\n')
+        }
+        .Zsh | .Bash => {
+            out.push_str("__prefaix_")
+            out.push_str(key)
+            out.push_str("=")
+            out.push_str(q)
+            out.push_byte('\n')
+        }
+    }
+}
+
+pub fn init_shell(
+    shell: prefaix.core.ShellKind,
+    config: prefaix.core.PrefaixConfig,
+    paths: prefaix.core.PrefaixPaths,
+) -> str fails { prefaix.core.PrefaixError } {
+    let pattern = match shell {
+        .Fish => config.grammar.passthrough.clone()
+        .Zsh | .Bash => config.grammar.passthrough.replace("\\s", "[[:space:]]").replace("(?:", "(")
+    }
+    let classify = if config.grammar.passthrough == DEFAULT_PASSTHROUGH { "0" } else { "1" }
+    let out = std.bytes.Bytes.new()
+    push_setting(mut out, shell, "runtime", paths.runtime_dir)?
+    push_setting(mut out, shell, "passthrough", pattern)?
+    push_setting(mut out, shell, "limit", "${config.context.recent_commands}")?
+    push_setting(mut out, shell, "classify", classify)?
+    push_setting(mut out, shell, "classify_hint", "^:[[:space:]]*([^[:alnum:][:space:]_]|$)")?
+    push_setting(mut out, shell, "rprompt", config.ui.rprompt.as_str())?
+    push_setting(mut out, shell, "osc_mode", config.ui.osc133.as_str())?
+    match shell {
+        .Zsh => out.push_str(ZSH_PLUGIN)
+        .Fish => out.push_str(FISH_PLUGIN)
+        .Bash => out.push_str(BASH_PLUGIN)
+    }
+    out.to_str() ?? ""
+}

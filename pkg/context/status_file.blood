@@ -1,0 +1,13 @@
+namespace prefaix.context
+
+/// Atomically writes the shell's data-only status cache file (`$RUNTIME/shells/<shellId>/status`).
+pub fn write_shell_status(
+    paths: prefaix.core.PrefaixPaths,
+    shell_id: str,
+    text: str,
+) needs { std.sys.Fs } fails { prefaix.core.PrefaixError, std.sys.IoError } {
+    let files = prefaix.core.shell_runtime_files(paths, shell_id)?
+    std.sys.Fs.make_dir_all(files.dir)?
+    let content = "$text\n"
+    std.sys.Fs.write_atomic(files.status, content)?
+}

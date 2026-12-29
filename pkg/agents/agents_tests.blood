@@ -1,0 +1,339 @@
+namespace prefaix.agents
+
+priv fn test_context() -> prefaix.core.ShellContext {
+    prefaix.core.ShellContext {
+        shell: prefaix.core.ShellInfo { kind: .Zsh, version: "5.9", shell_id: "1-1-a", pid: 1 },
+        cwd: "/tmp",
+    }
+}
+
+test "FakeSession contract: streams, settles once, tracks state and last text" {
+    let opts = prefaix.core.OpenOptions { root: "/tmp", env: Map.new() }
+    let s = FakeSession.new("pfx-1", opts, "hello", .None)
+    s.start_prompt(prefaix.core.PromptInput { text: "hi", context: test_context() })?
+    let settled_count: u64 = 0
+    let saw_text = false
+    for _ in 0..20u64 {
+        let evs = s.poll_events()
+        if evs.is_empty() { break }
+        for ev in evs {
+            if ev is .TextDelta { .. } { saw_text = true }
+            if ev is .Settled { stop_reason: .Stop, .. } { settled_count += 1 }
+        }
+    }
+    assert saw_text
+    assert settled_count == 1
+    assert s.last_assistant_text() is .Some(_)
+    assert s.state().busy == false
+}
+
+test "FakeSession dialog round-trip reflects answer" {
+    let opts = prefaix.core.OpenOptions { root: "/tmp", env: Map.new() }
+    let s = FakeSession.new("pfx-2", opts, "dialog", .None)
+    s.start_prompt(prefaix.core.PromptInput { text: "ask me", context: test_context() })?
+    let asked = false
+    let answered = false
+    for _ in 0..30u64 {
+        let evs = s.poll_events()
+        for ev in evs {
+            if ev is .UiRequest { id, .. } {
+                asked = true
+                s.respond_ui(id, .Value { value: "main" })
+            }
+            if ev is .TextDelta { text, .. } {
+                if text.contains("Working on main") { answered = true }
+            }
+        }
+        if !s.busy { break }
+    }
+    assert asked && answered
+}
+
+test "FakeSession abort settles with Aborted and frees session" {
+    let opts = prefaix.core.OpenOptions { root: "/tmp", env: Map.new() }
+    let s = FakeSession.new("pfx-3", opts, "long", .None)
+    s.start_prompt(prefaix.core.PromptInput { text: "go", context: test_context() })?
+    let _ = s.poll_events()
+    s.abort()
+    let evs = s.poll_events()
+    assert evs.len() == 1
+    assert evs[0] == .Settled { stop_reason: .Aborted, error: .None }
+    assert !s.state().busy
+}
+
+test "Registry.Layer satisfies AgentDriver contract end-to-end" {
+    let config = prefaix.core.default_config()
+    config.agent.backend = .Fake
+    let env: Map<str, str> = Map.new()
+    env.insert("PREFAIX_FAKE_SCENARIO", "hello")
+    let reg = Registry.from_config(config, "/tmp/prefaix-test", env)
+    provide {
+        std.sys.MemFs
+        std.sys.Clock.Fixed
+        std.sys.Process.Test
+        Registry.Layer(move reg)
+    } {
+        assert prefaix.core.AgentDriver.backend_id() == "fake"
+        assert prefaix.core.AgentDriver.probe().usable
+        let h = prefaix.core.AgentDriver.open(prefaix.core.OpenOptions { root: "/tmp", env: Map.new() })?
+        assert prefaix.core.AgentDriver.is_alive(h)
+        let models = prefaix.core.AgentDriver.list_models(h)?
+        assert models.len() >= 2
+        prefaix.core.AgentDriver.set_model(h, prefaix.core.ModelRef { provider: "fake", id: "fake-slow" })?
+        prefaix.core.AgentDriver.set_thinking(h, "high")?
+        prefaix.core.AgentDriver.rename(h, "Blood Test")?
+        let st = prefaix.core.AgentDriver.state(h)?
+        assert st.thinking == .Some("high")
+        assert st.name == .Some("Blood Test")
+
+        // Command proposal mode emits SetBuffer.
+        prefaix.core.AgentDriver.start_prompt(h, prefaix.core.PromptInput {
+            text: "list files",
+            context: test_context(),
+            command_proposal: true,
+        })?
+        let saw_buf = false
+        let saw_settled = false
+        for _ in 0..20u64 {
+            let evs = prefaix.core.AgentDriver.poll_events(h, 0)?
+            if evs.is_empty() { break }
+            for ev in evs {
+                if ev is .SetBuffer { .. } { saw_buf = true }
+                if ev is .Settled { .. } { saw_settled = true }
+            }
+        }
+        assert saw_buf && saw_settled
+
+        let cmp = prefaix.core.AgentDriver.compact(h, .Some("focus"))?
+        assert cmp.summary is .Some(_)
+        prefaix.core.AgentDriver.close(h)
+        assert !prefaix.core.AgentDriver.is_alive(h)
+    }
+}
+
+test "TurnMapper maps recorded pi JSONL stream, proposals, and settles once" {
+    let m = TurnMapper.new(.Command)
+    let e1 = m.map_line("{\"type\":\"agent_start\"}", 100)
+    assert e1.len() == 1 && e1[0] == .TurnStart
+
+    let e2 = m.map_line("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"hello\"}}", 110)
+    assert e2.len() == 1 && e2[0] == .TextDelta { block: 0, text: "hello" }
+
+    let e3 = m.map_line("{\"type\":\"tool_execution_start\",\"toolCallId\":\"tc1\",\"toolName\":\"bash\",\"args\":{\"command\":\"bun test\"}}", 120)
+    assert e3.len() == 1 && e3[0] == .ToolStart { id: "tc1", name: "bash", summary: "$ bun test" }
+
+    let e4 = m.map_line("{\"type\":\"tool_execution_end\",\"toolCallId\":\"tc1\",\"isError\":false,\"result\":{\"added\":3,\"removed\":1}}", 150)
+    assert e4.len() == 1 && e4[0] == .ToolEnd { id: "tc1", ok: true, summary: .Some("+3 −1"), ms: .Some(30) }
+
+    let _ = m.map_line("{\"type\":\"tool_execution_start\",\"toolCallId\":\"tc2\",\"toolName\":\"propose_command\",\"args\":{}}", 160)
+    let e_prop = m.map_line("{\"type\":\"tool_execution_end\",\"toolCallId\":\"tc2\",\"isError\":false,\"result\":{\"details\":{\"command\":\"git status\",\"explanation\":\"Check status\"}}}", 170)
+    assert e_prop.len() == 3
+    assert e_prop[1] == .SetBuffer { text: "git status" }
+    assert e_prop[2] == .Notice { level: .Info, text: "Check status", source: .None }
+
+    let e5 = m.map_line("{\"type\":\"agent_settled\"}", 200)
+    assert e5.len() == 1 && e5[0] == .Settled { stop_reason: .Stop, error: .None }
+
+    // Stray record after settle produces nothing.
+    let e6 = m.map_line("{\"type\":\"agent_settled\"}", 210)
+    assert e6.is_empty()
+}
+
+test "embedded pi-bridge.mjs writes atomically under MemFs" {
+    provide { std.sys.MemFs } {
+        assert bridge_source_len() > 1000
+        let p = ensure_bridge_file("/tmp/run/bridge")?
+        assert std.sys.Fs.exists(p)?
+        let txt = std.sys.Fs.read_text(p)?
+        assert txt.contains("PREFAIX_BRIDGE_DIR")
+    }
+}
+
+priv fn find_fixture_file(name: str) -> str needs { std.sys.Fs } fails { prefaix.core.PrefaixError } {
+    let cwd = (try std.sys.Fs.resolve(".")).ok() ?? "."
+    let cands: Vec<str> = [
+        std.path.join(cwd, "fixtures/pi/recorded/$name"),
+        std.path.join(cwd, "../fixtures/pi/recorded/$name"),
+        std.path.join(cwd, "../../fixtures/pi/recorded/$name"),
+    ]
+    for c in cands {
+        if (try std.sys.Fs.exists(c)).ok() ?? false {
+            return c.clone()
+        }
+    }
+    fail prefaix.core.PrefaixError.new(.Internal, "recorded pi fixture not found: $name")
+}
+
+priv fn replay_recorded_fixture(name: str) -> Vec<prefaix.core.AgentEvent> needs { std.sys.Fs } fails { prefaix.core.PrefaixError } {
+    let path = find_fixture_file(name)?
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = txt_opt else {
+        fail prefaix.core.PrefaixError.new(.Internal, "failed reading fixture $path")
+    }
+    let mapper = TurnMapper.new(.None)
+    let out: Vec<prefaix.core.AgentEvent> = []
+    let now_ms: u64 = 1000
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed.contains("\"untilCommand\":\"abort\"") {
+            mapper.mark_aborted()
+            continue
+        }
+        now_ms += 10
+        let evs = mapper.map_line(trimmed, now_ms)
+        for ev in evs {
+            out.push(ev.clone())
+        }
+    }
+    out
+}
+
+test "TurnMapper replays all 11 recorded pi 1.0.4 JSONL fixtures faithfully" {
+    provide { std.sys.SystemFs } {
+        // 1. stream.jsonl: streams full text, tracks usage, settles once with Stop.
+        let s_evs = replay_recorded_fixture("stream.jsonl")?
+        let s_text = ""
+        let s_settled: u64 = 0
+        let s_usage = false
+        for ev in s_evs {
+            match ev {
+                .TextDelta { text, .. } => { s_text = "$s_text$text" }
+                .Usage { input, output, .. } if input > 0 && output > 0 => { s_usage = true }
+                .Settled { stop_reason: .Stop, .. } => { s_settled += 1 }
+                _ => ()
+            }
+        }
+        assert s_text.contains("S1_CONTINUITY_7ac30fc6")
+        assert s_usage && s_settled == 1
+
+        // 2. bridge.jsonl: select UI request, notify, status, set_editor_text, answer, Stop.
+        let b_evs = replay_recorded_fixture("bridge.jsonl")?
+        let b_ui = false
+        let b_notice = false
+        let b_status = false
+        let b_buf = false
+        let b_settled: u64 = 0
+        for ev in b_evs {
+            match ev {
+                .UiRequest { kind: .Select, title, .. } if title == "Which branch?" => { b_ui = true }
+                .Notice { text, .. } if text == "S9 selected main" => { b_notice = true }
+                .Status { key, .. } if key == "s9" => { b_status = true }
+                .SetBuffer { text } if text == "echo suggestion-waits-for-enter" => { b_buf = true }
+                .Settled { stop_reason: .Stop, .. } => { b_settled += 1 }
+                _ => ()
+            }
+        }
+        assert b_ui && b_notice && b_status && b_buf && b_settled == 1
+
+        // 3. abort-text.jsonl: streams text and settles once with Aborted.
+        let at_evs = replay_recorded_fixture("abort-text.jsonl")?
+        let at_text = false
+        let at_aborted: u64 = 0
+        for ev in at_evs {
+            match ev {
+                .TextDelta { .. } => { at_text = true }
+                .Settled { stop_reason: .Aborted, .. } => { at_aborted += 1 }
+                _ => ()
+            }
+        }
+        assert at_text && at_aborted == 1
+
+        // 4. abort-tool.jsonl: emits ToolStart + ToolEnd and settles once with Aborted.
+        let atl_evs = replay_recorded_fixture("abort-tool.jsonl")?
+        let atl_start = false
+        let atl_end = false
+        let atl_aborted: u64 = 0
+        for ev in atl_evs {
+            match ev {
+                .ToolStart { .. } => { atl_start = true }
+                .ToolEnd { .. } => { atl_end = true }
+                .Settled { stop_reason: .Aborted, .. } => { atl_aborted += 1 }
+                _ => ()
+            }
+        }
+        assert atl_start && atl_end && atl_aborted == 1
+
+        // 5-7. Compaction fixtures (manual, overflow, threshold).
+        let cm_evs = replay_recorded_fixture("compact-manual.jsonl")?
+        let cm_start = false
+        let cm_end = false
+        for ev in cm_evs {
+            match ev {
+                .Compaction { phase: .Start, .. } => { cm_start = true }
+                .Compaction { phase: .End, .. } => { cm_end = true }
+                _ => ()
+            }
+        }
+        assert cm_start && cm_end
+
+        for cfile in ["compact-overflow.jsonl", "compact-threshold.jsonl"] {
+            let cevs = replay_recorded_fixture(cfile)?
+            let c_start = false
+            let c_end = false
+            let c_settled: u64 = 0
+            for ev in cevs {
+                match ev {
+                    .Compaction { phase: .Start, .. } => { c_start = true }
+                    .Compaction { phase: .End, .. } => { c_end = true }
+                    .Settled { stop_reason: .Stop, .. } => { c_settled += 1 }
+                    _ => ()
+                }
+            }
+            assert c_start && c_end && c_settled == 1
+        }
+
+        // 8. kill-text.jsonl: streams text without settling (child terminated).
+        let kt_evs = replay_recorded_fixture("kill-text.jsonl")?
+        let kt_text = false
+        let kt_settled: u64 = 0
+        for ev in kt_evs {
+            match ev {
+                .TextDelta { .. } => { kt_text = true }
+                .Settled { .. } => { kt_settled += 1 }
+                _ => ()
+            }
+        }
+        assert kt_text && kt_settled == 0
+
+        // 9-11. Auto-retry fixtures (abort, exhausted, success).
+        let ra_evs = replay_recorded_fixture("retry-abort.jsonl")?
+        let ra_retry = false
+        let ra_settled: u64 = 0
+        for ev in ra_evs {
+            match ev {
+                .Retry { .. } => { ra_retry = true }
+                .Settled { stop_reason: .Aborted, .. } => { ra_settled += 1 }
+                _ => ()
+            }
+        }
+        assert ra_retry && ra_settled == 1
+
+        let re_evs = replay_recorded_fixture("retry-exhausted.jsonl")?
+        let re_retry = false
+        let re_err: u64 = 0
+        for ev in re_evs {
+            match ev {
+                .Retry { .. } => { re_retry = true }
+                .Settled { stop_reason: .Error, .. } => { re_err += 1 }
+                _ => ()
+            }
+        }
+        assert re_retry && re_err == 1
+
+        let rs_evs = replay_recorded_fixture("retry-success.jsonl")?
+        let rs_retry = false
+        let rs_text = false
+        let rs_stop: u64 = 0
+        for ev in rs_evs {
+            match ev {
+                .Retry { .. } => { rs_retry = true }
+                .TextDelta { .. } => { rs_text = true }
+                .Settled { stop_reason: .Stop, .. } => { rs_stop += 1 }
+                _ => ()
+            }
+        }
+        assert rs_retry && rs_text && rs_stop == 1
+    }
+}
+

@@ -1,0 +1,255 @@
+namespace prefaix.context
+
+pub const REDACTED: str = "‹redacted›"
+pub const REDACTED_KEY: str = "‹redacted key›"
+
+priv fn replace_all_regex(text: str, matcher: regex.Matcher, repl: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0
+    while pos <= n {
+        let hit = matcher.find_bytes_at(text, pos)
+        let .Some(sp) = hit else { break }
+        if sp.lo > pos {
+            let seg: view str = text[pos..sp.lo]
+            out.push_str(seg.to_owned())
+        }
+        out.push_str(repl)
+        if sp.hi == sp.lo {
+            if pos < n {
+                out.push_byte(text.byte(pos))
+            }
+            pos += 1
+        } else {
+            pos = sp.hi
+        }
+    }
+    if pos < n {
+        let tail: view str = text[pos..]
+        out.push_str(tail.to_owned())
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn replace_pem_keys(text: str) -> str {
+    let start_marker = "-----BEGIN "
+    let end_marker = "PRIVATE KEY-----"
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        let b_pos: Option<u64> = try text.find_from(start_marker, pos)
+        let .Some(s_idx) = b_pos else {
+            let tail: view str = text[pos..]
+            out.push_str(tail.to_owned())
+            break
+        }
+        let e1: Option<u64> = try text.find_from("-----END ", s_idx + start_marker.len())
+        if e1 is .Some(end_start) {
+            let e2: Option<u64> = try text.find_from(end_marker, end_start)
+            if e2 is .Some(end_tail) {
+                let block_end = end_tail + end_marker.len()
+                let before: view str = text[pos..s_idx]
+                out.push_str(before.to_owned())
+                let matched: view str = text[s_idx..block_end]
+                if matched.to_owned().contains("\n") {
+                    out.push_str(REDACTED_KEY)
+                } else {
+                    out.push_str(REDACTED)
+                }
+                pos = block_end
+                continue
+            }
+        }
+        let before: view str = text[pos..s_idx + start_marker.len()]
+        out.push_str(before.to_owned())
+        pos = s_idx + start_marker.len()
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_secret_var_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with("_file") || lower.ends_with("_path") || lower.ends_with("_dir") || lower.ends_with("_cmd") {
+        return false
+    }
+    lower.contains("key")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("pass")
+        || lower.contains("auth")
+        || lower.contains("cookie")
+}
+
+priv fn redact_named_assignments(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if is_ident_char(text.byte(i)) && (i == 0 || !is_ident_char(text.byte(i - 1))) {
+            let start = i
+            while i < n && is_ident_char(text.byte(i)) { i += 1 }
+            let name_v: view str = text[start..i]
+            let name = name_v.to_owned()
+            let after_name = i
+            while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+            if i < n && text.byte(i) == '=' && is_secret_var_name(name) {
+                i += 1
+                while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+                let prefix_v: view str = text[start..i]
+                out.push_str(prefix_v.to_owned())
+                if i < n && (text.byte(i) == '"' || text.byte(i) == '\'') {
+                    let q = text.byte(i)
+                    i += 1
+                    while i < n && text.byte(i) != q { i += 1 }
+                    if i < n { i += 1 }
+                    out.push_byte(q)
+                    out.push_str(REDACTED)
+                    out.push_byte(q)
+                } else {
+                    while i < n && text.byte(i) != ' ' && text.byte(i) != '\t' && text.byte(i) != '\n' && text.byte(i) != '\r' {
+                        i += 1
+                    }
+                    out.push_str(REDACTED)
+                }
+                continue
+            }
+            let raw_v: view str = text[start..after_name]
+            out.push_str(raw_v.to_owned())
+            i = after_name
+            continue
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn redact_secret_flags(text: str) -> str {
+    let flags: Vec<str> = ["--password", "--passwd", "--token", "--secret", "--api-key", "--api_key", "--apikey", "--auth"]
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let matched_len: u64 = 0
+        if text.byte(i) == '-' && i + 1 < n && text.byte(i + 1) == '-' {
+            let rem_v: view str = text[i..]
+            let rem_lower = std.text.ascii_lower_str(rem_v.to_owned())
+            for f in flags {
+                if rem_lower.starts_with(f) {
+                    let flen = f.len()
+                    if i + flen < n {
+                        let sep = text.byte(i + flen)
+                        if sep == '=' || sep == ' ' || sep == '\t' {
+                            matched_len = flen
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if matched_len > 0 {
+            let fv: view str = text[i..i + matched_len]
+            out.push_str(fv.to_owned())
+            i += matched_len
+            if text.byte(i) == '=' {
+                out.push_byte('=')
+                i += 1
+            } else {
+                while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t') {
+                    out.push_byte(text.byte(i))
+                    i += 1
+                }
+            }
+            if i < n && (text.byte(i) == '"' || text.byte(i) == '\'') {
+                let q = text.byte(i)
+                i += 1
+                while i < n && text.byte(i) != q { i += 1 }
+                if i < n { i += 1 }
+                out.push_byte(q)
+                out.push_str(REDACTED)
+                out.push_byte(q)
+            } else {
+                while i < n && text.byte(i) != ' ' && text.byte(i) != '\t' && text.byte(i) != '\n' && text.byte(i) != '\r' {
+                    i += 1
+                }
+                out.push_str(REDACTED)
+            }
+            continue
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn redact_url_credentials(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0
+    while pos < n {
+        let sep_opt: Option<u64> = try text.find_from("://", pos)
+        let .Some(scheme_end) = sep_opt else {
+            let tail: view str = text[pos..]
+            out.push_str(tail.to_owned())
+            break
+        }
+        let auth_start = scheme_end + 3
+        let j = auth_start
+        let colon_at: Option<u64> = .None
+        let at_sign: Option<u64> = .None
+        while j < n {
+            let b = text.byte(j)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/' { break }
+            if b == ':' && colon_at is .None { colon_at = .Some(j) }
+            if b == '@' { at_sign = .Some(j); break }
+            j += 1
+        }
+        if colon_at is .Some(c_idx) && at_sign is .Some(a_idx) && c_idx + 1 < a_idx {
+            let before: view str = text[pos..c_idx + 1]
+            out.push_str(before.to_owned())
+            out.push_str(REDACTED)
+            out.push_byte('@')
+            pos = a_idx + 1
+            continue
+        }
+        let before: view str = text[pos..auth_start]
+        out.push_str(before.to_owned())
+        pos = auth_start
+    }
+    out.to_str() ?? text.clone()
+}
+
+pub fn redact(text: str, enabled: bool, extra_patterns: Vec<str>) -> str {
+    if !enabled || text.is_empty() {
+        return text.clone()
+    }
+    let out = replace_pem_keys(text)
+    let shapes: Vec<str> = [
+        "\\bsk-[A-Za-z0-9_-]{16,}",
+        "\\bgh[pousr]_[A-Za-z0-9]{16,}",
+        "\\bxox[abprs]-[A-Za-z0-9-]{10,}",
+        "\\bAKIA[0-9A-Z]{12,}\\b",
+        "\\bAIza[A-Za-z0-9_-]{20,}",
+        "\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}",
+    ]
+    let opts = regex.CompileOptions {}
+    for pat in shapes {
+        if (try regex.Matcher.compile(pat, opts)).ok() is .Some(m) {
+            out = replace_all_regex(out, m, REDACTED)
+        }
+    }
+    out = redact_url_credentials(out)
+    out = redact_named_assignments(out)
+    out = redact_secret_flags(out)
+    for custom in extra_patterns {
+        if (try regex.Matcher.compile(custom, opts)).ok() is .Some(m) {
+            out = replace_all_regex(out, m, REDACTED)
+        }
+    }
+    out
+}

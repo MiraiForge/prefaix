@@ -1,0 +1,13 @@
+Package {
+    name: "prefaix"
+    entry: "prefaix.main"
+    deps: [
+        Dep { name: "prefaix.core" }
+        Dep { name: "prefaix.shells" }
+        Dep { name: "prefaix.context", caps: [.Env, .Fs, .Process] }
+        Dep { name: "prefaix.client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio, .Tty] }
+        Dep { name: "prefaix.daemon", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "prefaix.agents", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler] }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

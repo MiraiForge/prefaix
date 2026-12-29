@@ -1,0 +1,488 @@
+namespace prefaix.agents
+
+pub const PI_ID: str = "pi"
+
+pub fn pi_capabilities() -> prefaix.core.Capabilities {
+    prefaix.core.Capabilities {
+        steer: true,
+        follow_up: true,
+        abort: true,
+        models: true,
+        thinking_levels: true,
+        compact: true,
+        slash_commands: true,
+        skills: true,
+        ui_dialogs: true,
+        context_sections: true,
+        personas_without_respawn: true,
+        command_proposals: true,
+        handoff_tui: true,
+    }
+}
+
+/// No-model probe: checks whether `pi` is installed and reports its version.
+pub fn probe_pi(bin: str) -> prefaix.core.ProbeResult needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: bin.clone(),
+        args: ["--version"],
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 5_000_000_000,
+    }
+    let maybe_out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match maybe_out {
+        .Some(out) => {
+            let ver = std.text.from_utf8_lossy(out.stdout).trim()
+            prefaix.core.ProbeResult {
+                installed: true,
+                usable: true,
+                version: if ver.is_empty() { .None } else { .Some(ver) },
+            }
+        }
+        .None => prefaix.core.ProbeResult {
+            installed: false,
+            usable: false,
+            problem: .Some("cannot run \"$bin --version\""),
+            hint: .Some("Install pi or set agent.pi.bin in config.toml."),
+        }
+    }
+}
+
+pub struct PiSession {
+    pub child: Option<std.sys.IoChild>
+    pub native: prefaix.core.NativeRef
+    pub root: str
+    pub bin: str
+    pub buf: str
+    pub req_seq: u64
+    pub busy: bool
+    pub mapper: TurnMapper
+    pub last_text: Option<str>
+    pub current_block_text: str
+    pub model: Option<prefaix.core.ModelRef>
+    pub thinking: Option<str>
+    pub title: Option<str>
+    pub usage: prefaix.core.Usage
+    pub context_pct: Option<f64>
+    pub bridge_dir: Option<str>
+}
+
+priv fn next_req_id(mut s: PiSession) -> str {
+    s.req_seq += 1
+    "p${s.req_seq}"
+}
+
+priv fn restore_child(mut slot: Option<std.sys.IoChild>, move ch: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut slot, .Some(move ch))
+    match move old {
+        .Some(prev) => prev.abort()
+        .None => ()
+    }
+}
+
+pub fn PiSession.open(
+    config: prefaix.core.PiConfig,
+    runtime_dir: str,
+    options: prefaix.core.OpenOptions,
+) -> PiSession needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let args: Vec<str> = ["--mode", "rpc"]
+    if config.extensions == .NoneMode {
+        args.push("--no-extensions")
+    }
+    let bridge_dir = std.path.join(runtime_dir, "bridge")
+    let bridge_path_opt: Option<str> = try ensure_bridge_file(bridge_dir)
+    if bridge_path_opt is .Some(bp) {
+        args.push("-e")
+        args.push(bp)
+    }
+    if config.session_dir is .Some(sd) {
+        args.push("--session-dir")
+        args.push(sd.clone())
+    }
+    if options.resume is .Some(nr) {
+        if nr.session_file is .Some(sf) {
+            args.push("--session")
+            args.push(sf.clone())
+        }
+    }
+    if options.model is .Some(m) {
+        args.push("--provider")
+        args.push(m.provider.clone())
+        args.push("--model")
+        args.push(m.id.clone())
+    } else if config.model is .Some(m_str) {
+        args.push("--model")
+        args.push(m_str.clone())
+    }
+    if options.thinking is .Some(th) {
+        args.push("--thinking")
+        args.push(th.clone())
+    } else if config.thinking is .Some(th) {
+        args.push("--thinking")
+        args.push(th.clone())
+    }
+    for extra in config.extra_args {
+        args.push(extra.clone())
+    }
+
+    let env_map = options.env.clone()
+    env_map.insert(BRIDGE_DIR_ENV.clone(), bridge_dir.clone())
+    let env_entries = prefaix.context.env_to_entries(env_map)
+
+    let cmd = std.sys.Command {
+        program: config.bin.clone(),
+        args,
+        cwd: options.root.clone(),
+        env: .Some(env_entries),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let spawn_res = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let .Ok(child) = spawn_res else {
+        fail prefaix.core.PrefaixError.new(.AgentUnavailable, "failed to spawn pi (${config.bin})")
+    }
+
+    let session = PiSession {
+        child: .Some(move child),
+        native: options.resume.clone() ?? prefaix.core.NativeRef {},
+        root: options.root.clone(),
+        bin: config.bin.clone(),
+        buf: "",
+        req_seq: 0,
+        busy: false,
+        mapper: TurnMapper.new(.None),
+        last_text: .None,
+        current_block_text: "",
+        model: options.model.clone(),
+        thinking: options.thinking.clone(),
+        title: options.title.clone(),
+        usage: prefaix.core.Usage {},
+        context_pct: .None,
+        bridge_dir: .Some(bridge_dir),
+    }
+    // Query initial state to discover native sessionFile/sessionId; tolerate unavailable initial state.
+    try {
+        session.refresh_state()?
+    } catch {
+        prefaix.core.PrefaixError { message, .. } => {
+            session.mapper.last_error = .Some(message)
+        }
+    }
+    session
+}
+
+priv fn write_rpc_line(mut s: PiSession, line: str) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let .Some(ch) = std.mem.take(mut s.child) else {
+        fail prefaix.core.PrefaixError.new(.AgentUnavailable, "pi session is closed")
+    }
+    let payload = "$line\n"
+    let res = try ch.write_all(payload)
+    restore_child(mut s.child, move ch)
+    if res is .Err(_) {
+        fail prefaix.core.PrefaixError.new(.AgentUnavailable, "failed writing to pi RPC stdin")
+    }
+}
+
+priv fn read_lines(mut s: PiSession, timeout_ms: u64) -> Vec<str> needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let .Some(ch) = std.mem.take(mut s.child) else {
+        return []
+    }
+    let chunk = std.bytes.Bytes.new()
+    let timeout_ns = timeout_ms * 1_000_000
+    let read_res = try ch.read_stdout_within(mut chunk, timeout_ns)
+    restore_child(mut s.child, move ch)
+    if read_res is .Err(_) {
+        fail prefaix.core.PrefaixError.new(.AgentUnavailable, "failed reading pi RPC stdout")
+    }
+    if !chunk.is_empty() {
+        let text = std.text.from_utf8_lossy(chunk.view_of())
+        s.buf = "${s.buf}$text"
+    }
+    let split = prefaix.core.split_records(s.buf)
+    s.buf = split.rest
+    split.lines
+}
+
+priv fn rpc_request(mut s: PiSession, cmd_type: str, extra_fields: fn(mut std.json.Writer)) -> str needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let id = next_req_id(mut s)
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("type", cmd_type)
+    extra_fields(mut w)
+    w.end_object()
+    write_rpc_line(mut s, w.finish())?
+
+    // Wait up to 5s for the matching response record.
+    for _ in 0..50u64 {
+        let lines = read_lines(mut s, 100)?
+        for line in lines {
+            if line.trim().is_empty() { continue }
+            let c = std.json.Cursor.new(line)
+            let kind = json_opt_str(c, "type") ?? ""
+            if kind == "response" {
+                let rid = json_opt_str(c, "id") ?? ""
+                if rid == id {
+                    let ok = json_opt_bool(c, "success") ?? false
+                    if !ok {
+                        let msg = json_opt_str(c, "error") ?? "pi RPC error for $cmd_type"
+                        fail prefaix.core.PrefaixError.new(.AgentError, msg)
+                    }
+                    return line.clone()
+                }
+            }
+        }
+    }
+    fail prefaix.core.PrefaixError.new(.AgentUnavailable, "timed out waiting for pi RPC response to $cmd_type")
+}
+
+priv fn no_extra(mut _w: std.json.Writer) {}
+
+pub fn PiSession.refresh_state(mut s: PiSession) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let resp_line = rpc_request(mut s, "get_state", no_extra)?
+    let c = std.json.Cursor.new(resp_line)
+    if json_opt_field(c, "data") is .Some(dc) {
+        if json_opt_str(dc, "sessionFile") is .Some(sf) {
+            s.native.session_file = .Some(sf)
+        }
+        if json_opt_str(dc, "sessionId") is .Some(sid) {
+            s.native.session_id = .Some(sid)
+        }
+        if json_opt_str(dc, "thinkingLevel") is .Some(th) {
+            s.thinking = .Some(th)
+        }
+        if json_opt_str(dc, "sessionName") is .Some(nm) {
+            s.title = .Some(nm)
+        }
+        if json_opt_field(dc, "model") is .Some(mc) {
+            let prov = json_opt_str(mc, "provider") ?? ""
+            let mid = json_opt_str(mc, "id") ?? ""
+            if !prov.is_empty() && !mid.is_empty() {
+                s.model = .Some(prefaix.core.ModelRef { provider: prov, id: mid })
+            }
+        }
+    }
+}
+
+pub fn PiSession.is_alive(mut s: PiSession) -> bool needs { std.sys.Process } {
+    let .Some(ch) = std.mem.take(mut s.child) else { return false }
+    let status: Option<std.sys.Exit> = match try ch.try_wait() {
+        .Ok(st) => st
+        .Err(_) => .None
+    }
+    restore_child(mut s.child, move ch)
+    status is .None
+}
+
+pub fn PiSession.start_prompt(mut s: PiSession, input: prefaix.core.PromptInput) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    if s.busy {
+        fail prefaix.core.PrefaixError.new(.ConversationBusy, "pi session already has a turn running")
+    }
+    s.busy = true
+    s.current_block_text = ""
+    let pmode: ProposalMode = if !input.command_proposal {
+        .None
+    } else if input.commit_style is .Some(_) {
+        .Commit
+    } else {
+        .Command
+    }
+    s.mapper = TurnMapper.new(pmode)
+
+    let id = next_req_id(mut s)
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("type", "prompt")
+    w.field_str("message", input.text)
+    w.end_object()
+    write_rpc_line(mut s, w.finish())?
+}
+
+pub fn PiSession.poll_events(mut s: PiSession, timeout_ms: u64, now_ms: u64) -> Vec<prefaix.core.AgentEvent> needs { std.sys.Process } {
+    if !s.busy { return [] }
+    let lines_res = try read_lines(mut s, timeout_ms)
+    let .Ok(lines) = lines_res else {
+        s.busy = false
+        return [s.mapper.settle_with_error("pi child closed unexpectedly")]
+    }
+    let out: Vec<prefaix.core.AgentEvent> = []
+    for line in lines {
+        let mapped = s.mapper.map_line(line, now_ms)
+        for ev in mapped {
+            match ev {
+                .TextDelta { text, .. } => { s.current_block_text = "${s.current_block_text}$text" }
+                .TextEnd { .. } => {
+                    if !s.current_block_text.is_empty() {
+                        s.last_text = .Some(s.current_block_text.clone())
+                        s.current_block_text = ""
+                    }
+                }
+                .Usage { input, output, cost_usd, context_pct } => {
+                    s.usage = prefaix.core.Usage { input, output, cost_usd }
+                    if context_pct is .Some(p) { s.context_pct = .Some(p) }
+                }
+                .Settled { .. } => {
+                    s.busy = false
+                }
+                _ => ()
+            }
+            out.push(ev.clone())
+        }
+    }
+    if s.busy && !s.is_alive() {
+        s.busy = false
+        out.push(s.mapper.settle_with_error("pi process exited before settling"))
+    }
+    out
+}
+
+pub fn PiSession.abort(mut s: PiSession) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    if !s.busy { return }
+    s.mapper.mark_aborted()
+    let id = next_req_id(mut s)
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("type", "abort")
+    w.end_object()
+    write_rpc_line(mut s, w.finish())?
+}
+
+pub fn PiSession.respond_ui(mut s: PiSession, request_id: str, resp: prefaix.core.UiResponse) needs { std.sys.Process } {
+    let pi_id = s.mapper.pi_request_id(request_id) ?? request_id.clone()
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    w.begin_object()
+    w.field_str("type", "extension_ui_response")
+    w.field_str("id", pi_id)
+    match resp {
+        .Value { value } => w.field_str("value", value)
+        .Confirmed { confirmed } => w.field_bool("confirmed", confirmed)
+        .Cancelled => w.field_bool("cancelled", true)
+    }
+    w.end_object()
+    try {
+        write_rpc_line(mut s, w.finish())?
+    } catch {
+        prefaix.core.PrefaixError { message, .. } => {
+            s.mapper.last_error = .Some(message)
+        }
+    }
+}
+
+pub fn PiSession.state(s: PiSession) -> prefaix.core.AgentState {
+    prefaix.core.AgentState {
+        model: s.model.clone(),
+        thinking: s.thinking.clone(),
+        busy: s.busy,
+        usage: .Some(s.usage),
+        context_pct: s.context_pct,
+        name: s.title.clone(),
+    }
+}
+
+pub fn PiSession.list_models(mut s: PiSession) -> Vec<prefaix.core.ModelInfo> needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let resp_line = rpc_request(mut s, "get_available_models", no_extra)?
+    let out: Vec<prefaix.core.ModelInfo> = []
+    let c = std.json.Cursor.new(resp_line)
+    if json_opt_field(c, "data") is .Some(dc) {
+        if json_opt_field(dc, "models") is .Some(mc) {
+            let cur = mc
+            while (try cur.next_elem()).ok() is .Some(e_opt) {
+                let .Some(elem) = e_opt else { break }
+                let provider = json_opt_str(elem, "provider") ?? ""
+                let id = json_opt_str(elem, "id") ?? ""
+                if !provider.is_empty() && !id.is_empty() {
+                    out.push(prefaix.core.ModelInfo {
+                        provider,
+                        id,
+                        name: json_opt_str(elem, "name"),
+                        context_window: json_opt_u64(elem, "contextWindow"),
+                        reasoning: json_opt_bool(elem, "reasoning"),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn PiSession.set_model(mut s: PiSession, model: prefaix.core.ModelRef) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let id = next_req_id(mut s)
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("type", "set_model")
+    w.field_str("provider", model.provider)
+    w.field_str("modelId", model.id)
+    w.end_object()
+    write_rpc_line(mut s, w.finish())?
+    s.model = .Some(model.clone())
+}
+
+pub fn PiSession.set_thinking(mut s: PiSession, level: str) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let id = next_req_id(mut s)
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("type", "set_thinking_level")
+    w.field_str("level", level)
+    w.end_object()
+    write_rpc_line(mut s, w.finish())?
+    s.thinking = .Some(level.clone())
+}
+
+pub fn PiSession.list_commands(mut s: PiSession) -> Vec<prefaix.core.AgentCommand> needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let resp_line = rpc_request(mut s, "get_commands", no_extra)?
+    let out: Vec<prefaix.core.AgentCommand> = []
+    let c = std.json.Cursor.new(resp_line)
+    if json_opt_field(c, "data") is .Some(dc) {
+        if json_opt_field(dc, "commands") is .Some(cc) {
+            let cur = cc
+            while (try cur.next_elem()).ok() is .Some(e_opt) {
+                let .Some(elem) = e_opt else { break }
+                let name = json_opt_str(elem, "name") ?? ""
+                let src = json_opt_str(elem, "source") ?? "extension"
+                let kind = prefaix.core.agent_command_kind_from_str(src) ?? .Extension
+                if !name.is_empty() {
+                    out.push(prefaix.core.AgentCommand {
+                        name,
+                        kind,
+                        description: json_opt_str(elem, "description"),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn PiSession.rename(mut s: PiSession, title: str) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let id = next_req_id(mut s)
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("type", "set_session_name")
+    w.field_str("name", title)
+    w.end_object()
+    write_rpc_line(mut s, w.finish())?
+    s.title = .Some(title.clone())
+}
+
+pub fn PiSession.close(mut s: PiSession) needs { std.sys.Process } {
+    match std.mem.take(mut s.child) {
+        .Some(ch) => ch.abort()
+        .None => ()
+    }
+    s.busy = false
+}
+
+pub fn PiSession.dispose(move s: PiSession) needs { std.sys.Process } {
+    match move s.child {
+        .Some(ch) => ch.abort()
+        .None => ()
+    }
+}

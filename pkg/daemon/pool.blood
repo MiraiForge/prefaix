@@ -1,0 +1,395 @@
+namespace prefaix.daemon
+
+const CRASH_WINDOW_MS: u64 = 60_000
+const CRASH_LIMIT: u64 = 3
+
+pub struct AcquireRequest {
+    pub conversation_id: str
+    pub root: str
+    pub env: Map<str, str>
+    pub title: Option<str> = .None
+    pub model: Option<prefaix.core.ModelRef> = .None
+    pub thinking: Option<str> = .None
+    pub persona: Option<prefaix.core.PersonaSpec> = .None
+    pub clear_persona: bool = false
+    pub native: Option<prefaix.core.NativeRef> = .None
+}
+
+priv struct Binding {
+    conversation_id: str
+    root: str
+    env_hash: str
+    handle: prefaix.core.SessionHandle
+    last_used_ms: u64
+    persona: Option<prefaix.core.PersonaSpec>
+    crashes: Vec<u64>
+    degraded: bool
+    crash_observed: bool
+    closed: bool
+}
+
+priv struct Spare {
+    root: str
+    env_hash: str
+    last_used_ms: u64
+    handle: prefaix.core.SessionHandle
+}
+
+@derive(Eq, Show)
+pub struct PoolStats {
+    pub children: u64
+    pub spare: u64
+    pub degraded: Vec<str>
+}
+
+pub struct AgentPool {
+    pub config: prefaix.core.PrefaixConfig
+    bindings: Map<str, Binding>
+    spare: Option<Spare>
+    closing: bool
+}
+
+pub fn AgentPool.new(config: prefaix.core.PrefaixConfig) -> AgentPool {
+    AgentPool {
+        config: config.clone(),
+        bindings: Map.new(),
+        spare: .None,
+        closing: false,
+    }
+}
+
+pub fn AgentPool.stats(pool: AgentPool) -> PoolStats {
+    let children: u64 = 0
+    let degraded: Vec<str> = []
+    pool.bindings.for_each { _, b =>
+        if !b.closed { children += 1 }
+        if b.degraded { degraded.push(b.conversation_id.clone()) }
+    }
+    let sp: u64 = if pool.spare is .Some(_) { 1 } else { 0 }
+    PoolStats { children, spare: sp, degraded }
+}
+
+priv fn assert_open(pool: AgentPool) fails { prefaix.core.PrefaixError } {
+    if pool.closing {
+        fail prefaix.core.PrefaixError.new(.AgentUnavailable, "agent pool is closing")
+    }
+}
+
+priv fn has_native(n: Option<prefaix.core.NativeRef>) -> bool {
+    match n {
+        .Some(nr) => nr.session_file is .Some(_) || nr.session_id is .Some(_)
+        .None => false
+    }
+}
+
+priv fn close_spare(mut pool: AgentPool) needs { prefaix.core.AgentDriver } {
+    if pool.spare is .Some(sp) {
+        prefaix.core.AgentDriver.close(sp.handle)
+        pool.spare = .None
+    }
+}
+
+priv fn make_room(mut pool: AgentPool, busy_ids: Vec<str>) needs { prefaix.core.AgentDriver } fails { prefaix.core.PrefaixError } {
+    let max_c = if pool.config.pool.max_children < 1 { 1 } else { pool.config.pool.max_children }
+    let st = pool.stats()
+    if st.children + st.spare < max_c { return }
+    close_spare(mut pool)
+    if pool.stats().children < max_c { return }
+
+    // Find least recently used idle binding.
+    let victim_id: Option<str> = .None
+    let victim_ts: u64 = 0
+    pool.bindings.for_each { id, b =>
+        if !b.closed && !busy_ids.contains(id) {
+            if victim_id is .None || b.last_used_ms < victim_ts {
+                victim_id = .Some(id.clone())
+                victim_ts = b.last_used_ms
+            }
+        }
+    }
+    let .Some(vid) = victim_id else {
+        fail prefaix.core.PrefaixError.with_hint(
+            .ConversationBusy,
+            "all agent child slots are occupied by active conversations",
+            "Wait for a running turn to finish, then try again.",
+        )
+    }
+    if pool.bindings.remove(vid) is .Some(b) {
+        prefaix.core.AgentDriver.close(b.handle)
+    }
+}
+
+priv fn prune_crashes(mut b: Binding, now_ms: u64) {
+    let kept: Vec<u64> = []
+    for at in b.crashes {
+        if now_ms >= at && now_ms - at < CRASH_WINDOW_MS {
+            kept.push(at)
+        }
+    }
+    b.crashes = kept
+    b.degraded = b.crashes.len() >= CRASH_LIMIT
+}
+
+priv fn open_binding(
+    mut pool: AgentPool,
+    req: AcquireRequest,
+    env_hash: str,
+    native: Option<prefaix.core.NativeRef>,
+    prev_crashes: Vec<u64>,
+    prev_degraded: bool,
+    now_ms: u64,
+) -> prefaix.core.SessionHandle needs { prefaix.core.AgentDriver } fails { prefaix.core.PrefaixError } {
+    assert_open(pool)?
+    let resume: Option<prefaix.core.NativeRef> = if has_native(native) { native.clone() } else { .None }
+    let opts = prefaix.core.OpenOptions {
+        root: req.root.clone(),
+        env: req.env.clone(),
+        resume,
+        title: req.title.clone(),
+        model: req.model.clone(),
+        thinking: req.thinking.clone(),
+        persona: if req.clear_persona { .None } else { req.persona.clone() },
+    }
+    let handle = prefaix.core.AgentDriver.open(opts)?
+    let binding = Binding {
+        conversation_id: req.conversation_id.clone(),
+        root: req.root.clone(),
+        env_hash: env_hash.clone(),
+        handle,
+        last_used_ms: now_ms,
+        persona: if req.clear_persona { .None } else { req.persona.clone() },
+        crashes: prev_crashes.clone(),
+        degraded: prev_degraded,
+        crash_observed: false,
+        closed: false,
+    }
+    pool.bindings.insert(req.conversation_id.clone(), move binding)
+    handle
+}
+
+priv fn adopt_spare(
+    mut pool: AgentPool,
+    req: AcquireRequest,
+    env_hash: str,
+    now_ms: u64,
+) -> Option<prefaix.core.SessionHandle> needs { prefaix.core.AgentDriver } fails { prefaix.core.PrefaixError } {
+    let .Some(sp) = pool.spare.clone() else { return .None }
+    if !prefaix.core.AgentDriver.is_alive(sp.handle)
+        || sp.root != req.root
+        || sp.env_hash != env_hash
+        || has_native(req.native)
+        || (!req.clear_persona && req.persona is .Some(_))
+    {
+        return .None
+    }
+    pool.spare = .None
+    let setup_res: Result<(), prefaix.core.PrefaixError> = try {
+        if req.title is .Some(t) { prefaix.core.AgentDriver.rename(sp.handle, t)? }
+        if req.model is .Some(m) { prefaix.core.AgentDriver.set_model(sp.handle, m)? }
+        if req.thinking is .Some(th) { prefaix.core.AgentDriver.set_thinking(sp.handle, th)? }
+    }
+    if setup_res is .Err(e) {
+        prefaix.core.AgentDriver.close(sp.handle)
+        fail e
+    }
+    pool.bindings.insert(req.conversation_id.clone(), Binding {
+        conversation_id: req.conversation_id.clone(),
+        root: req.root.clone(),
+        env_hash: env_hash.clone(),
+        handle: sp.handle,
+        last_used_ms: now_ms,
+        persona: .None,
+        crashes: [],
+        degraded: false,
+        crash_observed: false,
+        closed: false,
+    })
+    .Some(sp.handle)
+}
+
+pub fn AgentPool.acquire(
+    mut pool: AgentPool,
+    req: AcquireRequest,
+    busy_ids: Vec<str>,
+    now_ms: u64,
+) -> prefaix.core.SessionHandle needs { prefaix.core.AgentDriver } fails { prefaix.core.PrefaixError } {
+    assert_open(pool)?
+    let env_hash = prefaix.context.env_fingerprint(req.env)
+    let caps = prefaix.core.AgentDriver.capabilities()
+
+    if pool.bindings.remove(req.conversation_id) is .Some(existing) {
+        prune_crashes(mut existing, now_ms)
+        let alive = !existing.closed && prefaix.core.AgentDriver.is_alive(existing.handle)
+        if !alive && !existing.crash_observed {
+            existing.crashes.push(now_ms)
+            existing.crash_observed = true
+            existing.degraded = existing.crashes.len() >= CRASH_LIMIT
+        }
+        let target_persona: Option<prefaix.core.PersonaSpec> = if req.clear_persona {
+            .None
+        } else if req.persona is .Some(p) {
+            .Some(p.clone())
+        } else {
+            existing.persona.clone()
+        }
+        let persona_changed = target_persona != existing.persona
+        let respawn = !alive
+            || existing.crash_observed
+            || existing.env_hash != env_hash
+            || existing.root != req.root
+            || (persona_changed && !caps.personas_without_respawn)
+
+        if respawn {
+            let nat = prefaix.core.AgentDriver.native_ref(existing.handle)
+            prefaix.core.AgentDriver.close(existing.handle)
+            make_room(mut pool, busy_ids)?
+            let req2 = AcquireRequest {
+                conversation_id: req.conversation_id.clone(),
+                root: req.root.clone(),
+                env: req.env.clone(),
+                title: req.title.clone(),
+                model: req.model.clone(),
+                thinking: req.thinking.clone(),
+                persona: target_persona,
+                clear_persona: req.clear_persona,
+                native: .Some(nat.clone()),
+            }
+            return open_binding(mut pool, req2, env_hash, .Some(nat), existing.crashes, existing.degraded, now_ms)?
+        }
+
+        if persona_changed {
+            let set_res = try prefaix.core.AgentDriver.set_persona(existing.handle, target_persona)
+            match set_res {
+                .Ok(_) => {
+                    existing.persona = target_persona
+                }
+                .Err(e) => {
+                    if e.code != .Unsupported {
+                        pool.bindings.insert(req.conversation_id.clone(), move existing)
+                        fail e
+                    }
+                    let nat = prefaix.core.AgentDriver.native_ref(existing.handle)
+                    prefaix.core.AgentDriver.close(existing.handle)
+                    make_room(mut pool, busy_ids)?
+                    let req2 = AcquireRequest {
+                        conversation_id: req.conversation_id.clone(),
+                        root: req.root.clone(),
+                        env: req.env.clone(),
+                        title: req.title.clone(),
+                        model: req.model.clone(),
+                        thinking: req.thinking.clone(),
+                        persona: target_persona,
+                        clear_persona: req.clear_persona,
+                        native: .Some(nat.clone()),
+                    }
+                    return open_binding(mut pool, req2, env_hash, .Some(nat), existing.crashes, existing.degraded, now_ms)?
+                }
+            }
+        }
+        existing.last_used_ms = now_ms
+        let handle = existing.handle
+        pool.bindings.insert(req.conversation_id.clone(), move existing)
+        return handle
+    }
+
+    if adopt_spare(mut pool, req, env_hash, now_ms)? is .Some(h) {
+        return h
+    }
+    close_spare(mut pool)
+    make_room(mut pool, busy_ids)?
+    open_binding(mut pool, req, env_hash, req.native, [], false, now_ms)?
+}
+
+pub fn AgentPool.touch(mut pool: AgentPool, conversation_id: str, now_ms: u64) {
+    if pool.bindings.remove(conversation_id) is .Some(b) {
+        b.last_used_ms = now_ms
+        pool.bindings.insert(conversation_id.clone(), move b)
+    }
+}
+
+pub fn AgentPool.note_crash(mut pool: AgentPool, conversation_id: str, now_ms: u64) -> bool {
+    let .Some(b) = pool.bindings.remove(conversation_id) else { return false }
+    prune_crashes(mut b, now_ms)
+    b.crashes.push(now_ms)
+    b.crash_observed = true
+    b.degraded = b.crashes.len() >= CRASH_LIMIT
+    let deg = b.degraded
+    pool.bindings.insert(conversation_id.clone(), move b)
+    deg
+}
+
+pub fn AgentPool.sweep_idle(mut pool: AgentPool, busy_ids: Vec<str>, now_ms: u64) -> Vec<str> needs { prefaix.core.AgentDriver } {
+    let idle_ms: u64 = if pool.config.pool.idle_minutes <= 0.0 {
+        0
+    } else {
+        (pool.config.pool.idle_minutes * 60_000.0).to_u64()
+    }
+    let expired: Vec<str> = []
+    pool.bindings.for_each { id, b =>
+        if !busy_ids.contains(id) && now_ms >= b.last_used_ms && now_ms - b.last_used_ms >= idle_ms {
+            expired.push(id.clone())
+        }
+    }
+    for id in expired {
+        if pool.bindings.remove(id) is .Some(b) {
+            prefaix.core.AgentDriver.close(b.handle)
+        }
+    }
+    if pool.spare is .Some(sp) {
+        if now_ms >= sp.last_used_ms && now_ms - sp.last_used_ms >= idle_ms {
+            close_spare(mut pool)
+        }
+    }
+    expired
+}
+
+pub fn AgentPool.warm_spare(mut pool: AgentPool, root: str, env: Map<str, str>, now_ms: u64) needs { prefaix.core.AgentDriver } {
+    if !pool.config.pool.spare || pool.closing { return }
+    let env_hash = prefaix.context.env_fingerprint(env)
+    if pool.spare is .Some(sp) {
+        if sp.env_hash == env_hash && sp.root == root && prefaix.core.AgentDriver.is_alive(sp.handle) {
+            return
+        }
+        close_spare(mut pool)
+    }
+    let max_c = if pool.config.pool.max_children < 1 { 1 } else { pool.config.pool.max_children }
+    if pool.stats().children >= max_c { return }
+    let open_res = try prefaix.core.AgentDriver.open(prefaix.core.OpenOptions {
+        root: root.clone(),
+        env: env.clone(),
+    })
+    if open_res is .Ok(handle) {
+        pool.spare = .Some(Spare {
+            root: root.clone(),
+            env_hash,
+            last_used_ms: now_ms,
+            handle,
+        })
+    }
+}
+
+pub fn AgentPool.release(mut pool: AgentPool, conversation_id: str) needs { prefaix.core.AgentDriver } {
+    if pool.bindings.remove(conversation_id) is .Some(b) {
+        prefaix.core.AgentDriver.close(b.handle)
+    }
+}
+
+pub fn AgentPool.session(pool: AgentPool, conversation_id: str) -> Option<prefaix.core.SessionHandle> needs { prefaix.core.AgentDriver } {
+    let .Some(b) = pool.bindings.get_view(conversation_id) else { return .None }
+    if b.closed || !prefaix.core.AgentDriver.is_alive(b.handle) {
+        return .None
+    }
+    .Some(b.handle)
+}
+
+pub fn AgentPool.close_all(mut pool: AgentPool) needs { prefaix.core.AgentDriver } {
+    pool.closing = true
+    let ids: Vec<str> = []
+    pool.bindings.for_each { id, _ => ids.push(id.clone()) }
+    for id in ids {
+        if pool.bindings.remove(id) is .Some(b) {
+            prefaix.core.AgentDriver.close(b.handle)
+        }
+    }
+    close_spare(mut pool)
+}

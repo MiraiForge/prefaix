@@ -1,0 +1,222 @@
+namespace prefaix
+
+pub const VERSION: str = "0.1.0"
+
+const USAGE: str = r#"prefaix — a coding agent at your shell prompt
+
+usage:
+  prefaix run [flags] -- '<raw line>'   run one turn (the shell plugin calls this)
+  prefaix daemon start|stop|status      manage the long-lived daemon
+  prefaix conversations ls|show|rm      list, show, and remove conversations
+  prefaix config check                  validate the config file
+  prefaix init zsh|fish|bash             print the shell integration
+  prefaix setup [--shell <name>]        preview and install the rc line
+  prefaix uninstall [--shell <name>]    remove the managed rc line
+  prefaix doctor                        diagnose this installation
+  prefaix debug tap <conversation>      print a conversation's raw events
+  prefaix --version                     print the version
+  prefaix --help                        this text
+
+common flags:
+  --backend <id>        pi (default) or fake
+"#
+
+priv fn collect_argv() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        out.push(a)
+        i += 1
+    }
+    out
+}
+
+priv fn collect_env() -> Map<str, str> needs { std.sys.Env } {
+    let m: Map<str, str> = Map.new()
+    for (k, v) in std.sys.Env.vars() {
+        m.insert(k.clone(), v.clone())
+    }
+    m
+}
+
+priv fn current_platform() -> prefaix.core.PlatformKind {
+    match std.os.target() {
+        .Linux => .Linux
+        .MacOs => .MacOs
+        _ => .Other
+    }
+}
+
+priv fn current_uid(env: Map<str, str>) -> i64 {
+    match env.get_view("UID") {
+        .Some(v) => {
+            let p: Option<i64> = try std.num.parse_i64(v.to_owned())
+            p ?? 1000
+        }
+        .None => 1000
+    }
+}
+
+pub fn main() needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Tty,
+    std.sys.Unix,
+} {
+    std.sys.Process.ignore_sigpipe()
+    let argv = collect_argv()
+    let env = collect_env()
+
+    if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" || argv[0] == "help" {
+        out_str(USAGE)
+        return
+    }
+    if argv[0] == "--version" || argv[0] == "-v" || argv[0] == "version" {
+        out_str("$VERSION\n")
+        return
+    }
+
+    let command = argv[0]
+    let rest: Vec<str> = []
+    for i in 1..argv.len() { rest.push(argv[i].clone()) }
+
+    let home = match env.get_view("HOME") { .Some(v) => v.to_owned(), .None => "/" }
+    let paths_res = try prefaix.core.resolve_paths(env, home, current_uid(env), current_platform())
+    let .Ok(paths) = paths_res else {
+        match paths_res {
+            .Err(e) => {
+                err_str("${e.message}\n")
+                if e.hint is .Some(h) { err_str("$h\n") }
+                std.sys.Process.exit(e.exit_code())
+            }
+            .Ok(_) => ()
+        }
+        return
+    }
+
+    let cwd = (try std.sys.Fs.resolve(".")).ok() ?? (match env.get_view("PWD") { .Some(v) => v.to_owned(), .None => "/" })
+
+    let exit_code: u8 = match command {
+        "classify" => {
+            if rest.len() != 2 || rest[0] != "--" {
+                err_str("usage: prefaix classify -- '<raw line>'\n")
+                prefaix.core.EXIT_USAGE
+            } else {
+                let cfg_opt: Option<str> = try std.sys.Fs.read_text(paths.config_file)
+                let resolved = prefaix.core.resolve_config(cfg_opt ?? "", env, home)
+                if !resolved.diagnostics.is_empty() {
+                    err_str("${prefaix.core.format_diagnostic(resolved.diagnostics[0], paths.config_file)}\n")
+                    err_str("Run `prefaix config check` for the full list.\n")
+                    prefaix.core.EXIT_USAGE
+                } else {
+                    let personas: Vec<str> = []
+                    resolved.config.personas.for_each { k, _ => personas.push(k.clone()) }
+                    let parsed = prefaix.shells.parse_line(
+                        rest[1],
+                        prefaix.shells.GrammarOptions {
+                            passthrough: .Some(resolved.config.grammar.passthrough),
+                            personas,
+                        },
+                    )
+                    if parsed is .Pass { prefaix.core.EXIT_AGENT_ERROR } else { prefaix.core.EXIT_OK }
+                }
+            }
+        }
+        "init" => {
+            if rest.len() != 1 {
+                err_str("usage: prefaix init zsh|fish|bash\n")
+                prefaix.core.EXIT_USAGE
+            } else {
+                match prefaix.core.shell_kind_from_str(rest[0]) {
+                    .Some(sh) => {
+                        let cfg_opt: Option<str> = try std.sys.Fs.read_text(paths.config_file)
+                        let resolved = prefaix.core.resolve_config(cfg_opt ?? "", env, home)
+                        if !resolved.diagnostics.is_empty() {
+                            err_str("${prefaix.core.format_diagnostic(resolved.diagnostics[0], paths.config_file)}\n")
+                            err_str("Run `prefaix config check` for the full list.\n")
+                            prefaix.core.EXIT_USAGE
+                        } else {
+                            match try prefaix.shells.init_shell(sh, resolved.config, paths) {
+                                .Ok(script) => {
+                                    out_str(script)
+                                    prefaix.core.EXIT_OK
+                                }
+                                .Err(e) => {
+                                    err_str("${e.message}\n")
+                                    if e.hint is .Some(h) { err_str("$h\n") }
+                                    e.exit_code()
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        err_str("usage: prefaix init zsh|fish|bash\n")
+                        prefaix.core.EXIT_USAGE
+                    }
+                }
+            }
+        }
+        "setup" => run_setup_or_uninstall(rest, env, false)
+        "uninstall" => run_setup_or_uninstall(rest, env, true)
+        "doctor" => {
+            if !rest.is_empty() {
+                err_str("usage: prefaix doctor\n")
+                prefaix.core.EXIT_USAGE
+            } else {
+                run_doctor(env, paths, .None, .None)
+            }
+        }
+        "run" => {
+            match prefaix.client.run_client(rest, VERSION, env, paths, cwd) {
+                .Exit { code } => code
+                .RunDoctor { shell, shell_version, directives, nonce } => {
+                    let code = run_doctor(env, paths, .Some(shell), .Some(shell_version))
+                    prefaix.client.write_directives(directives, prefaix.shells.Directives { nonce })
+                    code
+                }
+            }
+        }
+        "daemon" => run_daemon_cmd(rest, VERSION, env, paths)
+        "conversations" | "convs" => run_conversations_cmd(rest, VERSION, env, paths)
+        "config" => {
+            if rest.is_empty() || rest[0] != "check" {
+                let sub = if rest.is_empty() { "" } else { rest[0] }
+                err_str("prefaix config: unknown subcommand \"$sub\"\n")
+                err_str("usage: prefaix config check\n")
+                prefaix.core.EXIT_USAGE
+            } else {
+                let sub_rest: Vec<str> = []
+                for i in 1..rest.len() { sub_rest.push(rest[i].clone()) }
+                run_config_check(sub_rest, env, paths)
+            }
+        }
+        "debug" => {
+            if rest.len() >= 2 && rest[0] == "tap" && !rest[1].is_empty() {
+                run_debug_tap(rest[1], VERSION, env, paths)
+            } else if !rest.is_empty() && rest[0] == "tap" {
+                err_str("prefaix debug tap: a conversation id is required\n")
+                prefaix.core.EXIT_USAGE
+            } else {
+                let sub = if rest.is_empty() { "" } else { rest[0] }
+                err_str("prefaix debug: unknown subcommand \"$sub\"\n")
+                err_str("usage: prefaix debug tap <conversation>\n")
+                prefaix.core.EXIT_USAGE
+            }
+        }
+        _ => {
+            err_str("prefaix: unknown command \"$command\"\n\n$USAGE")
+            prefaix.core.EXIT_USAGE
+        }
+    }
+
+    if exit_code != 0 {
+        std.sys.Process.exit(exit_code)
+    }
+}

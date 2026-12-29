@@ -1,0 +1,347 @@
+namespace prefaix
+
+priv fn opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match try c.opt_str(key) { .Ok(v) => v, .Err(_) => .None }
+}
+
+priv fn opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    match try c.opt_u64(key) { .Ok(v) => v, .Err(_) => .None }
+}
+
+priv fn opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    match try c.opt_field(key) { .Ok(v) => v, .Err(_) => .None }
+}
+
+pub fn run_daemon_cmd(
+    argv: Vec<str>,
+    version: str,
+    env: Map<str, str>,
+    paths: prefaix.core.PrefaixPaths,
+) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Unix,
+} {
+    let sub = if argv.is_empty() { "start" } else { argv[0] }
+    match sub {
+        "start" | "--foreground" => {
+            let foreground = sub == "--foreground" || argv.contains("--foreground")
+            let cfg_opt: Option<str> = try std.sys.Fs.read_text(paths.config_file)
+            let home = match env.get_view("HOME") { .Some(v) => v.to_owned(), .None => "/" }
+            let resolved = prefaix.core.resolve_config(cfg_opt ?? "", env, home)
+            if !resolved.diagnostics.is_empty() {
+                err_str("Invalid config: ${resolved.diagnostics[0].path}: ${resolved.diagnostics[0].message}\n")
+                return prefaix.core.EXIT_USAGE
+            }
+            let config = resolved.config
+            let reg = prefaix.agents.Registry.from_config(config, paths.runtime_dir, env)
+            if foreground {
+                err_str("prefaix daemon listening on ${paths.socket}\n")
+            }
+            let res: Result<(), prefaix.core.PrefaixError> = provide {
+                prefaix.agents.Registry.Layer(move reg)
+            } {
+                try prefaix.daemon.run_daemon(paths, config, version)
+            }
+            match res {
+                .Ok(_) => prefaix.core.EXIT_OK
+                .Err(e) => {
+                    err_str("prefaix daemon: ${e.message}\n")
+                    if e.hint is .Some(h) { err_str("$h\n") }
+                    e.exit_code()
+                }
+            }
+        }
+        "status" => {
+            let pid_opt = prefaix.daemon.read_lock_pid(paths.lock)
+            let .Some(pid) = pid_opt else {
+                out_str("no daemon lock; nothing is running\n")
+                return prefaix.core.EXIT_OK
+            }
+            let sock_exists = (try std.sys.Fs.exists(paths.socket)).ok() ?? false
+            out_str("daemon pid $pid\n")
+            out_str("socket ${paths.socket}${if sock_exists { "" } else { " (missing)" }}\n")
+            if !sock_exists && prefaix.daemon.lock_is_stale(paths.lock) {
+                out_str("state: stale lock, no socket; run `prefaix daemon stop` to clean it up\n")
+                return prefaix.core.EXIT_OK
+            }
+            match try prefaix.client.connect_daemon(paths, version, env, false) {
+                .Ok(client) => {
+                    let sres = try client.call("status.get", "{}")
+                    client.close()
+                    match sres {
+                        .Ok(json) => {
+                            let c = std.json.Cursor.new(json)
+                            let ver = opt_str(c, "version") ?? version
+                            let bk = opt_str(c, "backend") ?? "unknown"
+                            let st = opt_str(c, "state") ?? "idle"
+                            let ch = opt_u64(c, "children") ?? 0
+                            out_str("prefaix $ver · backend $bk · $st · $ch warm\n")
+                            prefaix.core.EXIT_OK
+                        }
+                        .Err(_) => {
+                            out_str("state: the lock exists but the daemon is not answering\n")
+                            prefaix.core.EXIT_DAEMON_UNAVAILABLE
+                        }
+                    }
+                }
+                .Err(_) => {
+                    out_str("state: the lock exists but the daemon is not answering\n")
+                    prefaix.core.EXIT_DAEMON_UNAVAILABLE
+                }
+            }
+        }
+        "stop" => {
+            match try prefaix.client.connect_daemon(paths, version, env, false) {
+                .Ok(client) => {
+                    let stop_res = try client.call("daemon.stop", "{}")
+                    client.close()
+                    match stop_res {
+                        .Ok(_) => {
+                            out_str("daemon stopping\n")
+                            return prefaix.core.EXIT_OK
+                        }
+                        .Err(e) => {
+                            err_str("prefaix daemon: ${e.message}\n")
+                            return prefaix.core.EXIT_AGENT_ERROR
+                        }
+                    }
+                }
+                .Err(_) => ()
+            }
+            if prefaix.daemon.lock_is_stale(paths.lock) {
+                let _ = (try std.sys.Fs.remove(paths.lock)).ok()
+                out_str("no daemon is running\n")
+                return prefaix.core.EXIT_OK
+            }
+            out_str("a daemon is running but not answering; try prefaix daemon status\n")
+            prefaix.core.EXIT_DAEMON_UNAVAILABLE
+        }
+        _ => {
+            err_str("prefaix daemon: unknown subcommand \"$sub\"\n")
+            err_str("usage: prefaix daemon start|stop|status|--foreground\n")
+            prefaix.core.EXIT_USAGE
+        }
+    }
+}
+
+pub fn run_conversations_cmd(
+    argv: Vec<str>,
+    version: str,
+    env: Map<str, str>,
+    paths: prefaix.core.PrefaixPaths,
+) -> u8 needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
+    let sub = if argv.is_empty() { "ls" } else { argv[0] }
+    let rest: Vec<str> = []
+    for i in 1..argv.len() { rest.push(argv[i].clone()) }
+    if sub != "ls" && sub != "list" && sub != "show" && sub != "rm" && sub != "remove" {
+        err_str("prefaix conversations: unknown subcommand \"$sub\"\n")
+        err_str("prefaix conversations <command>\n\n  ls [query]            list conversations, newest first\n  show <id> [--last]    show one conversation and its last answer\n  rm <id>               remove a conversation from prefaix's index\n")
+        return prefaix.core.EXIT_USAGE
+    }
+
+    let conn_res = try prefaix.client.connect_daemon(paths, version, env, true)
+    let client = match move conn_res {
+        .Ok(c) => move c
+        .Err(e) => {
+            err_str("${e.message}\n")
+            return e.exit_code()
+        }
+    }
+
+    let code: u8 = match sub {
+        "ls" | "list" => {
+            let parts: Vec<str> = []
+            for tok in rest { if !tok.starts_with("--") { parts.push(tok.clone()) } }
+            let query = std.text.join(parts, " ")
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if !query.is_empty() { w.field_str("query", query) }
+            w.end_object()
+            match try client.call("conv.list", w.finish()) {
+                .Ok(json) => {
+                    let c = std.json.Cursor.new(json)
+                    let count: u64 = 0
+                    if opt_field(c, "conversations") is .Some(arr) {
+                        let cur = arr
+                        while (try cur.next_elem()).ok() is .Some(e_opt) {
+                            let .Some(el) = e_opt else { break }
+                            count += 1
+                            let id = opt_str(el, "id") ?? ""
+                            let turns = opt_u64(el, "turns") ?? 0
+                            let title = opt_str(el, "title") ?? ""
+                            let root = opt_str(el, "root") ?? ""
+                            let updated = opt_str(el, "updatedAt") ?? ""
+                            let sh = match opt_field(el, "createdBy") { .Some(cb) => opt_str(cb, "shell") ?? "zsh", .None => "zsh" }
+                            let t_pad = if turns < 10 { "  $turns" } else if turns < 100 { " $turns" } else { "$turns" }
+                            out_str("$id  $t_pad turns  $title\n")
+                            out_str("  root $root · $sh · $updated\n")
+                        }
+                    }
+                    if count == 0 {
+                        if query.is_empty() { out_str("no conversations yet\n") }
+                        else { out_str("nothing matches \"$query\"\n") }
+                    }
+                    prefaix.core.EXIT_OK
+                }
+                .Err(e) => { err_str("${e.message}\n"); e.exit_code() }
+            }
+        }
+        "show" => {
+            let id_opt: Option<str> = .None
+            for tok in rest { if !tok.starts_with("--") { id_opt = .Some(tok.clone()); break } }
+            match id_opt {
+                .None => {
+                    err_str("prefaix conversations show: an id is required\n")
+                    prefaix.core.EXIT_USAGE
+                }
+                .Some(id) => {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_str("conversationId", id)
+                    w.end_object()
+                    match try client.call("conv.get", w.finish()) {
+                        .Ok(json) => {
+                            let c = std.json.Cursor.new(json)
+                            out_str("${opt_str(c, "title") ?? ""}\n")
+                            out_str("id          ${opt_str(c, "id") ?? id}\n")
+                            out_str("backend     ${opt_str(c, "backend") ?? ""}\n")
+                            out_str("root        ${opt_str(c, "root") ?? ""}\n")
+                            out_str("turns       ${opt_u64(c, "turns") ?? 0}\n")
+                            let sh = match opt_field(c, "createdBy") { .Some(cb) => opt_str(cb, "shell") ?? "zsh", .None => "zsh" }
+                            out_str("created     ${opt_str(c, "createdAt") ?? ""} by $sh\n")
+                            out_str("updated     ${opt_str(c, "updatedAt") ?? ""}\n")
+                            if opt_field(c, "model") is .Some(mc) {
+                                out_str("model       ${opt_str(mc, "provider") ?? ""}/${opt_str(mc, "id") ?? ""}\n")
+                            }
+                            if opt_str(c, "thinking") is .Some(th) {
+                                out_str("thinking    $th\n")
+                            }
+                            if rest.contains("--last") {
+                                let lw = std.json.Writer.new()
+                                lw.begin_object()
+                                lw.field_str("conversationId", id)
+                                lw.end_object()
+                                if (try client.call("conv.lastText", lw.finish())).ok() is .Some(ljson) {
+                                    let lc = std.json.Cursor.new(ljson)
+                                    out_str("\nlast answer:\n")
+                                    out_str(opt_str(lc, "text") ?? "(no completed turn yet)\n")
+                                }
+                            }
+                            prefaix.core.EXIT_OK
+                        }
+                        .Err(e) => { err_str("${e.message}\n"); e.exit_code() }
+                    }
+                }
+            }
+        }
+        _ => {
+            // rm / remove
+            let id_opt: Option<str> = .None
+            for tok in rest { if !tok.starts_with("--") { id_opt = .Some(tok.clone()); break } }
+            match id_opt {
+                .None => {
+                    err_str("prefaix conversations rm: an id is required\n")
+                    prefaix.core.EXIT_USAGE
+                }
+                .Some(id) => {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_str("conversationId", id)
+                    w.end_object()
+                    let payload = w.finish()
+                    match try client.call("conv.rm", payload) {
+                        .Ok(_) => { out_str("removed $id\n"); prefaix.core.EXIT_OK }
+                        .Err(e) => { err_str("${e.message}\n"); e.exit_code() }
+                    }
+                }
+            }
+        }
+    }
+    client.close()
+    code
+}
+
+pub fn run_debug_tap(
+    conv_id: str,
+    version: str,
+    env: Map<str, str>,
+    paths: prefaix.core.PrefaixPaths,
+) -> u8 needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
+    let conn_res = try prefaix.client.connect_daemon(paths, version, env, true)
+    let client = match move conn_res {
+        .Ok(c) => move c
+        .Err(e) => {
+            err_str("prefaix debug tap: ${e.message}\n")
+            return e.exit_code()
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("conversationId", conv_id)
+    w.field_u64("fromSeq", 1)
+    w.end_object()
+    let call_res = try client.call("turn.attach", w.finish())
+    // Drain any buffered events/turn.end sent before ResOk.
+    let trailing = client.poll_messages(50)
+    for msg in trailing {
+        match msg {
+            .Evt { turn_id, seq, event } => {
+                let ew = std.json.Writer.new()
+                ew.begin_object()
+                ew.field_str("turnId", turn_id)
+                ew.field_u64("seq", seq)
+                let _ = (try ew.field_raw("event", prefaix.core.encode_agent_event(event))).ok()
+                ew.end_object()
+                out_str("${ew.finish()}\n")
+            }
+            .TurnEnd { turn_id, summary } => {
+                let sw = std.json.Writer.new()
+                sw.begin_object()
+                sw.field_str("turnId", turn_id)
+                let _ = (try sw.field_raw("summary", prefaix.core.encode_turn_summary(summary))).ok()
+                sw.end_object()
+                out_str("${sw.finish()}\n")
+            }
+            _ => ()
+        }
+    }
+    client.close()
+    match call_res {
+        .Ok(_) => prefaix.core.EXIT_OK
+        .Err(e) => {
+            err_str("prefaix debug tap: ${e.message}\n")
+            e.exit_code()
+        }
+    }
+}
+
+pub fn run_config_check(argv: Vec<str>, env: Map<str, str>, paths: prefaix.core.PrefaixPaths) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let file = paths.config_file.clone()
+    let i: u64 = 0
+    while i < argv.len() {
+        if argv[i] == "--file" && i + 1 < argv.len() {
+            file = argv[i + 1].clone()
+            break
+        }
+        i += 1
+    }
+    let home = match env.get_view("HOME") { .Some(v) => v.to_owned(), .None => "/" }
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(file)
+    let resolved = prefaix.core.resolve_config(txt_opt ?? "", env, home)
+    if !resolved.diagnostics.is_empty() {
+        for d in resolved.diagnostics {
+            err_str("${d.path}: ${d.message}\n")
+        }
+        return prefaix.core.EXIT_USAGE
+    }
+    out_str("config ok: $file\n")
+    prefaix.core.EXIT_OK
+}

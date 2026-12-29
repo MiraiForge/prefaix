@@ -1,0 +1,100 @@
+namespace prefaix.context
+
+@derive(Eq, Show)
+pub struct StagedDiff {
+    pub text: str
+    pub hash: str
+    pub truncated: bool
+}
+
+/// Runs `git diff --cached` with external diff drivers and textconv disabled,
+/// hashes the full diff with Blake3, and retains at most `max_bytes` UTF-8 safely.
+pub fn staged_diff(
+    cwd: str,
+    env: Map<str, str>,
+    max_bytes: u64,
+) -> StagedDiff needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let args: Vec<str> = [
+        "--no-pager",
+        "diff",
+        "--cached",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--binary",
+        "--no-color",
+        "--",
+    ]
+    let env_entries = env_to_entries(env)
+    let cmd = std.sys.Command {
+        program: "git",
+        args,
+        cwd: cwd.clone(),
+        env: .Some(env_entries),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 10_000_000_000,
+    }
+    let maybe_out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = maybe_out else {
+        fail prefaix.core.PrefaixError.new(.Usage, "cannot read staged diff: git failed or timed out")
+    }
+    let exit_ok = match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    if !exit_ok {
+        let err_txt = out.stderr.trim()
+        let reason = if err_txt.is_empty() { "git failed or timed out" } else { err_txt }
+        fail prefaix.core.PrefaixError.new(.Usage, "cannot read staged diff: $reason")
+    }
+    let raw = std.bytes.of_str(out.stdout)
+    if raw.len() == 0 {
+        fail prefaix.core.PrefaixError.new(.Usage, "no staged changes; stage files with git add before :commit")
+    }
+    let digest = std.crypto.sha256(raw.view_of())
+    let hash = std.enc.hex_str(digest)
+    let truncated = raw.len() > max_bytes
+    let take = if truncated { max_bytes } else { raw.len() }
+    let text = if take == 0 {
+        ""
+    } else {
+        std.text.from_utf8_lossy(raw.view_of()[0..take])
+    }
+    StagedDiff { text, hash, truncated }
+}
+
+/// Re-verifies the staged index hash, then runs `git commit -m <message>` with literal argv.
+pub fn run_commit(
+    cwd: str,
+    env: Map<str, str>,
+    message: str,
+    expected_hash: str,
+) -> str needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let current = staged_diff(cwd, env, 0)?
+    if current.hash != expected_hash {
+        fail prefaix.core.PrefaixError.new(.Usage, "staged changes changed while drafting; run :commit again")
+    }
+    let env_entries = env_to_entries(env)
+    let cmd = std.sys.Command {
+        program: "git",
+        args: ["commit", "-m", message.clone()],
+        cwd: cwd.clone(),
+        env: .Some(env_entries),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let maybe_out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = maybe_out else {
+        fail prefaix.core.PrefaixError.new(.AgentError, "git commit failed; staged changes were not automatically retried")
+    }
+    let commit_ok = match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    let combined = "${out.stdout}${out.stderr}"
+    if !commit_ok {
+        fail prefaix.core.PrefaixError.new(.AgentError, if combined.trim().is_empty() { "git commit failed; staged changes were not automatically retried" } else { combined.trim() })
+    }
+    combined
+}

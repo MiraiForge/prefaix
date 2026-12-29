@@ -1,0 +1,211 @@
+namespace prefaix.client
+
+@derive(Eq, Show)
+pub enum KeyEvent {
+    Esc
+    CtrlC
+    CtrlD
+    CtrlZ
+    Enter
+    Backspace
+    Up
+    Down
+    Char { text: str }
+}
+
+/// Decodes raw terminal bytes into discrete key events (CSI arrows, Esc, Ctrl keys, UTF-8 chars).
+pub fn decode_keys(data: [u8]) -> Vec<KeyEvent> {
+    let out: Vec<KeyEvent> = []
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        let b = data[i]
+        if b == 0x03 {
+            out.push(.CtrlC)
+            i += 1
+        } else if b == 0x04 {
+            out.push(.CtrlD)
+            i += 1
+        } else if b == 0x1A {
+            out.push(.CtrlZ)
+            i += 1
+        } else if b == 0x0D || b == 0x0A {
+            out.push(.Enter)
+            i += 1
+        } else if b == 0x7F || b == 0x08 {
+            out.push(.Backspace)
+            i += 1
+        } else if b == 0x1B {
+            if i + 2 < n && (data[i + 1] == '[' || data[i + 1] == 'O') {
+                let code = data[i + 2]
+                if code == 'A' {
+                    out.push(.Up)
+                    i += 3
+                } else if code == 'B' {
+                    out.push(.Down)
+                    i += 3
+                } else {
+                    // Skip remaining CSI sequence bytes (parameters + final byte).
+                    let j = i + 2
+                    while j < n && !(data[j] >= 0x40 && data[j] <= 0x7E) {
+                        j += 1
+                    }
+                    i = if j < n { j + 1 } else { n }
+                }
+            } else {
+                out.push(.Esc)
+                i += 1
+            }
+        } else if b < 0x20 {
+            // Other control chars ignored.
+            i += 1
+        } else {
+            // UTF-8 sequence starting at i.
+            let seq_len: u64 = if b < 0x80 { 1 }
+                else if b < 0xE0 { 2 }
+                else if b < 0xF0 { 3 }
+                else { 4 }
+            let end = if i + seq_len <= n { i + seq_len } else { n }
+            let buf = std.bytes.Bytes.with_capacity(end - i)
+            for k in i..end { buf.push_byte(data[k]) }
+            if (try buf.to_str()).ok() is .Some(s) {
+                out.push(.Char { text: s })
+            }
+            i = end
+        }
+    }
+    out
+}
+
+/// Converts bare `\n` to `\r\n` when writing to a terminal whose OPOST is off in raw mode.
+pub fn crlf_if_raw(text: str, raw: bool) -> str {
+    if !raw || !text.contains("\n") {
+        return text.clone()
+    }
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '\n' && (i == 0 || text.byte(i - 1) != '\r') {
+            out.push_byte('\r')
+            out.push_byte('\n')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Strips ANSI escapes (CSI/OSC/ESC) and control characters for single-line labels / status strings.
+pub fn plain_text(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 0x1B {
+            if i + 1 < n && text.byte(i + 1) == '[' {
+                i += 2
+                while i < n && !(text.byte(i) >= 0x40 && text.byte(i) <= 0x7E) { i += 1 }
+                if i < n { i += 1 }
+            } else if i + 1 < n && text.byte(i + 1) == ']' {
+                i += 2
+                while i < n {
+                    if text.byte(i) == 0x07 { i += 1; break }
+                    if text.byte(i) == 0x1B && i + 1 < n && text.byte(i + 1) == '\\' { i += 2; break }
+                    i += 1
+                }
+            } else {
+                i += if i + 1 < n { 2 } else { 1 }
+            }
+        } else if b < 0x20 || b == 0x7F {
+            out.push_byte(' ')
+            i += 1
+        } else if b == 0xC2 && i + 1 < n && text.byte(i + 1) >= 0x80 && text.byte(i + 1) <= 0x9F {
+            out.push_byte(' ')
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    (out.to_str() ?? text.clone()).trim()
+}
+
+/// Queries terminal dimensions (cols, rows), falling back to 80x24.
+pub fn term_size(env: Map<str, str>) -> (u64, u64) needs { std.sys.Tty } {
+    let stdout_fd: std.os.Fd = std.os.from_raw(1i32)
+    let ws_opt = (try std.sys.Tty.winsize(stdout_fd)).ok()
+    let _ = std.os.into_raw(move stdout_fd)
+    if ws_opt is .Some(ws) {
+        if ws.cols > 0 && ws.rows > 0 {
+            return (ws.cols.to_u64(), ws.rows.to_u64())
+        }
+    }
+    let cols: u64 = match env.get_view("COLUMNS") {
+        .Some(v) => {
+            let p: Option<u64> = try std.num.parse_u64(v.to_owned())
+            p ?? 80
+        }
+        .None => 80
+    }
+    let rows: u64 = match env.get_view("LINES") {
+        .Some(v) => {
+            let p: Option<u64> = try std.num.parse_u64(v.to_owned())
+            p ?? 24
+        }
+        .None => 24
+    }
+    (cols, rows)
+}
+
+pub struct TtySession {
+    pub raw: bool
+    pub saved: Option<std.sys.TtyMode>
+    pub captured: str
+}
+
+pub fn TtySession.enter() -> TtySession needs { std.sys.Stdio, std.sys.Tty } {
+    if !std.sys.Stdio.is_tty(0i32) {
+        return TtySession { raw: false, saved: .None, captured: "" }
+    }
+    let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
+    let mode_opt = (try std.sys.Tty.raw_mode(stdin_fd)).ok()
+    let _ = std.os.into_raw(move stdin_fd)
+    match mode_opt {
+        .Some(m) => TtySession { raw: true, saved: .Some(m), captured: "" }
+        .None => TtySession { raw: false, saved: .None, captured: "" }
+    }
+}
+
+pub fn TtySession.restore(mut t: TtySession) needs { std.sys.Tty } {
+    if t.saved is .Some(m) {
+        let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
+        let _ = (try std.sys.Tty.restore(stdin_fd, m)).ok()
+        let _ = std.os.into_raw(move stdin_fd)
+        t.saved = .None
+        t.raw = false
+    }
+}
+
+pub fn TtySession.capture(mut t: TtySession, text: str) {
+    t.captured = "${t.captured}$text"
+}
+
+pub fn TtySession.take_captured(mut t: TtySession) -> str {
+    let out = t.captured.clone()
+    t.captured = ""
+    out
+}
+
+/// Reads available stdin bytes without blocking (only call after Poll reports fd 0 readable).
+pub fn read_stdin_chunk() -> Vec<u8> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let n_opt = (try std.sys.Stdio.read_in_max(mut buf, 256)).ok()
+    match n_opt {
+        .Some(n) if n > 0 => buf.view_of().to_vec()
+        _ => []
+    }
+}

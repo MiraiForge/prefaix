@@ -1,0 +1,198 @@
+namespace prefaix.daemon
+
+pub const DEFAULT_RING_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Eq, Show)
+pub struct RingEntry {
+    pub seq: u64
+    pub event: prefaix.core.AgentEvent
+    pub approx_bytes: u64
+}
+
+pub struct EventRing {
+    pub limit_bytes: u64
+    pub entries: Vec<RingEntry>
+    pub bytes: u64
+    pub next_seq: u64
+    pub settled_seq: Option<u64>
+}
+
+pub fn EventRing.new(limit_bytes: u64) -> EventRing {
+    EventRing {
+        limit_bytes,
+        entries: [],
+        bytes: 0,
+        next_seq: 1,
+        settled_seq: .None,
+    }
+}
+
+pub fn EventRing.oldest_seq(ring: EventRing) -> u64 {
+    if ring.entries.is_empty() { ring.next_seq } else { ring.entries[0].seq }
+}
+
+pub fn EventRing.push(mut ring: EventRing, event: prefaix.core.AgentEvent) -> u64 {
+    let seq = ring.next_seq
+    ring.next_seq += 1
+    let size = prefaix.core.encode_agent_event(event).len()
+    if event is .Settled { .. } {
+        ring.settled_seq = .Some(seq)
+    }
+    ring.entries.push(RingEntry { seq, event: event.clone(), approx_bytes: size })
+    ring.bytes += size
+
+    while ring.bytes > ring.limit_bytes && ring.entries.len() > 1 {
+        let drop_idx: Option<u64> = .None
+        for i in 0..ring.entries.len() {
+            let is_pinned = match ring.settled_seq {
+                .Some(ss) => ring.entries[i].seq == ss
+                .None => false
+            }
+            if !is_pinned {
+                drop_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = drop_idx else { break }
+        let dropped = ring.entries.try_remove(idx)
+        if dropped is .Some(d) {
+            if ring.bytes >= d.approx_bytes { ring.bytes -= d.approx_bytes }
+            else { ring.bytes = 0 }
+        }
+    }
+    seq
+}
+
+pub fn EventRing.since(ring: EventRing, from_seq: u64) -> Vec<RingEntry> {
+    let out: Vec<RingEntry> = []
+    for entry in ring.entries {
+        if entry.seq >= from_seq {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum TurnOwner {
+    Attached
+    Detached
+}
+
+pub struct TurnState {
+    pub id: str
+    pub conversation_id: str
+    pub shell_id: str
+    pub shell_kind: prefaix.core.ShellKind
+    pub ring: EventRing
+    pub owner: TurnOwner
+    pub owner_conn_id: Option<u64>
+    pub started_at_ms: u64
+    pub finished: bool
+    pub finishing: bool
+    pub aborted: bool
+    pub edit: Option<prefaix.core.EditKind>
+    pub status_shells: Vec<str>
+    pub buffer: Option<str>
+    pub proposals: u64
+    pub staged_diff_hash: Option<str>
+    pub summary: Option<prefaix.core.TurnSummary>
+    pub on_disconnect: prefaix.core.DisconnectPolicy
+    pub dialogs: Vec<str>
+    pub answered: Vec<str>
+    pub prompt_text: str
+    pub root: str
+    pub env: Map<str, str>
+    pub session: prefaix.core.SessionHandle
+    pub restore_model: Option<prefaix.core.ModelRef>
+    pub restore_thinking: Option<str>
+    pub saw_settled: bool
+    pub last_status: prefaix.core.StopReason
+    pub last_error: Option<str>
+}
+
+pub struct TurnManager {
+    pub ring_bytes: u64
+    pub retained_turns: u64
+    pub active_by_id: Map<str, TurnState>
+    pub active_by_conv: Map<str, str>
+    pub last_by_conv: Map<str, TurnState>
+}
+
+pub fn TurnManager.new(ring_bytes: u64, retained_turns: u64) -> TurnManager {
+    TurnManager {
+        ring_bytes,
+        retained_turns,
+        active_by_id: Map.new(),
+        active_by_conv: Map.new(),
+        last_by_conv: Map.new(),
+    }
+}
+
+pub fn TurnManager.active_count(tm: TurnManager) -> u64 {
+    tm.active_by_conv.len()
+}
+
+pub fn TurnManager.busy_conversation_ids(tm: TurnManager) -> Vec<str> {
+    let out: Vec<str> = []
+    tm.active_by_conv.for_each { cid, _ => out.push(cid.clone()) }
+    out
+}
+
+pub fn TurnManager.running_turn_id(tm: TurnManager, conversation_id: str) -> Option<str> {
+    if tm.active_by_conv.get_view(conversation_id) is .Some(tid) {
+        return .Some(tid.to_owned())
+    }
+    .None
+}
+
+pub fn TurnManager.check_not_busy(tm: TurnManager, conversation_id: str) fails { prefaix.core.PrefaixError } {
+    if tm.active_by_conv.get_view(conversation_id) is .Some(tid) {
+        let detached = match tm.active_by_id.get_view(tid.to_owned()) {
+            .Some(t) => t.owner == .Detached
+            .None => false
+        }
+        fail prefaix.core.PrefaixError.with_hint(
+            .ConversationBusy,
+            "this conversation already has a turn running",
+            if detached { ":attach to watch it, or :abort to stop it" } else { "another shell is using this conversation" },
+        )
+    }
+}
+
+pub fn TurnManager.register(mut tm: TurnManager, move turn: TurnState) {
+    let tid = turn.id.clone()
+    let cid = turn.conversation_id.clone()
+    tm.active_by_conv.insert(cid, tid.clone())
+    tm.active_by_id.insert(tid, move turn)
+}
+
+pub fn TurnManager.finish(mut tm: TurnManager, turn_id: str, summary: prefaix.core.TurnSummary) -> Option<TurnState> {
+    let .Some(t) = tm.active_by_id.remove(turn_id) else { return .None }
+    t.finished = true
+    t.summary = .Some(summary.clone())
+    let cid = t.conversation_id.clone()
+    if tm.active_by_conv.get_view(cid) is .Some(cur_tid) {
+        if cur_tid.to_owned() == turn_id {
+            let _ = tm.active_by_conv.remove(cid)
+        }
+    }
+    tm.last_by_conv.insert(cid, t.clone())
+    gc_last(mut tm)
+    .Some(t)
+}
+
+priv fn gc_last(mut tm: TurnManager) {
+    while tm.last_by_conv.len() > tm.retained_turns {
+        let oldest_cid: Option<str> = .None
+        let oldest_ts: u64 = 0
+        tm.last_by_conv.for_each { cid, t =>
+            if oldest_cid is .None || t.started_at_ms < oldest_ts {
+                oldest_cid = .Some(cid.clone())
+                oldest_ts = t.started_at_ms
+            }
+        }
+        let .Some(drop_cid) = oldest_cid else { break }
+        let _ = tm.last_by_conv.remove(drop_cid)
+    }
+}

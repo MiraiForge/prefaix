@@ -1,0 +1,8 @@
+Package {
+    name: "prefaix.daemon"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "prefaix.core" }
+        Dep { name: "prefaix.context", caps: [.Env, .Fs, .Process] }
+    ]
+}

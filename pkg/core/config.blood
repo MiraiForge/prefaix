@@ -1,0 +1,1176 @@
+namespace prefaix.core
+
+pub const DEFAULT_PASSTHROUGH_PATTERN: str = "^:\\s*($|[>|<&;$({\\[])"
+
+@derive(Copy, Eq, Show)
+pub enum BackendId {
+    Pi
+    Fake
+}
+
+pub fn BackendId.as_str(b: BackendId) -> str {
+    match b {
+        .Pi => "pi"
+        .Fake => "fake"
+    }
+}
+
+pub fn backend_id_from_str(s: str) -> Option<BackendId> {
+    match s {
+        "pi" => .Some(.Pi)
+        "fake" => .Some(.Fake)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExtensionMode {
+    User
+    NoneMode
+}
+
+pub fn ExtensionMode.as_str(m: ExtensionMode) -> str {
+    match m {
+        .User => "user"
+        .NoneMode => "none"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CwdPolicy {
+    Follow
+    Split
+    Stay
+}
+
+pub fn CwdPolicy.as_str(p: CwdPolicy) -> str {
+    match p {
+        .Follow => "follow"
+        .Split => "split"
+        .Stay => "stay"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResumePolicy {
+    NonePolicy
+    LastInRoot
+}
+
+pub fn ResumePolicy.as_str(p: ResumePolicy) -> str {
+    match p {
+        .NonePolicy => "none"
+        .LastInRoot => "last-in-root"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThinkingDisplay {
+    Hidden
+    Summary
+    Stream
+}
+
+pub fn ThinkingDisplay.as_str(d: ThinkingDisplay) -> str {
+    match d {
+        .Hidden => "hidden"
+        .Summary => "summary"
+        .Stream => "stream"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RpromptMode {
+    Auto
+    On
+    Off
+}
+
+pub fn RpromptMode.as_str(m: RpromptMode) -> str {
+    match m {
+        .Auto => "auto"
+        .On => "on"
+        .Off => "off"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WidgetMode {
+    Ignore
+    Info
+}
+
+pub fn WidgetMode.as_str(m: WidgetMode) -> str {
+    match m {
+        .Ignore => "ignore"
+        .Info => "info"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OscMode {
+    Auto
+    On
+    Off
+}
+
+pub fn OscMode.as_str(m: OscMode) -> str {
+    match m {
+        .Auto => "auto"
+        .On => "on"
+        .Off => "off"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PickerMode {
+    Auto
+    Builtin
+}
+
+pub fn PickerMode.as_str(m: PickerMode) -> str {
+    match m {
+        .Auto => "auto"
+        .Builtin => "builtin"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EnvPassthroughMode {
+    All
+    Allowlist
+}
+
+pub fn EnvPassthroughMode.as_str(m: EnvPassthroughMode) -> str {
+    match m {
+        .All => "all"
+        .Allowlist => "allowlist"
+    }
+}
+
+@derive(Eq, Show)
+pub struct PiConfig {
+    pub bin: str = "pi"
+    pub model: Option<str> = .None
+    pub thinking: Option<str> = .None
+    pub extensions: ExtensionMode = .User
+    pub session_dir: Option<str> = .None
+    pub extra_args: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct AgentConfig {
+    pub backend: BackendId = .Pi
+    pub pi: PiConfig = PiConfig {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoolConfig {
+    pub max_children: u64 = 6
+    pub idle_minutes: f64 = 15.0
+    pub spare: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub struct WorkspaceConfig {
+    pub cwd_policy: CwdPolicy = .Split
+    pub resume: ResumePolicy = .NonePolicy
+}
+
+@derive(Eq, Show)
+pub struct UiConfig {
+    pub thinking: ThinkingDisplay = .Hidden
+    pub footer: Vec<str> = []
+    pub rprompt: RpromptMode = .Auto
+    pub widgets: WidgetMode = .Ignore
+    pub set_title: bool = false
+    pub osc133: OscMode = .Auto
+    pub picker: PickerMode = .Auto
+}
+
+@derive(Eq, Show)
+pub struct ContextConfig {
+    pub recent_commands: u64 = 10
+    pub include_exit_codes: bool = true
+    pub redact: bool = true
+    pub extra_redact_patterns: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct EnvConfig {
+    pub passthrough: EnvPassthroughMode = .All
+    pub allowlist: Option<Vec<str>> = .None
+    pub deny: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct GrammarConfig {
+    pub passthrough: str = DEFAULT_PASSTHROUGH_PATTERN
+}
+
+@derive(Eq, Show)
+pub struct PersonaEntry {
+    pub tools: Option<Vec<str>> = .None
+    pub guideline: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct SuggestCommandConfig {
+    pub model: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct CommitCommandConfig {
+    pub max_diff_bytes: u64 = 100_000
+    pub style: str = "Short imperative subject; explain non-obvious rationale in the body."
+}
+
+@derive(Eq, Show)
+pub struct CommandsConfig {
+    pub suggest: SuggestCommandConfig = SuggestCommandConfig {}
+    pub commit: CommitCommandConfig = CommitCommandConfig {}
+}
+
+@derive(Eq, Show)
+pub struct PrefaixConfig {
+    pub agent: AgentConfig
+    pub pool: PoolConfig
+    pub workspace: WorkspaceConfig
+    pub ui: UiConfig
+    pub context: ContextConfig
+    pub env: EnvConfig
+    pub grammar: GrammarConfig
+    pub personas: Map<str, PersonaEntry>
+    pub commands: CommandsConfig
+}
+
+pub fn default_config() -> PrefaixConfig {
+    let footer: Vec<str> = ["time", "tools", "cost", "context", "model"]
+    let deny: Vec<str> = ["PREFAIX_*", "PWD", "OLDPWD", "SHLVL", "_"]
+    let personas: Map<str, PersonaEntry> = Map.new()
+    let ask_tools: Vec<str> = ["read", "grep", "find", "ls"]
+    personas.insert(
+        "ask",
+        PersonaEntry {
+            tools: .Some(move ask_tools),
+            guideline: .Some("Answer the question. Do not modify files."),
+        },
+    )
+    let plan_tools: Vec<str> = ["read", "grep", "find", "ls"]
+    personas.insert(
+        "plan",
+        PersonaEntry {
+            tools: .Some(move plan_tools),
+            guideline: .Some("Produce a numbered plan. Do not modify files."),
+        },
+    )
+    PrefaixConfig {
+        agent: AgentConfig {},
+        pool: PoolConfig {},
+        workspace: WorkspaceConfig {},
+        ui: UiConfig { footer },
+        context: ContextConfig {},
+        env: EnvConfig { deny },
+        grammar: GrammarConfig {},
+        personas,
+        commands: CommandsConfig {},
+    }
+}
+
+pub fn persona_spec(config: PrefaixConfig, name: str) -> Option<PersonaSpec> {
+    if config.personas.get_view(name) is .Some(entry) {
+        return .Some(PersonaSpec {
+            name: name.clone(),
+            tools: entry.tools.clone(),
+            guideline: entry.guideline.clone(),
+        })
+    }
+    .None
+}
+
+pub fn expand_home(value: str, home: str) -> str {
+    if value == "~" {
+        return home.clone()
+    }
+    if value.starts_with("~/") {
+        let rest: view str = value[1..]
+        let r = rest.to_owned()
+        return "$home$r"
+    }
+    value.clone()
+}
+
+@derive(Eq, Show)
+pub enum DiagnosticOrigin {
+    File
+    Env { env: str }
+}
+
+@derive(Eq, Show)
+pub struct ConfigDiagnostic {
+    pub origin: DiagnosticOrigin
+    pub path: str
+    pub message: str
+    pub line: Option<u64> = .None
+    pub column: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct AppliedOverride {
+    pub env: str
+    pub path: str
+}
+
+@derive(Eq, Show)
+pub struct ResolvedConfig {
+    pub config: PrefaixConfig
+    pub diagnostics: Vec<ConfigDiagnostic>
+    pub from_file: Vec<str>
+    pub from_env: Vec<AppliedOverride>
+}
+
+pub fn format_diagnostic(d: ConfigDiagnostic, file: str) -> str {
+    let label = match d.origin {
+        .File => file.clone()
+        .Env { env } => env.clone()
+    }
+    let where_str = match d.line {
+        .Some(ln) => {
+            let col = d.column ?? 1
+            "$label:$ln:$col"
+        }
+        .None => label
+    }
+    if d.path.is_empty() {
+        "$where_str: ${d.message}"
+    } else {
+        "$where_str: ${d.path}: ${d.message}"
+    }
+}
+
+priv fn split_lookahead(pattern: str) -> Option<(str, bool, str, str)> {
+    let bytes = std.bytes.of_str(pattern)
+    let n = bytes.len()
+    let i: u64 = 0
+    let in_class = false
+    while i < n {
+        let b = bytes[i]
+        if b == 92u8 {
+            i += 2
+            continue
+        }
+        if b == 91u8 && !in_class {
+            in_class = true
+            i += 1
+            continue
+        }
+        if b == 93u8 && in_class {
+            in_class = false
+            i += 1
+            continue
+        }
+        if !in_class && b == 40u8 && i + 2 < n && bytes[i + 1] == 63u8 && (bytes[i + 2] == 61u8 || bytes[i + 2] == 33u8) {
+            let positive = bytes[i + 2] == 61u8
+            let start = i
+            let depth: u64 = 1
+            let j: u64 = i + 3
+            let inner_class = false
+            while j < n && depth > 0 {
+                let c = bytes[j]
+                if c == 92u8 {
+                    j += 2
+                    continue
+                }
+                if c == 91u8 && !inner_class {
+                    inner_class = true
+                } else if c == 93u8 && inner_class {
+                    inner_class = false
+                } else if !inner_class && c == 40u8 {
+                    depth += 1
+                } else if !inner_class && c == 41u8 {
+                    depth -= 1
+                    if depth == 0 {
+                        let p_v: view str = pattern[0..start]
+                        let l_v: view str = pattern[(start + 3)..j]
+                        let s_v: view str = pattern[(j + 1)..]
+                        return .Some((p_v.to_owned(), positive, l_v.to_owned(), s_v.to_owned()))
+                    }
+                }
+                j += 1
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn is_valid_regex(pattern: str) -> bool {
+    let opts = regex.CompileOptions {}
+    if (try regex.Matcher.compile(pattern, opts)).is_ok() {
+        return true
+    }
+    if split_lookahead(pattern) is .Some((prefix, _, look, suffix)) {
+        let ok_p = (try regex.Matcher.compile(prefix, opts)).is_ok()
+        let ok_l = (try regex.Matcher.compile("^(?:$look)", opts)).is_ok()
+        let ok_s = (try regex.Matcher.compile("^(?:$suffix)", opts)).is_ok()
+        return ok_p && ok_l && ok_s
+    }
+    false
+}
+
+pub fn matches_regex(pattern: str, text: str) -> bool {
+    let opts = regex.CompileOptions {}
+    if (try regex.Matcher.compile(pattern, opts)).ok() is .Some(m) {
+        return m.is_match_bytes_at(text, 0)
+    }
+    if split_lookahead(pattern) is .Some((prefix, positive, look, suffix)) {
+        let .Ok(mp) = try regex.Matcher.compile(prefix, opts) else { return false }
+        let .Ok(ml) = try regex.Matcher.compile("^(?:$look)", opts) else { return false }
+        let .Ok(ms) = try regex.Matcher.compile("^(?:$suffix)", opts) else { return false }
+        let pos: u64 = 0
+        while pos <= text.len() {
+            let .Some(found) = mp.find_bytes_at(text, pos) else { return false }
+            let tail_v: view str = text[found.hi..]
+            let tail = tail_v.to_owned()
+            let look_ok = ml.is_match_bytes_at(tail, 0)
+            let cond = if positive { look_ok } else { !look_ok }
+            if cond && ms.is_match_bytes_at(tail, 0) {
+                return true
+            }
+            if found.hi > found.lo {
+                pos = found.hi
+            } else {
+                pos = found.lo + 1
+            }
+        }
+    }
+    false
+}
+
+priv fn add_file_diag(mut diags: Vec<ConfigDiagnostic>, path: str, message: str) {
+    diags.push(ConfigDiagnostic { origin: .File, path: path.clone(), message: message.clone(), line: .None, column: .None })
+}
+
+priv fn add_env_diag(mut diags: Vec<ConfigDiagnostic>, path: str, env: str, message: str) {
+    diags.push(ConfigDiagnostic { origin: .Env { env: env.clone() }, path: path.clone(), message: message.clone(), line: .None, column: .None })
+}
+
+priv fn is_footer_field(s: str) -> bool {
+    match s {
+        "time" | "tools" | "cost" | "context" | "model" => true
+        _ => false
+    }
+}
+
+priv fn parse_string_list_toml(v: toml.Value, path: str, mut diags: Vec<ConfigDiagnostic>) -> Option<Vec<str>> {
+    match v {
+        .Array { items } => {
+            let out: Vec<str> = []
+            for item in items {
+                match item {
+                    .Str { v: s } => out.push(s.clone())
+                    _ => {
+                        add_file_diag(mut diags, path, "expected an array of strings")
+                        return .None
+                    }
+                }
+            }
+            .Some(out)
+        }
+        _ => {
+            add_file_diag(mut diags, path, "expected an array of strings")
+            .None
+        }
+    }
+}
+
+priv fn parse_env_bool(raw: str) -> Option<bool> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "1" | "true" | "yes" | "on" => .Some(true)
+        "0" | "false" | "no" | "off" => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn parse_json_str_list(raw: str) -> Option<Vec<str>> {
+    let c = std.json.Cursor.new(raw)
+    let .Ok(kind) = try c.kind() else { return .None }
+    if kind != std.json.Kind.Array { return .None }
+    let out: Vec<str> = []
+    let cur = c
+    while (try cur.next_elem()).ok() is .Some(elem_opt) {
+        let .Some(elem) = elem_opt else { break }
+        let .Ok(s) = try elem.as_str() else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+priv fn apply_toml_table(
+    root: toml.Value,
+    home: str,
+    mut cfg: PrefaixConfig,
+    mut diags: Vec<ConfigDiagnostic>,
+    mut from_file: Vec<str>,
+) {
+    let .Table { entries } = root else { return }
+    for entry in entries {
+        match entry.key {
+            "agent" => apply_agent_toml(entry.value, home, mut cfg.agent, mut diags, mut from_file)
+            "pool" => apply_pool_toml(entry.value, mut cfg.pool, mut diags, mut from_file)
+            "workspace" => apply_workspace_toml(entry.value, mut cfg.workspace, mut diags, mut from_file)
+            "ui" => apply_ui_toml(entry.value, mut cfg.ui, mut diags, mut from_file)
+            "context" => apply_context_toml(entry.value, mut cfg.context, mut diags, mut from_file)
+            "env" => apply_env_toml(entry.value, mut cfg.env, mut diags, mut from_file)
+            "grammar" => apply_grammar_toml(entry.value, mut cfg.grammar, mut diags, mut from_file)
+            "personas" => apply_personas_toml(entry.value, mut cfg.personas, mut diags, mut from_file)
+            "commands" => apply_commands_toml(entry.value, mut cfg.commands, mut diags, mut from_file)
+            other => add_file_diag(mut diags, other, "unknown key")
+        }
+    }
+}
+
+priv fn apply_agent_toml(
+    val: toml.Value,
+    home: str,
+    mut agent: AgentConfig,
+    mut diags: Vec<ConfigDiagnostic>,
+    mut from_file: Vec<str>,
+) {
+    let .Table { entries } = val else {
+        add_file_diag(mut diags, "agent", "expected a table")
+        return
+    }
+    for e in entries {
+        match e.key {
+            "backend" => match e.value {
+                .Str { v } => match backend_id_from_str(v) {
+                    .Some(b) => { agent.backend = b; from_file.push("agent.backend") }
+                    .None => add_file_diag(mut diags, "agent.backend", "must be one of (pi, fake), got \"$v\"")
+                }
+                _ => add_file_diag(mut diags, "agent.backend", "expected a string")
+            }
+            "pi" => apply_pi_toml(e.value, home, mut agent.pi, mut diags, mut from_file)
+            other => add_file_diag(mut diags, "agent.$other", "unknown key")
+        }
+    }
+}
+
+priv fn apply_pi_toml(
+    val: toml.Value,
+    home: str,
+    mut pi: PiConfig,
+    mut diags: Vec<ConfigDiagnostic>,
+    mut from_file: Vec<str>,
+) {
+    let .Table { entries } = val else {
+        add_file_diag(mut diags, "agent.pi", "expected a table")
+        return
+    }
+    for e in entries {
+        match e.key {
+            "bin" => match e.value {
+                .Str { v } => {
+                    if v.is_empty() { add_file_diag(mut diags, "agent.pi.bin", "must not be empty") }
+                    else { pi.bin = v.clone(); from_file.push("agent.pi.bin") }
+                }
+                _ => add_file_diag(mut diags, "agent.pi.bin", "expected a string")
+            }
+            "model" => match e.value {
+                .Str { v } => {
+                    pi.model = if v.is_empty() { .None } else { .Some(v.clone()) }
+                    from_file.push("agent.pi.model")
+                }
+                _ => add_file_diag(mut diags, "agent.pi.model", "expected a string")
+            }
+            "thinking" => match e.value {
+                .Str { v } => {
+                    pi.thinking = if v.is_empty() { .None } else { .Some(v.clone()) }
+                    from_file.push("agent.pi.thinking")
+                }
+                _ => add_file_diag(mut diags, "agent.pi.thinking", "expected a string")
+            }
+            "extensions" => match e.value {
+                .Str { v } => match v {
+                    "user" => { pi.extensions = .User; from_file.push("agent.pi.extensions") }
+                    "none" => { pi.extensions = .NoneMode; from_file.push("agent.pi.extensions") }
+                    _ => add_file_diag(mut diags, "agent.pi.extensions", "must be one of (user, none), got \"$v\"")
+                }
+                _ => add_file_diag(mut diags, "agent.pi.extensions", "expected a string")
+            }
+            "session_dir" => match e.value {
+                .Str { v } => {
+                    if v.is_empty() {
+                        pi.session_dir = .None
+                        from_file.push("agent.pi.session_dir")
+                    } else if v == "~" || v.starts_with("~/") || v.starts_with("/") {
+                        pi.session_dir = .Some(expand_home(v, home))
+                        from_file.push("agent.pi.session_dir")
+                    } else {
+                        add_file_diag(mut diags, "agent.pi.session_dir", "must be an absolute path or start with \"~\", got \"$v\"")
+                    }
+                }
+                _ => add_file_diag(mut diags, "agent.pi.session_dir", "expected a string")
+            }
+            "extra_args" => {
+                if parse_string_list_toml(e.value, "agent.pi.extra_args", mut diags) is .Some(xs) {
+                    pi.extra_args = xs
+                    from_file.push("agent.pi.extra_args")
+                }
+            }
+            other => add_file_diag(mut diags, "agent.pi.$other", "unknown key")
+        }
+    }
+}
+
+priv fn apply_pool_toml(val: toml.Value, mut pool: PoolConfig, mut diags: Vec<ConfigDiagnostic>, mut from_file: Vec<str>) {
+    let .Table { entries } = val else {
+        add_file_diag(mut diags, "pool", "expected a table")
+        return
+    }
+    for e in entries {
+        match e.key {
+            "max_children" => match e.value {
+                .Int { v } => {
+                    if v < 1 { add_file_diag(mut diags, "pool.max_children", "must be 1 or more, got $v") }
+                    else { pool.max_children = v.to_u64(); from_file.push("pool.max_children") }
+                }
+                _ => add_file_diag(mut diags, "pool.max_children", "expected an integer")
+            }
+            "idle_minutes" => match e.value {
+                .Int { v } => {
+                    if v < 0 { add_file_diag(mut diags, "pool.idle_minutes", "must be 0 or more, got $v") }
+                    else { pool.idle_minutes = v.to_f64(); from_file.push("pool.idle_minutes") }
+                }
+                .Float { v } => {
+                    if v < 0.0 { add_file_diag(mut diags, "pool.idle_minutes", "must be 0 or more") }
+                    else { pool.idle_minutes = v; from_file.push("pool.idle_minutes") }
+                }
+                _ => add_file_diag(mut diags, "pool.idle_minutes", "expected a number")
+            }
+            "spare" => match e.value {
+                .Bool { v } => { pool.spare = v; from_file.push("pool.spare") }
+                _ => add_file_diag(mut diags, "pool.spare", "expected true or false")
+            }
+            other => add_file_diag(mut diags, "pool.$other", "unknown key")
+        }
+    }
+}
+
+priv fn apply_workspace_toml(val: toml.Value, mut ws: WorkspaceConfig, mut diags: Vec<ConfigDiagnostic>, mut from_file: Vec<str>) {
+    let .Table { entries } = val else {
+        add_file_diag(mut diags, "workspace", "expected a table")
+        return
+    }
+    for e in entries {
+        match e.key {
+            "cwd_policy" => match e.value {
+                .Str { v } => match v {
+                    "follow" => { ws.cwd_policy = .Follow; from_file.push("workspace.cwd_policy") }
+                    "split" => { ws.cwd_policy = .Split; from_file.push("workspace.cwd_policy") }
+                    "stay" => { ws.cwd_policy = .Stay; from_file.push("workspace.cwd_policy") }
+                    _ => add_file_diag(mut diags, "workspace.cwd_policy", "must be one of (follow, split, stay), got \"$v\"")
+                }
+                _ => add_file_diag(mut diags, "workspace.cwd_policy", "expected a string")
+            }
+            "resume" => match e.value {
+                .Str { v } => match v {
+                    "none" => { ws.resume = .NonePolicy; from_file.push("workspace.resume") }
+                    "last-in-root" => { ws.resume = .LastInRoot; from_file.push("workspace.resume") }
+                    _ => add_file_diag(mut diags, "workspace.resume", "must be one of (none, last-in-root), got \"$v\"")
+                }
+                _ => add_file_diag(mut diags, "workspace.resume", "expected a string")
+            }
+            other => add_file_diag(mut diags, "workspace.$other", "unknown key")
+        }
+    }
+}
+
+priv fn apply_ui_toml(val: toml.Value, mut ui: UiConfig, mut diags: Vec<ConfigDiagnostic>, mut from_file: Vec<str>) {
+    let .Table { entries } = val else {
+        add_file_diag(mut diags, "ui", "expected a table")
+        return
+    }
+    for e in entries {
+        match e.key {
+            "thinking" => match e.value {
+                .Str { v } => match v {
+                    "hidden" => { ui.thinking = .Hidden; from_file.push("ui.thinking") }
+                    "summary" => { ui.thinking = .Summary; from_file.push("ui.thinking") }
+                    "stream" => { ui.thinking = .Stream; from_file.push("ui.thinking") }
+                    _ => add_file_diag(mut diags, "ui.thinking", "must be one of (hidden, summary, stream), got \"$v\"")
+                }
+                _ => add_file_diag(mut diags, "ui.thinking", "expected a string")
+            }
+            "footer" => {
+                if parse_string_list_toml(e.value, "ui.footer", mut diags) is .Some(xs) {
+                    let ok = for i in 0..xs.len() {
+                        if !is_footer_field(xs[i]) {
+                            add_file_diag(mut diags, "ui.footer", "item ${i + 1} must be one of (time, tools, cost, context, model), got \"${xs[i]}\"")
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if ok {
+                        ui.footer = xs
+                        from_file.push("ui.footer")
+                    }
+                }
+            }
+            "rprompt" => match e.value {
+                .Str { v } => match v {
+                    "auto" => { ui.rprompt = .Auto; from_file.push("ui.rprompt") }
+                    "on" => { ui.rprompt = .On; from_file.push("ui.rprompt") }
+                    "off" => { ui.rprompt = .Off; from_file.push("ui.rprompt") }
+                    _ => add_file_diag(mut diags, "ui.rprompt", "must be one of (auto, on, off), got \"$v\"")
+                }
+                _ => add_file_diag(mut diags, "ui.rprompt", "expected a string")
+            }
+            "widgets" => match e.value {
+                .Str { v } => match v {
+                    "ignore" => { ui.widgets = .Ignore; from_file.push("ui.widgets") }
+                    "info" => { ui.widgets = .Info; from_file.push("ui.widgets") }
+                    _ => add_file_diag(mut diags, "ui.widgets", "must be one of (ignore, info), got \"$v\"")
+                }
+                _ => add_file_diag(mut diags, "ui.widgets", "expected a string")
+            }
+            "set_title" => match e.value {
+                .Bool { v } => { ui.set_title = v; from_file.push("ui.set_title") }
+                _ => add_file_diag(mut diags, "ui.set_title", "expected true or false")
+            }
+            "osc133" => match e.value {
+                .Str { v } => match v {
+                    "auto" => { ui.osc133 = .Auto; from_file.push("ui.osc133") }
+                    "on" => { ui.osc133 = .On; from_file.push("ui.osc133") }
+                    "off" => { ui.osc133 = .Off; from_file.push("ui.osc133") }
+                    _ => add_file_diag(mut diags, "ui.osc133", "must be one of (auto, on, off), got \"$v\"")
+                }
+                _ => add_file_diag(mut diags, "ui.osc133", "expected a string")
+            }
+            "picker" => match e.value {
+                .Str { v } => match v {
+                    "auto" => { ui.picker = .Auto; from_file.push("ui.picker") }
+                    "builtin" => { ui.picker = .Builtin; from_file.push("ui.picker") }
+                    _ => add_file_diag(mut diags, "ui.picker", "must be one of (auto, builtin), got \"$v\"")
+                }
+                _ => add_file_diag(mut diags, "ui.picker", "expected a string")
+            }
+            other => add_file_diag(mut diags, "ui.$other", "unknown key")
+        }
+    }
+}
+
+priv fn apply_context_toml(val: toml.Value, mut ctx: ContextConfig, mut diags: Vec<ConfigDiagnostic>, mut from_file: Vec<str>) {
+    let .Table { entries } = val else {
+        add_file_diag(mut diags, "context", "expected a table")
+        return
+    }
+    for e in entries {
+        match e.key {
+            "recent_commands" => match e.value {
+                .Int { v } => {
+                    if v < 0 { add_file_diag(mut diags, "context.recent_commands", "must be 0 or more, got $v") }
+                    else { ctx.recent_commands = v.to_u64(); from_file.push("context.recent_commands") }
+                }
+                _ => add_file_diag(mut diags, "context.recent_commands", "expected an integer")
+            }
+            "include_exit_codes" => match e.value {
+                .Bool { v } => { ctx.include_exit_codes = v; from_file.push("context.include_exit_codes") }
+                _ => add_file_diag(mut diags, "context.include_exit_codes", "expected true or false")
+            }
+            "redact" => match e.value {
+                .Bool { v } => { ctx.redact = v; from_file.push("context.redact") }
+                _ => add_file_diag(mut diags, "context.redact", "expected true or false")
+            }
+            "extra_redact_patterns" => {
+                if parse_string_list_toml(e.value, "context.extra_redact_patterns", mut diags) is .Some(xs) {
+                    let ok = for i in 0..xs.len() {
+                        if !is_valid_regex(xs[i]) {
+                            add_file_diag(mut diags, "context.extra_redact_patterns", "item ${i + 1}: invalid regular expression")
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if ok {
+                        ctx.extra_redact_patterns = xs
+                        from_file.push("context.extra_redact_patterns")
+                    }
+                }
+            }
+            other => add_file_diag(mut diags, "context.$other", "unknown key")
+        }
+    }
+}
+
+priv fn apply_env_toml(val: toml.Value, mut env_cfg: EnvConfig, mut diags: Vec<ConfigDiagnostic>, mut from_file: Vec<str>) {
+    let .Table { entries } = val else {
+        add_file_diag(mut diags, "env", "expected a table")
+        return
+    }
+    for e in entries {
+        match e.key {
+            "passthrough" => match e.value {
+                .Str { v } => match v {
+                    "all" => { env_cfg.passthrough = .All; from_file.push("env.passthrough") }
+                    "allowlist" => { env_cfg.passthrough = .Allowlist; from_file.push("env.passthrough") }
+                    _ => add_file_diag(mut diags, "env.passthrough", "must be one of (all, allowlist), got \"$v\"")
+                }
+                _ => add_file_diag(mut diags, "env.passthrough", "expected a string")
+            }
+            "allowlist" => {
+                if parse_string_list_toml(e.value, "env.allowlist", mut diags) is .Some(xs) {
+                    env_cfg.allowlist = .Some(xs)
+                    from_file.push("env.allowlist")
+                }
+            }
+            "deny" => {
+                if parse_string_list_toml(e.value, "env.deny", mut diags) is .Some(xs) {
+                    env_cfg.deny = xs
+                    from_file.push("env.deny")
+                }
+            }
+            other => add_file_diag(mut diags, "env.$other", "unknown key")
+        }
+    }
+}
+
+priv fn apply_grammar_toml(val: toml.Value, mut gram: GrammarConfig, mut diags: Vec<ConfigDiagnostic>, mut from_file: Vec<str>) {
+    let .Table { entries } = val else {
+        add_file_diag(mut diags, "grammar", "expected a table")
+        return
+    }
+    for e in entries {
+        match e.key {
+            "passthrough" => match e.value {
+                .Str { v } => {
+                    if v.is_empty() {
+                        add_file_diag(mut diags, "grammar.passthrough", "must not be empty")
+                    } else if !is_valid_regex(v) {
+                        add_file_diag(mut diags, "grammar.passthrough", "\"$v\" is not a valid regular expression")
+                    } else {
+                        gram.passthrough = v.clone()
+                        from_file.push("grammar.passthrough")
+                    }
+                }
+                _ => add_file_diag(mut diags, "grammar.passthrough", "expected a string")
+            }
+            other => add_file_diag(mut diags, "grammar.$other", "unknown key")
+        }
+    }
+}
+
+priv fn apply_personas_toml(val: toml.Value, mut personas: Map<str, PersonaEntry>, mut diags: Vec<ConfigDiagnostic>, mut from_file: Vec<str>) {
+    let .Table { entries } = val else {
+        add_file_diag(mut diags, "personas", "expected a table")
+        return
+    }
+    for e in entries {
+        let name = e.key.clone()
+        let .Table { entries: fields } = e.value else {
+            add_file_diag(mut diags, "personas.$name", "expected a table")
+            continue
+        }
+        // Defining a persona replaces that entry completely rather than half-merging.
+        let entry = PersonaEntry {}
+        for f in fields {
+            match f.key {
+                "tools" => {
+                    if parse_string_list_toml(f.value, "personas.$name.tools", mut diags) is .Some(xs) {
+                        entry.tools = .Some(xs)
+                        from_file.push("personas.$name.tools")
+                    }
+                }
+                "guideline" => match f.value {
+                    .Str { v } => {
+                        entry.guideline = if v.is_empty() { .None } else { .Some(v.clone()) }
+                        from_file.push("personas.$name.guideline")
+                    }
+                    _ => add_file_diag(mut diags, "personas.$name.guideline", "expected a string")
+                }
+                other => add_file_diag(mut diags, "personas.$name.$other", "unknown key")
+            }
+        }
+        personas.insert(name, move entry)
+    }
+}
+
+priv fn apply_commands_toml(val: toml.Value, mut cmds: CommandsConfig, mut diags: Vec<ConfigDiagnostic>, mut from_file: Vec<str>) {
+    let .Table { entries } = val else {
+        add_file_diag(mut diags, "commands", "expected a table")
+        return
+    }
+    for e in entries {
+        match e.key {
+            "suggest" => {
+                let .Table { entries: fields } = e.value else {
+                    add_file_diag(mut diags, "commands.suggest", "expected a table")
+                    continue
+                }
+                for f in fields {
+                    match f.key {
+                        "model" => match f.value {
+                            .Str { v } => {
+                                cmds.suggest.model = if v.is_empty() { .None } else { .Some(v.clone()) }
+                                from_file.push("commands.suggest.model")
+                            }
+                            _ => add_file_diag(mut diags, "commands.suggest.model", "expected a string")
+                        }
+                        other => add_file_diag(mut diags, "commands.suggest.$other", "unknown key")
+                    }
+                }
+            }
+            "commit" => {
+                let .Table { entries: fields } = e.value else {
+                    add_file_diag(mut diags, "commands.commit", "expected a table")
+                    continue
+                }
+                for f in fields {
+                    match f.key {
+                        "max_diff_bytes" => match f.value {
+                            .Int { v } => {
+                                if v < 0 { add_file_diag(mut diags, "commands.commit.max_diff_bytes", "must be 0 or more, got $v") }
+                                else { cmds.commit.max_diff_bytes = v.to_u64(); from_file.push("commands.commit.max_diff_bytes") }
+                            }
+                            _ => add_file_diag(mut diags, "commands.commit.max_diff_bytes", "expected an integer")
+                        }
+                        "style" => match f.value {
+                            .Str { v } => {
+                                if v.is_empty() { add_file_diag(mut diags, "commands.commit.style", "must not be empty") }
+                                else { cmds.commit.style = v.clone(); from_file.push("commands.commit.style") }
+                            }
+                            _ => add_file_diag(mut diags, "commands.commit.style", "expected a string")
+                        }
+                        other => add_file_diag(mut diags, "commands.commit.$other", "unknown key")
+                    }
+                }
+            }
+            other => add_file_diag(mut diags, "commands.$other", "unknown key")
+        }
+    }
+}
+
+priv fn env_opt(env: Map<str, str>, primary: str, alias: Option<str>) -> Option<(str, str)> {
+    if env.get_view(primary) is .Some(v) {
+        return .Some((primary.clone(), v.to_owned()))
+    }
+    if alias is .Some(a) {
+        if env.get_view(a) is .Some(v) {
+            return .Some((a.clone(), v.to_owned()))
+        }
+    }
+    .None
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let v: Option<u64> = try std.num.parse_u64(s)
+    v
+}
+
+priv fn apply_env_overrides(
+    env: Map<str, str>,
+    home: str,
+    mut cfg: PrefaixConfig,
+    mut diags: Vec<ConfigDiagnostic>,
+    mut applied: Vec<AppliedOverride>,
+) {
+    if env_opt(env, "PREFAIX_AGENT_BACKEND", .Some("PREFAIX_BACKEND")) is .Some((name, raw)) {
+        match backend_id_from_str(raw) {
+            .Some(b) => { cfg.agent.backend = b; applied.push(AppliedOverride { env: name, path: "agent.backend" }) }
+            .None => add_env_diag(mut diags, "agent.backend", name, "must be one of (pi, fake), got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_AGENT_PI_BIN", .None) is .Some((name, raw)) {
+        if raw.is_empty() { add_env_diag(mut diags, "agent.pi.bin", name, "must not be empty") }
+        else { cfg.agent.pi.bin = raw; applied.push(AppliedOverride { env: name, path: "agent.pi.bin" }) }
+    }
+    if env_opt(env, "PREFAIX_AGENT_PI_MODEL", .None) is .Some((name, raw)) {
+        cfg.agent.pi.model = if raw.is_empty() { .None } else { .Some(raw) }
+        applied.push(AppliedOverride { env: name, path: "agent.pi.model" })
+    }
+    if env_opt(env, "PREFAIX_AGENT_PI_THINKING", .None) is .Some((name, raw)) {
+        cfg.agent.pi.thinking = if raw.is_empty() { .None } else { .Some(raw) }
+        applied.push(AppliedOverride { env: name, path: "agent.pi.thinking" })
+    }
+    if env_opt(env, "PREFAIX_AGENT_PI_EXTENSIONS", .None) is .Some((name, raw)) {
+        match raw {
+            "user" => { cfg.agent.pi.extensions = .User; applied.push(AppliedOverride { env: name, path: "agent.pi.extensions" }) }
+            "none" => { cfg.agent.pi.extensions = .NoneMode; applied.push(AppliedOverride { env: name, path: "agent.pi.extensions" }) }
+            _ => add_env_diag(mut diags, "agent.pi.extensions", name, "must be one of (user, none), got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_AGENT_PI_SESSION_DIR", .None) is .Some((name, raw)) {
+        if raw.is_empty() {
+            cfg.agent.pi.session_dir = .None
+            applied.push(AppliedOverride { env: name, path: "agent.pi.session_dir" })
+        } else if raw == "~" || raw.starts_with("~/") || raw.starts_with("/") {
+            cfg.agent.pi.session_dir = .Some(expand_home(raw, home))
+            applied.push(AppliedOverride { env: name, path: "agent.pi.session_dir" })
+        } else {
+            add_env_diag(mut diags, "agent.pi.session_dir", name, "must be an absolute path or start with \"~\", got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_POOL_MAX_CHILDREN", .None) is .Some((name, raw)) {
+        match parse_u64_opt(raw.trim()) {
+            .Some(v) if v >= 1 => { cfg.pool.max_children = v; applied.push(AppliedOverride { env: name, path: "pool.max_children" }) }
+            _ => add_env_diag(mut diags, "pool.max_children", name, "expected an integer >= 1, got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_POOL_IDLE_MINUTES", .None) is .Some((name, raw)) {
+        match try std.num.parse_f64(raw.trim()) {
+            .Ok(v) if v >= 0.0 => { cfg.pool.idle_minutes = v; applied.push(AppliedOverride { env: name, path: "pool.idle_minutes" }) }
+            _ => add_env_diag(mut diags, "pool.idle_minutes", name, "expected a number >= 0, got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_POOL_SPARE", .None) is .Some((name, raw)) {
+        match parse_env_bool(raw) {
+            .Some(b) => { cfg.pool.spare = b; applied.push(AppliedOverride { env: name, path: "pool.spare" }) }
+            .None => add_env_diag(mut diags, "pool.spare", name, "expected a boolean, got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_WORKSPACE_CWD_POLICY", .None) is .Some((name, raw)) {
+        match raw {
+            "follow" => { cfg.workspace.cwd_policy = .Follow; applied.push(AppliedOverride { env: name, path: "workspace.cwd_policy" }) }
+            "split" => { cfg.workspace.cwd_policy = .Split; applied.push(AppliedOverride { env: name, path: "workspace.cwd_policy" }) }
+            "stay" => { cfg.workspace.cwd_policy = .Stay; applied.push(AppliedOverride { env: name, path: "workspace.cwd_policy" }) }
+            _ => add_env_diag(mut diags, "workspace.cwd_policy", name, "must be one of (follow, split, stay), got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_WORKSPACE_RESUME", .None) is .Some((name, raw)) {
+        match raw {
+            "none" => { cfg.workspace.resume = .NonePolicy; applied.push(AppliedOverride { env: name, path: "workspace.resume" }) }
+            "last-in-root" => { cfg.workspace.resume = .LastInRoot; applied.push(AppliedOverride { env: name, path: "workspace.resume" }) }
+            _ => add_env_diag(mut diags, "workspace.resume", name, "must be one of (none, last-in-root), got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_UI_THINKING", .None) is .Some((name, raw)) {
+        match raw {
+            "hidden" => { cfg.ui.thinking = .Hidden; applied.push(AppliedOverride { env: name, path: "ui.thinking" }) }
+            "summary" => { cfg.ui.thinking = .Summary; applied.push(AppliedOverride { env: name, path: "ui.thinking" }) }
+            "stream" => { cfg.ui.thinking = .Stream; applied.push(AppliedOverride { env: name, path: "ui.thinking" }) }
+            _ => add_env_diag(mut diags, "ui.thinking", name, "must be one of (hidden, summary, stream), got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_UI_RPROMPT", .None) is .Some((name, raw)) {
+        match raw {
+            "auto" => { cfg.ui.rprompt = .Auto; applied.push(AppliedOverride { env: name, path: "ui.rprompt" }) }
+            "on" => { cfg.ui.rprompt = .On; applied.push(AppliedOverride { env: name, path: "ui.rprompt" }) }
+            "off" => { cfg.ui.rprompt = .Off; applied.push(AppliedOverride { env: name, path: "ui.rprompt" }) }
+            _ => add_env_diag(mut diags, "ui.rprompt", name, "must be one of (auto, on, off), got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_UI_OSC133", .None) is .Some((name, raw)) {
+        match raw {
+            "auto" => { cfg.ui.osc133 = .Auto; applied.push(AppliedOverride { env: name, path: "ui.osc133" }) }
+            "on" => { cfg.ui.osc133 = .On; applied.push(AppliedOverride { env: name, path: "ui.osc133" }) }
+            "off" => { cfg.ui.osc133 = .Off; applied.push(AppliedOverride { env: name, path: "ui.osc133" }) }
+            _ => add_env_diag(mut diags, "ui.osc133", name, "must be one of (auto, on, off), got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_UI_PICKER", .None) is .Some((name, raw)) {
+        match raw {
+            "auto" => { cfg.ui.picker = .Auto; applied.push(AppliedOverride { env: name, path: "ui.picker" }) }
+            "builtin" => { cfg.ui.picker = .Builtin; applied.push(AppliedOverride { env: name, path: "ui.picker" }) }
+            _ => add_env_diag(mut diags, "ui.picker", name, "must be one of (auto, builtin), got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_UI_SET_TITLE", .None) is .Some((name, raw)) {
+        match parse_env_bool(raw) {
+            .Some(b) => { cfg.ui.set_title = b; applied.push(AppliedOverride { env: name, path: "ui.set_title" }) }
+            .None => add_env_diag(mut diags, "ui.set_title", name, "expected a boolean, got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_CONTEXT_RECENT_COMMANDS", .None) is .Some((name, raw)) {
+        match parse_u64_opt(raw.trim()) {
+            .Some(v) => { cfg.context.recent_commands = v; applied.push(AppliedOverride { env: name, path: "context.recent_commands" }) }
+            .None => add_env_diag(mut diags, "context.recent_commands", name, "expected a non-negative integer, got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_CONTEXT_INCLUDE_EXIT_CODES", .None) is .Some((name, raw)) {
+        match parse_env_bool(raw) {
+            .Some(b) => { cfg.context.include_exit_codes = b; applied.push(AppliedOverride { env: name, path: "context.include_exit_codes" }) }
+            .None => add_env_diag(mut diags, "context.include_exit_codes", name, "expected a boolean, got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_CONTEXT_REDACT", .None) is .Some((name, raw)) {
+        match parse_env_bool(raw) {
+            .Some(b) => { cfg.context.redact = b; applied.push(AppliedOverride { env: name, path: "context.redact" }) }
+            .None => add_env_diag(mut diags, "context.redact", name, "expected a boolean, got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_ENV_PASSTHROUGH", .None) is .Some((name, raw)) {
+        match raw {
+            "all" => { cfg.env.passthrough = .All; applied.push(AppliedOverride { env: name, path: "env.passthrough" }) }
+            "allowlist" => { cfg.env.passthrough = .Allowlist; applied.push(AppliedOverride { env: name, path: "env.passthrough" }) }
+            _ => add_env_diag(mut diags, "env.passthrough", name, "must be one of (all, allowlist), got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_ENV_ALLOWLIST", .None) is .Some((name, raw)) {
+        if raw.trim().is_empty() {
+            cfg.env.allowlist = .None
+            applied.push(AppliedOverride { env: name, path: "env.allowlist" })
+        } else if parse_json_str_list(raw) is .Some(xs) {
+            cfg.env.allowlist = .Some(xs)
+            applied.push(AppliedOverride { env: name, path: "env.allowlist" })
+        } else {
+            add_env_diag(mut diags, "env.allowlist", name, "expected a JSON array of strings, got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_GRAMMAR_PASSTHROUGH", .None) is .Some((name, raw)) {
+        if raw.is_empty() || !is_valid_regex(raw) {
+            add_env_diag(mut diags, "grammar.passthrough", name, "\"$raw\" is not a valid regular expression")
+        } else {
+            cfg.grammar.passthrough = raw
+            applied.push(AppliedOverride { env: name, path: "grammar.passthrough" })
+        }
+    }
+    if env_opt(env, "PREFAIX_COMMANDS_COMMIT_MAX_DIFF_BYTES", .None) is .Some((name, raw)) {
+        match parse_u64_opt(raw.trim()) {
+            .Some(v) => { cfg.commands.commit.max_diff_bytes = v; applied.push(AppliedOverride { env: name, path: "commands.commit.max_diff_bytes" }) }
+            .None => add_env_diag(mut diags, "commands.commit.max_diff_bytes", name, "expected a non-negative integer, got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_COMMANDS_COMMIT_STYLE", .None) is .Some((name, raw)) {
+        if raw.is_empty() { add_env_diag(mut diags, "commands.commit.style", name, "must not be empty") }
+        else { cfg.commands.commit.style = raw; applied.push(AppliedOverride { env: name, path: "commands.commit.style" }) }
+    }
+}
+
+pub fn resolve_config(text: str, env: Map<str, str>, home: str) -> ResolvedConfig {
+    let cfg = default_config()
+    let diags: Vec<ConfigDiagnostic> = []
+    let from_file: Vec<str> = []
+    let from_env: Vec<AppliedOverride> = []
+
+    if !text.trim().is_empty() {
+        match try toml.parse(text) {
+            .Ok(doc) => apply_toml_table(doc, home, mut cfg, mut diags, mut from_file)
+            .Err(err) => {
+                diags.push(ConfigDiagnostic {
+                    origin: .File,
+                    path: "",
+                    message: err.msg,
+                    line: .Some(err.line),
+                    column: .Some(err.col),
+                })
+            }
+        }
+    }
+
+    apply_env_overrides(env, home, mut cfg, mut diags, mut from_env)
+
+    if cfg.env.passthrough == .Allowlist && cfg.env.allowlist is .None {
+        diags.push(ConfigDiagnostic {
+            origin: .File,
+            path: "env.allowlist",
+            message: "is required when env.passthrough is \"allowlist\" (write allowlist = [] to pass nothing)",
+            line: .None,
+            column: .None,
+        })
+    }
+
+    ResolvedConfig { config: cfg, diagnostics: diags, from_file, from_env }
+}

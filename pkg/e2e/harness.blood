@@ -1,0 +1,414 @@
+namespace prefaix.e2e
+
+pub struct ShellSession {
+    pub pty: pty.Pty
+    pub term: vt.Terminal
+    pub shell: prefaix.core.ShellKind
+    pub home: str
+    pub runtime_dir: str
+    pub bin_path: str
+    pub seq: u64
+}
+
+pub fn find_prefaix_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { prefaix.core.PrefaixError } {
+    let from_env = std.sys.Env.var("PREFAIX_TEST_BIN") ?? ""
+    if !from_env.is_empty() {
+        let resolved = (try std.sys.Fs.resolve(from_env)).ok() ?? from_env
+        if (try std.sys.Fs.exists(resolved)).ok() ?? false {
+            return resolved
+        }
+    }
+    let cwd = (try std.sys.Fs.resolve(".")).ok() ?? "."
+    let cands: Vec<str> = [
+        std.path.join(cwd, "build/prefaix"),
+        std.path.join(cwd, "../build/prefaix"),
+        std.path.join(cwd, "../../build/prefaix"),
+    ]
+    for c in cands {
+        if (try std.sys.Fs.exists(c)).ok() ?? false {
+            return c.clone()
+        }
+    }
+    fail prefaix.core.PrefaixError.new(.Usage, "build/prefaix not found; run `blood build prefaix.main -o build/prefaix` before running E2E tests")
+}
+
+pub fn shell_available(shell: prefaix.core.ShellKind) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: shell.as_str(),
+        args: ["--version"],
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 3_000_000_000,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out_opt {
+        .Some(o) => match o.status { .Code { code } => code == 0u8, _ => false }
+        .None => false
+    }
+}
+
+priv fn shell_quote_posix(s: str) -> str {
+    let escaped = s.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+pub fn rand_hex() -> str needs { std.sys.Random } {
+    match try std.sys.Random.bytes(8) {
+        .Ok(raw) => std.enc.hex_str(raw.view_of())
+        .Err(_) => "0000000000000000"
+    }
+}
+
+priv fn run_chmod(mode: str, path: str) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "chmod",
+        args: [mode.clone(), path.clone()],
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 3_000_000_000,
+    }
+    let _o: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}
+
+priv fn resolve_shell_bin(shell: prefaix.core.ShellKind) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "/bin/sh",
+        args: ["-c", "command -v ${shell.as_str()}"],
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 3_000_000_000,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out_opt {
+        .Some(o) => {
+            let p = o.stdout.trim()
+            if !p.is_empty() { p } else { shell.as_str() }
+        }
+        .None => shell.as_str()
+    }
+}
+
+pub fn ShellSession.spawn(
+    shell: prefaix.core.ShellKind,
+    scenario: str,
+    extra_env: Vec<(str, str)>,
+) -> ShellSession needs {
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+} fails { prefaix.core.PrefaixError } {
+    let bin = find_prefaix_bin()?
+    let tag = rand_hex()
+    let pid = std.sys.Process.pid()
+    let home = "/tmp/pfx-blood-e2e-$pid-$tag"
+    let runtime_dir = std.path.join(home, "run")
+    let cfg_dir = std.path.join(home, "cfg")
+    let state_dir = std.path.join(home, "state")
+    let cache_dir = std.path.join(home, "cache")
+    let bin_dir = std.path.join(home, "bin")
+
+    let _ = (try std.sys.Fs.make_dir_all(runtime_dir)).ok()
+    run_chmod("700", runtime_dir)
+    let _ = (try std.sys.Fs.make_dir_all(cfg_dir)).ok()
+    let _ = (try std.sys.Fs.make_dir_all(state_dir)).ok()
+    let _ = (try std.sys.Fs.make_dir_all(cache_dir)).ok()
+    let _ = (try std.sys.Fs.make_dir_all(bin_dir)).ok()
+
+    // Put a thin wrapper `prefaix` on PATH inside the temp HOME.
+    let wrapper_path = std.path.join(bin_dir, "prefaix")
+    let qbin = shell_quote_posix(bin)
+    let wrapper = "#!/bin/sh\nexec $qbin \"$$@\"\n"
+    let _ = (try std.sys.write_text(wrapper_path, wrapper)).ok()
+    run_chmod("755", wrapper_path)
+
+    let sys_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let env_set: Vec<(str, str)> = [
+        ("HOME", home.clone()),
+        ("PATH", "$bin_dir:$sys_path"),
+        ("TERM", "xterm-256color"),
+        ("XDG_RUNTIME_DIR", runtime_dir.clone()),
+        ("XDG_CONFIG_HOME", cfg_dir.clone()),
+        ("XDG_STATE_HOME", state_dir.clone()),
+        ("XDG_CACHE_HOME", cache_dir.clone()),
+        ("PREFAIX_BACKEND", "fake"),
+        ("PREFAIX_FAKE_SCENARIO", scenario.clone()),
+        ("NO_COLOR", "1"),
+    ]
+    for (k, v) in extra_env {
+        env_set.push((k.clone(), v.clone()))
+    }
+
+    let args: Vec<str> = []
+    match shell {
+        .Zsh => {
+            env_set.push(("ZDOTDIR", home.clone()))
+            let zshrc = "setopt NO_BEEP\nPROMPT='__pfx '\nRPROMPT=''\neval \"$$(prefaix init zsh)\"\n"
+            let _ = (try std.sys.write_text(std.path.join(home, ".zshrc"), zshrc)).ok()
+            args.push("-i")
+        }
+        .Fish => {
+            let fish_cfg_dir = std.path.join(cfg_dir, "fish")
+            let _ = (try std.sys.Fs.make_dir_all(fish_cfg_dir)).ok()
+            let fish_rc = "set -g fish_greeting ''\nfunction fish_prompt; printf '__pfx '; end\nfunction fish_right_prompt; end\nprefaix init fish | source\n"
+            let _ = (try std.sys.write_text(std.path.join(fish_cfg_dir, "config.fish"), fish_rc)).ok()
+            args.push("-i")
+        }
+        .Bash => {
+            let bashrc = std.path.join(home, ".bashrc")
+            let rc_text = "PS1='__pfx '\nPROMPT_COMMAND=''\neval \"$$(prefaix init bash)\"\n"
+            let _ = (try std.sys.write_text(bashrc, rc_text)).ok()
+            args.push("--rcfile")
+            args.push(bashrc)
+            args.push("-i")
+        }
+    }
+
+    let sh_bin = resolve_shell_bin(shell)
+    let opts = pty.SpawnOptions {
+        cwd: home.clone(),
+        env: pty.EnvPolicy.Overlay { set: env_set, unset: ["PREFAIX_CONVERSATION_ID", "PREFAIX_SHELL_ID", "PREFAIX_PLUGIN_LOADED", "PREFAIX_GRAMMAR_PASSTHROUGH"] },
+        size: pty.WinSize.new(40u16, 120u16),
+    }
+    let spawned = match try pty.Pty.spawn(sh_bin, args.view_of(), opts) {
+        .Ok(p) => move p
+        .Err(e) => fail prefaix.core.PrefaixError.new(.AgentError, "failed to spawn $sh_bin: $e")
+    }
+
+    let sess = ShellSession {
+        pty: move spawned,
+        term: vt.Terminal.new(40, 120),
+        shell,
+        home,
+        runtime_dir,
+        bin_path: bin,
+        seq: 0,
+    }
+    errdefer sess.close()
+    let _ = sess.wait_for("__pfx", 10_000)?
+    move sess
+}
+
+pub fn ShellSession.pump(mut s: ShellSession, timeout_ms: u64) needs { pty.PtySys, std.os.Libc } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let dur = std.time.millis(timeout_ms.to_i64())
+    match try s.pty.read_within(mut buf, dur) {
+        .Ok(n) if n > 0 => {
+            s.term.feed(buf.view_of())
+        }
+        _ => ()
+    }
+}
+
+pub fn ShellSession.screen_text(s: ShellSession) -> str {
+    let lines: Vec<str> = []
+    let sb = s.term.scrollback_len()
+    for i: u64 in 0..sb {
+        lines.push(s.term.scrollback_row_text(i).trim_end())
+    }
+    let rows = s.term.rows()
+    for r: u64 in 0..rows {
+        lines.push(s.term.row_text(r).trim_end())
+    }
+    std.text.join(lines, "\n").trim_end()
+}
+
+pub fn ShellSession.send(mut s: ShellSession, data: str) needs { pty.PtySys, std.os.Libc } fails { prefaix.core.PrefaixError } {
+    let bytes = std.bytes.of_str(data)
+    match try s.pty.write_all(bytes.view_of()) {
+        .Ok(_) => ()
+        .Err(e) => fail prefaix.core.PrefaixError.new(.AgentError, "pty write failed: $e")
+    }
+}
+
+pub fn ShellSession.send_line(mut s: ShellSession, line: str) needs { pty.PtySys, std.os.Libc } fails { prefaix.core.PrefaixError } {
+    s.send("$line\r")?
+}
+
+pub fn ShellSession.wait_for(
+    mut s: ShellSession,
+    needle: str,
+    timeout_ms: u64,
+) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { prefaix.core.PrefaixError } {
+    let start_ms = std.sys.Clock.now() / 1_000_000
+    while true {
+        let txt = s.screen_text()
+        if txt.contains(needle) {
+            return txt
+        }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        if now_ms >= start_ms && (now_ms - start_ms) >= timeout_ms {
+            fail prefaix.core.PrefaixError.new(.AgentError, "timed out waiting for \"$needle\" in ${s.shell.as_str()}:\n$txt")
+        }
+        s.pump(25)
+    }
+    s.screen_text()
+}
+
+pub fn ShellSession.mark(s: ShellSession) -> u64 {
+    let txt = s.screen_text()
+    let bytes = std.bytes.of_str(txt)
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == 10u8 {
+            return i + 1
+        }
+    }
+    0
+}
+
+pub fn ShellSession.wait_for_turn(
+    mut s: ShellSession,
+    needle: str,
+    timeout_ms: u64,
+) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { prefaix.core.PrefaixError } {
+    s.wait_for_turn_after(needle, 0, timeout_ms)?
+}
+
+priv fn last_screen_line(txt: str) -> str {
+    let bytes = std.bytes.of_str(txt)
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == 10u8 {
+            let v: view str = txt[(i + 1)..]
+            return v.to_owned()
+        }
+    }
+    txt.clone()
+}
+
+pub fn ShellSession.cancel_line(mut s: ShellSession) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { prefaix.core.PrefaixError } {
+    let start_ms = std.sys.Clock.now() / 1_000_000
+    let last_send_ms: u64 = 0
+    while true {
+        let txt = s.screen_text()
+        let last = last_screen_line(txt)
+        if last == "__pfx" || last.starts_with("__pfx  ") {
+            return ()
+        }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        if now_ms >= start_ms && (now_ms - start_ms) >= 5_000 {
+            fail prefaix.core.PrefaixError.new(.AgentError, "timed out clearing prompt buffer in ${s.shell.as_str()}:\n$txt")
+        }
+        if last_send_ms == 0 || (now_ms >= last_send_ms && (now_ms - last_send_ms) >= 200) {
+            s.send("\x05\x15\x0b")?
+            last_send_ms = now_ms
+        }
+        s.pump(25)
+    }
+}
+
+pub fn ShellSession.wait_for_turn_after(
+    mut s: ShellSession,
+    needle: str,
+    after_offset: u64,
+    timeout_ms: u64,
+) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { prefaix.core.PrefaixError } {
+    let start_ms = std.sys.Clock.now() / 1_000_000
+    while true {
+        let txt = s.screen_text()
+        let slice_start = if after_offset < txt.len() { after_offset } else { txt.len() }
+        let search_v: view str = txt[slice_start..]
+        let search = search_v.to_owned()
+        if (try search.find(needle)).ok() is .Some(idx) {
+            let tail_v: view str = search[(idx + needle.len())..]
+            let tail = tail_v.to_owned()
+            if tail.contains("\n__pfx") {
+                return txt
+            }
+        }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        if now_ms >= start_ms && (now_ms - start_ms) >= timeout_ms {
+            fail prefaix.core.PrefaixError.new(.AgentError, "timed out waiting for turn \"$needle\" in ${s.shell.as_str()}:\n$txt")
+        }
+        s.pump(25)
+    }
+    s.screen_text()
+}
+
+pub fn ShellSession.run_cmd(
+    mut s: ShellSession,
+    cmd: str,
+) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { prefaix.core.PrefaixError } {
+    s.seq += 1
+    let n = s.seq
+    let start_out = "__pfx_done_${n}_start"
+    let end_out = "__pfx_done_${n}_end"
+    // Split literal markers with empty quotes so the echoed input line never matches start_out/end_out.
+    s.send_line("printf '%s\\n' \"__pfx_\"\"done_${n}_start\"; $cmd; printf '\\n%s\\n' \"__pfx_\"\"done_${n}_end\"")?
+    let txt = s.wait_for_turn(end_out, 10_000)?
+    let start_marker = "$start_out\n"
+    let after_start = match try txt.find(start_marker) {
+        .Ok(idx) => {
+            let v: view str = txt[(idx + start_marker.len())..]
+            v.to_owned()
+        }
+        .Err(_) => txt
+    }
+    match try after_start.find(end_out) {
+        .Ok(idx) => {
+            let v: view str = after_start[0..idx]
+            v.to_owned().trim()
+        }
+        .Err(_) => after_start.trim()
+    }
+}
+
+pub fn ShellSession.close(move s: ShellSession) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let stop_cmd = std.sys.Command {
+        program: s.bin_path.clone(),
+        args: ["daemon", "stop"],
+        cwd: s.home.clone(),
+        env: .Some([
+            "HOME=${s.home}",
+            "XDG_RUNTIME_DIR=${s.runtime_dir}",
+            "XDG_CONFIG_HOME=${std.path.join(s.home, "cfg")}",
+            "XDG_STATE_HOME=${std.path.join(s.home, "state")}",
+            "XDG_CACHE_HOME=${std.path.join(s.home, "cache")}",
+        ]),
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 3_000_000_000,
+    }
+    let _out: Option<std.sys.Output> = try std.sys.Process.run(stop_cmd)
+    let _ = s.pty.kill_and_close()
+    let _ = (try std.sys.Fs.remove_tree(s.home)).ok()
+}
+
+pub fn wait_files_gone(
+    path_a: str,
+    path_b: str,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Poll } {
+    let start_ms = std.sys.Clock.now() / 1_000_000
+    let .Ok(poller) = try std.sys.Poll.open() else { return false }
+    let events: Vec<std.sys.PollEvent> = []
+    let gone = false
+    while true {
+        let a_ex = (try std.sys.Fs.exists(path_a)).ok() ?? false
+        let b_ex = (try std.sys.Fs.exists(path_b)).ok() ?? false
+        if !a_ex && !b_ex {
+            gone = true
+            break
+        }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        if now_ms >= start_ms && (now_ms - start_ms) >= timeout_ms {
+            break
+        }
+        events.clear()
+        let _ = (try std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000))).ok()
+    }
+    let _ = (try std.sys.Poll.close(mut poller)).ok()
+    gone
+}

@@ -1,0 +1,107 @@
+namespace prefaix.context
+
+@derive(Eq, Show)
+pub struct TerminalProbe {
+    pub cols: u64
+    pub rows: u64
+    pub is_tty: bool
+    pub colors: u64
+    pub program: Option<str> = .None
+}
+
+priv fn parse_pos_u64(s: str, fallback: u64) -> u64 {
+    let parsed: Option<u64> = try std.num.parse_u64(s.trim())
+    match parsed {
+        .Some(v) if v > 0 => v
+        _ => fallback
+    }
+}
+
+pub fn read_terminal(env: Map<str, str>) -> TerminalProbe {
+    let term = match env.get_view("TERM") {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+    let colorterm = match env.get_view("COLORTERM") {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+    let is_tty = !term.is_empty() && term != "dumb"
+    let colors: u64 = if !is_tty {
+        0
+    } else if colorterm == "truecolor" || colorterm == "24bit" {
+        16_777_216
+    } else if term.ends_with("-256") || term.ends_with("-256color") || term.ends_with("-direct") {
+        256
+    } else {
+        16
+    }
+    let cols = match env.get_view("COLUMNS") {
+        .Some(v) => parse_pos_u64(v.to_owned(), 80)
+        .None => 80
+    }
+    let rows = match env.get_view("LINES") {
+        .Some(v) => parse_pos_u64(v.to_owned(), 24)
+        .None => 24
+    }
+    let program: Option<str> = match env.get_view("TERM_PROGRAM") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    TerminalProbe { cols, rows, is_tty, colors, program }
+}
+
+pub fn os_name() -> str {
+    match std.os.target() {
+        .Linux => "linux"
+        .MacOs => "darwin"
+        .Windows => "win32"
+        .Wasm => "wasm"
+    }
+}
+
+@derive(Eq, Show)
+pub struct BuiltContext {
+    pub context: prefaix.core.ShellContext
+    pub agent_env: Map<str, str>
+    pub term: prefaix.core.TerminalInfo
+}
+
+pub fn build_context(
+    env: Map<str, str>,
+    shell: prefaix.core.ShellInfo,
+    cwd: str,
+    recent_raw: Vec<prefaix.core.RecentCommand>,
+    ctx_cfg: prefaix.core.ContextConfig,
+    env_cfg: prefaix.core.EnvConfig,
+) -> BuiltContext {
+    let probe = read_terminal(env)
+    let limit = ctx_cfg.recent_commands
+    let start: u64 = if recent_raw.len() > limit { recent_raw.len() - limit } else { 0 }
+    let recent: Vec<prefaix.core.RecentCommand> = []
+    for i in start..recent_raw.len() {
+        let entry = recent_raw[i]
+        let cmd_text = redact(entry.cmd, ctx_cfg.redact, ctx_cfg.extra_redact_patterns)
+        let exit_val: Option<i64> = if ctx_cfg.include_exit_codes { entry.exit } else { .None }
+        recent.push(prefaix.core.RecentCommand {
+            cmd: cmd_text,
+            exit: exit_val,
+            at: entry.at,
+        })
+    }
+    let term_info = prefaix.core.TerminalInfo {
+        cols: probe.cols,
+        rows: probe.rows,
+        colors: probe.colors,
+        program: probe.program.clone(),
+    }
+    let context = prefaix.core.ShellContext {
+        shell: shell.clone(),
+        cwd: cwd.clone(),
+        recent,
+        os: os_name(),
+        term: term_info.clone(),
+    }
+    let agent_env = filter_env(env, env_cfg)
+    BuiltContext { context, agent_env, term: term_info }
+}

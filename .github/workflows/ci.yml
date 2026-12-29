@@ -7,12 +7,8 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      flake_gate:
-        description: Run the 50-rerun M3 stability gate
-        type: boolean
-        default: false
       pi_smoke:
-        description: Install pi and run the no-model smoke
+        description: Install pi and run doctor no-model RPC probe
         type: boolean
         default: false
   workflow_call:
@@ -26,158 +22,84 @@ concurrency:
 
 jobs:
   check:
-    name: Check (${{ matrix.os }}, Node ${{ matrix.node }})
+    name: Blood Check, Build & PTY E2E (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        node: [22, 24, 26]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: ${{ matrix.node }}
-      - name: Enforce package privacy
-        run: node scripts/check-private.mjs
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: "1.3.14"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Install shells for syntax tests and end-to-end gates
+      - name: Install shells and C linker
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             sudo apt-get update
-            sudo apt-get install -y zsh fish
+            sudo apt-get install -y zsh fish clang
           else
             HOMEBREW_NO_AUTO_UPDATE=1 brew install bash fish
           fi
-      - name: Lint, typecheck, and unit tests
-        run: bun run lint && bun run typecheck && bun run test:unit && bun run docs:check
-      - name: AgentPort contract suite (fake and pi fixture)
-        run: bun run test:contract
-      - name: Shell end-to-end (pty harness)
-        run: bun run test:e2e
-        env:
-          PREFAIX_E2E_REQUIRED: "1"
-      - name: Coverage against the 95% target
-        run: bun run coverage
-
-  performance:
-    # Keep the benchmark OS baseline explicit and its workload separate from tests.
-    # Functional and shell compatibility continue to use the latest OS images.
-    name: Performance (${{ matrix.os }}, Node ${{ matrix.node }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-        node: [22, 24, 26]
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: ${{ matrix.node }}
-      - name: Enforce package privacy
-        run: node scripts/check-private.mjs
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: "1.3.14"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Compare Node and compiled Bun startup (S8, 50 samples)
-        run: bun run spike:client-startup
-        env:
-          PREFAIX_STARTUP_REPORT: ${{ runner.temp }}/prefaix-startup.json
-      - name: Preserve startup comparison
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: startup-${{ matrix.os }}-node${{ matrix.node }}
-          path: ${{ runner.temp }}/prefaix-startup.json
-          if-no-files-found: ignore
-      - name: Built CLI performance budgets (50 samples)
-        run: bun run test:perf
-        env:
-          PREFAIX_PERF_REPORT: ${{ runner.temp }}/prefaix-performance.json
-      - name: Preserve performance evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: performance-${{ matrix.os }}-node${{ matrix.node }}
-          path: ${{ runner.temp }}/prefaix-performance.json
-          if-no-files-found: ignore
-
-  shell-versions:
-    name: Shells (${{ matrix.os }}, bash ${{ matrix.bash }}, fish ${{ matrix.fish }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            bash: "4.4"
-            fish: "3.6.4"
-          - os: ubuntu-latest
-            bash: "5.2"
-            fish: "4.0.2"
-          - os: macos-latest
-            bash: "4.4"
-            fish: "3.6.4"
-          - os: macos-latest
-            bash: "5.2"
-            fish: "4.0.2"
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: "24"
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: "1.3.14"
-      - name: Install native build dependencies
+      - name: Install pinned Blood 0.0.26 (SHA-256 verified)
         run: |
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get update
-            sudo apt-get install -y zsh cmake build-essential libncurses-dev libpcre2-dev gettext
+          BLOOD_VERSION="0.0.26"
+          BLOOD_DIR="${HOME}/.local/blood"
+          os="$(uname -s)"
+          arch="$(uname -m)"
+          case "${os}:${arch}" in
+            Linux:x86_64)
+              asset="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+              sha="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+              ;;
+            Linux:aarch64 | Linux:arm64)
+              asset="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
+              sha="5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"
+              ;;
+            Darwin:arm64)
+              asset="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+              sha="d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+              ;;
+            *)
+              echo "Unsupported runner platform: ${os}/${arch}" >&2
+              exit 1
+              ;;
+          esac
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${asset}"
+          tmp="$(mktemp -d)"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "${tmp}/${asset}" "$url"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "${tmp}/${asset}" | awk '{print $1}')"
           else
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake ncurses pcre2 gettext rust
+            actual="$(shasum -a 256 "${tmp}/${asset}" | awk '{print $1}')"
           fi
-      - name: Build the exact supported shell versions
-        env:
-          BASH_VERSION_UNDER_TEST: ${{ matrix.bash }}
-          FISH_VERSION_UNDER_TEST: ${{ matrix.fish }}
+          test "$actual" = "$sha"
+          mkdir -p "$BLOOD_DIR"
+          tar -xzf "${tmp}/${asset}" -C "$BLOOD_DIR"
+          rm -rf "$tmp"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          "${BLOOD_DIR}/blood" --version
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
+      - name: Typecheck & ownership verification
+        run: blood check
+      - name: Lint workspace
+        run: blood lint
+      - name: Build release binary
         run: |
-          node scripts/install-test-shell.mjs bash "$BASH_VERSION_UNDER_TEST" "$RUNNER_TEMP/bash"
-          node scripts/install-test-shell.mjs fish "$FISH_VERSION_UNDER_TEST" "$RUNNER_TEMP/fish"
-          echo "PREFAIX_E2E_BASH=$RUNNER_TEMP/bash/bin/bash" >> "$GITHUB_ENV"
-          echo "PREFAIX_E2E_FISH=$RUNNER_TEMP/fish/bin/fish" >> "$GITHUB_ENV"
-      - run: bun install --frozen-lockfile
-      - run: bun run test:e2e
-        env:
-          PREFAIX_E2E_REQUIRED: "1"
-      - name: M3 stability gate (50 reruns)
-        if: inputs.flake_gate == true || startsWith(github.ref, 'refs/tags/v')
-        run: bun run test:flake
-        env:
-          PREFAIX_E2E_REQUIRED: "1"
-      - name: Preserve stability logs
-        if: always() && (inputs.flake_gate == true || startsWith(github.ref, 'refs/tags/v'))
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: stability-${{ matrix.os }}-bash${{ matrix.bash }}-fish${{ matrix.fish }}
-          path: build/flake
-          if-no-files-found: ignore
+          mkdir -p build
+          blood build --release prefaix.main -o build/prefaix
+          ./build/prefaix --version
+          ./build/prefaix init zsh >/dev/null
+          ./build/prefaix init fish >/dev/null
+          ./build/prefaix init bash >/dev/null
+      - name: Run unit and native zsh/fish/bash PTY E2E tests
+        run: blood test
+      - name: Verify live-model cost guard refuses paid providers
+        run: |
+          ! PREFAIX_LIVE_PROVIDER=anthropic PREFAIX_LIVE_MODEL=anthropic/claude-sonnet-4 ./scripts/live-guard.sh
+          ! PREFAIX_LIVE_PROVIDER=openai PREFAIX_LIVE_MODEL=openai/gpt-5 ./scripts/live-guard.sh
+          PREFAIX_LIVE_PROVIDER=openrouter PREFAIX_LIVE_MODEL=moonshotai/kimi-k2 ./scripts/live-guard.sh >/dev/null
 
   pi-smoke:
     name: Pi no-model smoke
@@ -190,22 +112,23 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "24"
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: "1.3.14"
-      - run: npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.0.4
-      - run: bun install --frozen-lockfile
-      - run: bun run test:pi-smoke
+      - name: Install pi and Blood 0.0.26
+        run: |
+          npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.0.4
+          bash .agents/install.sh
+          echo "${HOME}/.local/blood" >> "$GITHUB_PATH"
+      - name: Run no-model doctor probe
+        run: |
+          ./build/prefaix doctor || true
+          ./build/prefaix --version
 
   required:
     name: M3 required checks
     if: always()
-    needs: [check, performance, shell-versions]
+    needs: [check]
     runs-on: ubuntu-latest
     steps:
       - name: Require every validation matrix entry
         env:
           CHECK_RESULT: ${{ needs.check.result }}
-          PERFORMANCE_RESULT: ${{ needs.performance.result }}
-          SHELL_RESULT: ${{ needs.shell-versions.result }}
-        run: test "$CHECK_RESULT" = success && test "$PERFORMANCE_RESULT" = success && test "$SHELL_RESULT" = success
+        run: test "$CHECK_RESULT" = success

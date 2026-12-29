@@ -1,0 +1,88 @@
+namespace prefaix.client
+
+const B64_TABLE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn encode_base64(input: str) -> str {
+    let n = input.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = input.byte(i).to_u64()
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 { input.byte(i + 1).to_u64() } else { 0 }
+        let b2 = if has2 { input.byte(i + 2).to_u64() } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(B64_TABLE.byte((triple >> 18) & 0x3F))
+        out.push_byte(B64_TABLE.byte((triple >> 12) & 0x3F))
+        out.push_byte(if has1 { B64_TABLE.byte((triple >> 6) & 0x3F) } else { '=' })
+        out.push_byte(if has2 { B64_TABLE.byte(triple & 0x3F) } else { '=' })
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+pub fn find_executable(bin: str, env: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    let path_str = match env.get_view("PATH") {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+    for dir in path_str.split(":") {
+        if dir.is_empty() { continue }
+        let cand = std.path.join(dir, bin)
+        if (try std.sys.Fs.stat(cand)).ok() is .Some(st) {
+            if st.kind == .File && (st.mode == 0u16 || (st.mode & 0o111u16) != 0u16) {
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+priv fn try_clipboard_tool(bin: str, args: Vec<str>, text: str, env: Map<str, str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: bin.clone(),
+        args: args.clone(),
+        cwd: "",
+        env: .Some(prefaix.context.env_to_entries(env)),
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 2_000_000_000,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let spawn_res = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move spawn_res else { return false }
+    let _ = (try child.write_all(text)).ok()
+    child.close_stdin()
+    match try child.wait() {
+        .Ok(std.sys.Exit.Code { code: 0u8 }) => true
+        _ => false
+    }
+}
+
+pub fn copy_text(text: str, env: Map<str, str>, is_tty: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { prefaix.core.PrefaixError } {
+    if find_executable("pbcopy", env) is .Some(bin) {
+        if try_clipboard_tool(bin, [], text, env) { return "pbcopy" }
+    }
+    if find_executable("wl-copy", env) is .Some(bin) {
+        if try_clipboard_tool(bin, [], text, env) { return "wl-copy" }
+    }
+    if find_executable("xclip", env) is .Some(bin) {
+        if try_clipboard_tool(bin, ["-selection", "clipboard"], text, env) { return "xclip" }
+    }
+    let term = match env.get_view("TERM") { .Some(v) => v.to_owned(), .None => "" }
+    if !is_tty || term == "dumb" {
+        fail prefaix.core.PrefaixError.new(.Usage, "no clipboard tool is available; install pbcopy, wl-copy, or xclip")
+    }
+    let b64 = encode_base64(text)
+    let osc = "\x1b]52;c;$b64\x07"
+    let _ = (try std.sys.Stdio.write_out_no_sigpipe(osc)).ok()
+    "OSC 52"
+}
