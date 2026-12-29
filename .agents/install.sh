@@ -19,18 +19,20 @@ cleanup() {
 trap cleanup EXIT
 
 # Install shells (required for syntax/PTY E2E suites) and unzip if missing on Debian/Ubuntu.
-missing_pkgs=()
-command -v zsh >/dev/null 2>&1 || missing_pkgs+=(zsh)
-command -v fish >/dev/null 2>&1 || missing_pkgs+=(fish)
-command -v unzip >/dev/null 2>&1 || missing_pkgs+=(unzip)
-
-if [ "${#missing_pkgs[@]}" -gt 0 ] && command -v apt-get >/dev/null 2>&1; then
-  apt_sudo=()
-  if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
-    apt_sudo=(sudo)
+if command -v apt-get >/dev/null 2>&1; then
+  set --
+  command -v zsh >/dev/null 2>&1 || set -- "$@" zsh
+  command -v fish >/dev/null 2>&1 || set -- "$@" fish
+  command -v unzip >/dev/null 2>&1 || set -- "$@" unzip
+  if [ "$#" -gt 0 ]; then
+    if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+      sudo env DEBIAN_FRONTEND=noninteractive apt-get update
+      sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+    else
+      env DEBIAN_FRONTEND=noninteractive apt-get update
+      env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+    fi
   fi
-  "${apt_sudo[@]}" env DEBIAN_FRONTEND=noninteractive apt-get update
-  "${apt_sudo[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing_pkgs[@]}"
 fi
 
 bun_release_info() {
@@ -91,7 +93,7 @@ if [ "$(bun -v 2>/dev/null || true)" != "$BUN_VERSION" ]; then
   release_info="$(bun_release_info)"
   read -r asset expected_sha <<< "$release_info"
   url="https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${asset}"
-  tmp_dir="$(mktemp -d)"
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/prefaix-bun.XXXXXX")"
 
   curl -fsSL --proto '=https' --tlsv1.2 -o "${tmp_dir}/${asset}" "$url"
   verify_sha256 "${tmp_dir}/${asset}" "$expected_sha"
@@ -109,12 +111,13 @@ if [ "$actual_bun" != "$BUN_VERSION" ]; then
   exit 1
 fi
 
-# Prepend PATH exports before any non-interactive guard in ~/.bashrc without removing existing settings.
+# Prepend PATH exports before any non-interactive guard in ~/.bashrc without
+# replacing symlinks, altering permissions, or removing existing settings.
 if [ -x "${BUN_INSTALL}/bin/bun" ]; then
   bashrc="${HOME}/.bashrc"
   marker="# prefaix agent environment: bun"
   if [ ! -f "$bashrc" ] || ! grep -qxF "$marker" "$bashrc"; then
-    tmp_rc="$(mktemp "${bashrc}.XXXXXX")"
+    tmp_rc="$(mktemp "${TMPDIR:-/tmp}/prefaix-bashrc.XXXXXX")"
     {
       printf '%s\n' "$marker"
       printf 'export BUN_INSTALL="$HOME/.bun"\n'
@@ -124,12 +127,8 @@ if [ -x "${BUN_INSTALL}/bin/bun" ]; then
         cat "$bashrc"
       fi
     } > "$tmp_rc"
-    if [ -f "$bashrc" ]; then
-      chmod --reference="$bashrc" "$tmp_rc" 2>/dev/null || chmod 0644 "$tmp_rc"
-    else
-      chmod 0644 "$tmp_rc"
-    fi
-    mv -f "$tmp_rc" "$bashrc"
+    cat "$tmp_rc" > "$bashrc"
+    rm -f "$tmp_rc"
     tmp_rc=""
   fi
 fi
