@@ -111,24 +111,50 @@ if [ "$actual_bun" != "$BUN_VERSION" ]; then
   exit 1
 fi
 
-# Prepend PATH exports before any non-interactive guard in ~/.bashrc without
-# replacing symlinks, altering permissions, or removing existing settings.
+resolve_path() {
+  local p="$1" link dir depth=0
+  while [ -L "$p" ]; do
+    if [ "$depth" -ge 40 ]; then
+      echo "Too many levels of symbolic links: $1" >&2
+      return 1
+    fi
+    link="$(readlink "$p")"
+    case "$link" in
+      /*) p="$link" ;;
+      *)
+        dir="$(dirname "$p")"
+        p="${dir}/${link}"
+        ;;
+    esac
+    depth=$((depth + 1))
+  done
+  printf '%s\n' "$p"
+}
+
+# Prepend PATH exports before any non-interactive guard in ~/.bashrc atomically
+# without replacing symlinks, altering permissions, or removing existing settings.
 if [ -x "${BUN_INSTALL}/bin/bun" ]; then
   bashrc="${HOME}/.bashrc"
   marker="# prefaix agent environment: bun"
   if [ ! -f "$bashrc" ] || ! grep -qxF "$marker" "$bashrc"; then
-    tmp_rc="$(mktemp "${TMPDIR:-/tmp}/prefaix-bashrc.XXXXXX")"
+    target="$(resolve_path "$bashrc")"
+    target_dir="$(dirname "$target")"
+    tmp_rc="$(mktemp "${target_dir}/.bashrc.prefaix.XXXXXX")"
+    if [ -f "$target" ]; then
+      cp -p "$target" "$tmp_rc"
+    else
+      chmod 0644 "$tmp_rc"
+    fi
     {
       printf '%s\n' "$marker"
       printf 'export BUN_INSTALL="$HOME/.bun"\n'
       printf 'export PATH="$BUN_INSTALL/bin:$PATH"\n'
-      if [ -f "$bashrc" ]; then
+      if [ -f "$target" ]; then
         printf '\n'
-        cat "$bashrc"
+        cat "$target"
       fi
     } > "$tmp_rc"
-    cat "$tmp_rc" > "$bashrc"
-    rm -f "$tmp_rc"
+    mv -f "$tmp_rc" "$target"
     tmp_rc=""
   fi
 fi
