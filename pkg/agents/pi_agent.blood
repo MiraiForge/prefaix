@@ -59,6 +59,7 @@ pub struct PiSession {
     pub read_buf: Vec<u8>
     pub pending_lines: Vec<str>
     pub pending_prompt_req_id: Option<str>
+    pub pending_compact_req_id: Option<str>
     pub req_seq: u64
     pub busy: bool
     pub mapper: TurnMapper
@@ -217,6 +218,7 @@ pub fn PiSession.open(
         read_buf: [],
         pending_lines: [],
         pending_prompt_req_id: .None,
+        pending_compact_req_id: .None,
         req_seq: 0,
         busy: false,
         mapper: TurnMapper.new(.None),
@@ -385,8 +387,8 @@ pub fn PiSession.is_alive(mut s: PiSession) -> bool needs { std.sys.Process } {
 }
 
 pub fn PiSession.start_prompt(mut s: PiSession, input: prefaix.core.PromptInput) needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
-    if s.busy {
-        fail prefaix.core.PrefaixError.new(.ConversationBusy, "pi session already has a turn running")
+    if s.busy || s.pending_compact_req_id is .Some(_) {
+        fail prefaix.core.PrefaixError.new(.ConversationBusy, "pi session already has a turn or compaction running")
     }
     if !s.bridge.loaded && s.child_pid > 0 {
         if s.bridge_dir is .Some(bdir) {
@@ -559,8 +561,14 @@ pub fn PiSession.poll_events(mut s: PiSession, timeout_ms: u64, now_ms: u64) -> 
 }
 
 pub fn PiSession.abort(mut s: PiSession) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
-    if !s.busy { return }
-    s.mapper.mark_aborted()
+    let had_compact = s.pending_compact_req_id is .Some(_)
+    if !s.busy && !had_compact { return }
+    if s.busy {
+        s.mapper.mark_aborted()
+    }
+    if had_compact {
+        s.pending_compact_req_id = .None
+    }
     let id = next_req_id(mut s)
     let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
     w.begin_object()
@@ -690,6 +698,61 @@ pub fn PiSession.rename(mut s: PiSession, title: str) needs { std.sys.Process } 
     s.title = .Some(title.clone())
 }
 
+priv fn is_idle_compaction_event(line: str) -> bool {
+    let c = std.json.Cursor.new(line)
+    let kind = json_opt_str(c, "type") ?? ""
+    kind == "compaction_start"
+        || kind == "compaction_end"
+        || kind == "auto_compaction_start"
+        || kind == "auto_compaction_end"
+}
+
+/// Scans a batch of read lines for a matching `compact` RPC response while
+/// consuming idle compaction lifecycle events (`compaction_start` /
+/// `compaction_end`) so they are not replayed onto the next prompt turn.
+pub fn extract_compact_response(
+    lines: Vec<str>,
+    req_id: str,
+    mut pending: Vec<str>,
+) -> Option<str> fails { prefaix.core.PrefaixError } {
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() { continue }
+        let c = std.json.Cursor.new(line)
+        let kind = json_opt_str(c, "type") ?? ""
+        if kind == "response" {
+            let rid = json_opt_str(c, "id") ?? ""
+            if rid == req_id {
+                for j in (i + 1)..lines.len() {
+                    if !lines[j].trim().is_empty() && !is_idle_compaction_event(lines[j]) {
+                        pending.push(lines[j].clone())
+                    }
+                }
+                let ok = json_opt_bool(c, "success") ?? false
+                if !ok {
+                    let msg = json_opt_str(c, "error") ?? "pi RPC error for compact"
+                    fail prefaix.core.PrefaixError.new(.AgentError, msg)
+                }
+                return .Some(line.clone())
+            }
+        }
+        if !is_idle_compaction_event(line) {
+            pending.push(line.clone())
+        }
+    }
+    .None
+}
+
+priv fn drop_pending_compaction_events(mut pending: Vec<str>) {
+    let kept: Vec<str> = []
+    for line in pending {
+        if !is_idle_compaction_event(line) {
+            kept.push(line.clone())
+        }
+    }
+    pending = kept
+}
+
 pub fn parse_compact_response(resp_line: str) -> prefaix.core.CompactResult {
     let c = std.json.Cursor.new(resp_line)
     if json_opt_field(c, "data") is .Some(dc) {
@@ -701,7 +764,10 @@ pub fn parse_compact_response(resp_line: str) -> prefaix.core.CompactResult {
     prefaix.core.CompactResult {}
 }
 
-pub fn PiSession.compact(mut s: PiSession, focus: Option<str>) -> prefaix.core.CompactResult needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+pub fn PiSession.start_compact(mut s: PiSession, focus: Option<str>) -> Option<prefaix.core.CompactResult> needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    if s.busy || s.pending_compact_req_id is .Some(_) {
+        fail prefaix.core.PrefaixError.new(.ConversationBusy, "pi session already has a turn or compaction running")
+    }
     let id = next_req_id(mut s)
     let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
     w.begin_object()
@@ -713,8 +779,56 @@ pub fn PiSession.compact(mut s: PiSession, focus: Option<str>) -> prefaix.core.C
         }
     }
     w.end_object()
-    let resp_line = rpc_request_raw(mut s, "compact", id, w.finish(), 60_000)?
-    parse_compact_response(resp_line)
+    write_rpc_line(mut s, w.finish())?
+    s.pending_compact_req_id = .Some(id)
+    .None
+}
+
+pub fn PiSession.poll_compact(mut s: PiSession, timeout_ms: u64 = 0) -> Option<prefaix.core.CompactResult> needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let .Some(req_id) = s.pending_compact_req_id.clone() else {
+        return .None
+    }
+    let lines = match try read_lines(mut s, timeout_ms) {
+        .Ok(ls) => ls
+        .Err(e) => {
+            s.pending_compact_req_id = .None
+            drop_pending_compaction_events(mut s.pending_lines)
+            fail e
+        }
+    }
+    let matched = match try extract_compact_response(lines, req_id, mut s.pending_lines) {
+        .Ok(m) => m
+        .Err(e) => {
+            s.pending_compact_req_id = .None
+            drop_pending_compaction_events(mut s.pending_lines)
+            fail e
+        }
+    }
+    if matched is .Some(resp_line) {
+        s.pending_compact_req_id = .None
+        drop_pending_compaction_events(mut s.pending_lines)
+        return .Some(parse_compact_response(resp_line))
+    }
+    if !s.is_alive() {
+        s.pending_compact_req_id = .None
+        drop_pending_compaction_events(mut s.pending_lines)
+        fail prefaix.core.PrefaixError.new(.AgentUnavailable, "pi exited before responding to compact")
+    }
+    .None
+}
+
+pub fn PiSession.compact(mut s: PiSession, focus: Option<str>) -> prefaix.core.CompactResult needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    if s.start_compact(focus)? is .Some(res) {
+        return res
+    }
+    for _ in 0..600u64 {
+        if s.poll_compact(100)? is .Some(res) {
+            return res
+        }
+    }
+    s.pending_compact_req_id = .None
+    drop_pending_compaction_events(mut s.pending_lines)
+    fail prefaix.core.PrefaixError.new(.AgentUnavailable, "timed out waiting for pi RPC response to compact")
 }
 
 priv fn cleanup_bridge_files(bridge_dir: Option<str>, child_pid: u32) needs { std.sys.Fs } {
@@ -733,6 +847,7 @@ pub fn PiSession.close(mut s: PiSession) needs { std.sys.Fs, std.sys.Process } {
     cleanup_bridge_files(s.bridge_dir, s.child_pid)
     s.busy = false
     s.pending_prompt_req_id = .None
+    s.pending_compact_req_id = .None
 }
 
 pub fn PiSession.dispose(move s: PiSession) needs { std.sys.Fs, std.sys.Process } {

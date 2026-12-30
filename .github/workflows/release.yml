@@ -93,6 +93,7 @@ jobs:
       - name: Assemble SHA256SUMS.txt and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           cd release-assets
@@ -103,6 +104,7 @@ jobs:
             *-*) prerelease_flag="--prerelease" ;;
           esac
           gh release create "$TAG" \
+            --repo "$GH_REPO" \
             prefaix-*.tar.gz SHA256SUMS.txt \
             --title "prefaix ${TAG}" \
             --generate-notes \

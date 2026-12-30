@@ -9,6 +9,8 @@ priv struct StubAgentState {
     models: Map<u64, prefaix.core.ModelRef>
     thinkings: Map<u64, str>
     personas: Map<u64, Option<prefaix.core.PersonaSpec>>
+    async_compact: bool = false
+    compact_polls_left: Map<u64, u64> = Map.new()
 }
 
 priv layer StubAgent(move init: StubAgentState): prefaix.core.AgentDriver {
@@ -134,6 +136,31 @@ priv layer StubAgent(move init: StubAgentState): prefaix.core.AgentDriver {
 
     fn compact(_h: prefaix.core.SessionHandle, _focus: Option<str>) -> prefaix.core.CompactResult fails { prefaix.core.PrefaixError } {
         prefaix.core.CompactResult { summary: .Some("compacted"), tokens_before: .Some(30) }
+    }
+
+    fn start_compact(h: prefaix.core.SessionHandle, _focus: Option<str>) -> Option<prefaix.core.CompactResult> fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut s =>
+            if s.async_compact {
+                s.compact_polls_left.insert(h.id, 2)
+                return .None
+            }
+            .Some(prefaix.core.CompactResult { summary: .Some("compacted"), tokens_before: .Some(30) })
+        }
+    }
+
+    fn poll_compact(h: prefaix.core.SessionHandle) -> Option<prefaix.core.CompactResult> fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut s =>
+            match s.compact_polls_left.remove(h.id) {
+                .Some(left) => {
+                    if left <= 1 {
+                        return .Some(prefaix.core.CompactResult { summary: .Some("compacted-async"), tokens_before: .Some(99) })
+                    }
+                    s.compact_polls_left.insert(h.id, left - 1)
+                    .None
+                }
+                .None => .None
+            }
+        }
     }
 
     fn last_assistant_text(h: prefaix.core.SessionHandle) -> Option<str> fails { prefaix.core.PrefaixError } {
@@ -371,5 +398,69 @@ test "TurnManager.finish_state enforces retained_turns garbage collection" {
     assert tm.last_by_conv.get_view("c2") is .None
     assert tm.last_by_conv.get_view("c3") is .Some(_)
     assert tm.last_by_conv.get_view("c4") is .Some(_)
+}
+
+test "Core runs conv.compact asynchronously without blocking other requests" {
+    let paths = test_paths()?
+    let config = prefaix.core.default_config()
+    config.pool.spare = false
+    let st = make_stub_state()
+    st.async_compact = true
+    provide {
+        std.sys.MemFs
+        std.sys.Clock.Fixed
+        std.sys.Env.Test
+        std.sys.Process.Test
+        std.sys.Random.Live
+        StubAgent(move st)
+    } {
+        let core = Core.new(paths, config, "0.1.0", 0, 30)
+
+        // Start and finish a turn to create and warm a conversation session.
+        let start_params = "{\"text\":\"hello\",\"cwd\":\"/tmp\",\"shell\":{\"kind\":\"zsh\",\"version\":\"5.9\",\"shellId\":\"s1\",\"pid\":1},\"env\":{},\"context\":{\"recent\":[],\"os\":\"linux\",\"term\":{\"cols\":80,\"rows\":24,\"colors\":256}}}"
+        let start_out = core.handle_request(1, "r1", "turn.start", start_params)
+        assert start_out.len() == 1
+        let cid = match start_out[0].message {
+            .ResOk { data_json, .. } => json_opt_str(std.json.Cursor.new(data_json), "conversationId") ?? ""
+            _ => ""
+        }
+        assert !cid.is_empty()
+        let _ = core.pump_turns()
+        let _ = core.pump_turns()
+
+        // Start async compaction: handle_request returns immediately with no response yet.
+        let cmp_init = core.handle_request(1, "r3", "conv.compact", "{\"conversationId\":\"$cid\",\"focus\":\"keep\"}")
+        assert cmp_init.is_empty()
+        assert core.pending_compacts.len() == 1
+
+        // Other requests on another connection are served immediately while compact is pending.
+        let ping = core.handle_request(2, "r4", "daemon.ping", "{}")
+        assert ping.len() == 1
+        assert ping[0].message is .ResOk { id: "r4", .. }
+
+        // Starting a second compact on the same conversation returns ConversationBusy.
+        let dup = core.handle_request(2, "r5", "conv.compact", "{\"conversationId\":\"$cid\"}")
+        assert dup.len() == 1
+        assert dup[0].message is .ResErr { id: "r5", .. }
+
+        // First pump tick: still pending.
+        let p1 = core.pump_compacts()
+        assert p1.is_empty()
+        assert core.pending_compacts.len() == 1
+
+        // Second pump tick: completes and delivers deferred ResOk for r3 on conn 1.
+        let p2 = core.pump_compacts()
+        assert p2.len() == 1
+        assert p2[0].conn_id == 1
+        match p2[0].message {
+            .ResOk { id, data_json } => {
+                assert id == "r3"
+                assert data_json.contains("compacted-async")
+                assert data_json.contains("99")
+            }
+            _ => assert false
+        }
+        assert core.pending_compacts.is_empty()
+    }
 }
 

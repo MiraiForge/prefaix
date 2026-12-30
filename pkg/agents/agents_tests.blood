@@ -499,6 +499,8 @@ while IFS= read -r line; do
       printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionId":"s-delay","thinkingLevel":"medium"}}\n' "$id"
       ;;
     *'"compact"'*)
+      printf '{"type":"compaction_start","reason":"manual"}\n'
+      printf '{"type":"compaction_end","reason":"manual","aborted":false}\n'
       printf '{"id":"%s","type":"response","command":"compact","success":true,"data":{"summary":"shortened","tokensBefore":4200}}\n' "$id"
       ;;
   esac
@@ -542,6 +544,9 @@ done
         let compact = sess.compact(.Some("keep decisions"))?
         assert compact.summary == .Some("shortened")
         assert compact.tokens_before == .Some(4200)
+        // Idle manual-compaction events must be consumed, not queued for the next prompt.
+        assert sess.pending_lines.is_empty()
+        assert sess.pending_compact_req_id is .None
 
         sess.dispose()
     }

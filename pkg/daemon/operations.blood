@@ -11,6 +11,14 @@ pub struct Outbound {
     pub message: prefaix.core.DaemonMessage
 }
 
+pub struct PendingCompact {
+    pub conn_id: u64
+    pub req_id: str
+    pub conversation_id: str
+    pub session: prefaix.core.SessionHandle
+    pub deadline_ms: u64
+}
+
 pub struct Core {
     pub paths: prefaix.core.PrefaixPaths
     pub config: prefaix.core.PrefaixConfig
@@ -23,6 +31,7 @@ pub struct Core {
     pub last_activity_ms: u64
     pub idle_minutes: u64
     pub background_turns: Map<str, str>
+    pub pending_compacts: Vec<PendingCompact>
     pub stopping: bool
     pub shutdown_requested: bool
 }
@@ -47,6 +56,7 @@ pub fn Core.new(
         last_activity_ms: started_at_ms,
         idle_minutes,
         background_turns: Map.new(),
+        pending_compacts: [],
         stopping: false,
         shutdown_requested: false,
     }
@@ -218,7 +228,7 @@ priv fn ensure_model_session(
             thinking: rec.thinking.clone(),
             native: .Some(rec.native.clone()),
         },
-        core.turns.busy_conversation_ids(),
+        all_busy_conversation_ids(core),
         now_ms(),
     )?
     let updated = rec.clone()
@@ -292,6 +302,69 @@ priv fn apply_cwd_policy(mut core: Core, rec: ConversationRecord, cwd: str) -> C
     }
 }
 
+priv fn has_pending_compact(core: Core, cid: str) -> bool {
+    for pc in core.pending_compacts {
+        if pc.conversation_id == cid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn all_busy_conversation_ids(core: Core) -> Vec<str> {
+    let busy = core.turns.busy_conversation_ids()
+    for pc in core.pending_compacts {
+        if !busy.contains(pc.conversation_id) {
+            busy.push(pc.conversation_id.clone())
+        }
+    }
+    busy
+}
+
+priv fn encode_compact_json(res: prefaix.core.CompactResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if res.summary is .Some(s) { w.field_str("summary", s) }
+    if res.tokens_before is .Some(tb) { w.field_u64("tokensBefore", tb) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn start_conv_compact(
+    mut core: Core,
+    conn_id: u64,
+    req_id: str,
+    params_json: str,
+) -> Option<str> needs { std.sys.Clock, std.sys.Fs, prefaix.core.AgentDriver } fails { prefaix.core.PrefaixError } {
+    if core.stopping {
+        fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "the daemon is stopping")
+    }
+    let c = std.json.Cursor.new(params_json)
+    let cid = json_opt_str(c, "conversationId") ?? ""
+    let focus = json_opt_str(c, "focus")
+    let _ = require_conv(core, cid)?
+    require_cap(prefaix.core.AgentDriver.capabilities().compact, ":compact")?
+    if core.turns.running_turn_id(cid) is .Some(_) || has_pending_compact(core, cid) {
+        fail prefaix.core.PrefaixError.new(.ConversationBusy, "this conversation already has an active turn or compaction")
+    }
+    let .Some(h) = core.pool.session(cid) else {
+        fail prefaix.core.unsupported(prefaix.core.AgentDriver.backend_id(), ":compact")
+    }
+    match prefaix.core.AgentDriver.start_compact(h, focus)? {
+        .Some(res) => .Some(encode_compact_json(res))
+        .None => {
+            core.pending_compacts.push(PendingCompact {
+                conn_id,
+                req_id: req_id.clone(),
+                conversation_id: cid,
+                session: h,
+                deadline_ms: now_ms() + 60_000,
+            })
+            .None
+        }
+    }
+}
+
 /// Dispatches one authenticated protocol v2 client request and returns outbound messages.
 pub fn Core.handle_request(
     mut core: Core,
@@ -301,6 +374,16 @@ pub fn Core.handle_request(
     params_json: str,
 ) -> Vec<Outbound> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, prefaix.core.AgentDriver } {
     core.last_activity_ms = now_ms()
+    if op == "conv.compact" {
+        let res: Result<Option<str>, prefaix.core.PrefaixError> = try {
+            start_conv_compact(mut core, conn_id, req_id, params_json)?
+        }
+        return match res {
+            .Ok(.Some(data_json)) => [Outbound { conn_id, message: .ResOk { id: req_id.clone(), data_json } }]
+            .Ok(.None) => []
+            .Err(err) => [Outbound { conn_id, message: .ResErr { id: req_id.clone(), error: err.to_info() } }]
+        }
+    }
     let extra_out: Vec<Outbound> = []
     let res: Result<str, prefaix.core.PrefaixError> = try {
         dispatch_op(mut core, conn_id, op, params_json, mut extra_out)?
@@ -435,10 +518,10 @@ priv fn dispatch_op(
         "conv.rm" => {
             let cid = json_opt_str(c, "conversationId") ?? ""
             let rec = require_conv(core, cid)?
-            if core.turns.running_turn_id(rec.id) is .Some(_) {
+            if core.turns.running_turn_id(rec.id) is .Some(_) || has_pending_compact(core, rec.id) {
                 fail prefaix.core.PrefaixError.with_hint(
                     .ConversationBusy,
-                    "this conversation has a turn running",
+                    "this conversation has a turn or compaction running",
                     "Abort it first, then remove the conversation.",
                 )
             }
@@ -468,22 +551,6 @@ priv fn dispatch_op(
                 .Some(t) => w.field_str("text", t)
                 .None => w.field_null("text")
             }
-            w.end_object()
-            w.finish()
-        }
-        "conv.compact" => {
-            let cid = json_opt_str(c, "conversationId") ?? ""
-            let focus = json_opt_str(c, "focus")
-            let _ = require_conv(core, cid)?
-            require_cap(prefaix.core.AgentDriver.capabilities().compact, ":compact")?
-            let .Some(h) = core.pool.session(cid) else {
-                fail prefaix.core.unsupported(prefaix.core.AgentDriver.backend_id(), ":compact")
-            }
-            let res = prefaix.core.AgentDriver.compact(h, focus)?
-            let w = std.json.Writer.new()
-            w.begin_object()
-            if res.summary is .Some(s) { w.field_str("summary", s) }
-            if res.tokens_before is .Some(tb) { w.field_u64("tokensBefore", tb) }
             w.end_object()
             w.finish()
         }
@@ -521,8 +588,8 @@ priv fn dispatch_op(
             let caps = prefaix.core.AgentDriver.capabilities()
             require_cap(caps.models, "models")?
             let rec = resolve_model_record(core, json_opt_str(c, "conversationId"))?
-            if core.turns.running_turn_id(rec.id) is .Some(_) {
-                fail prefaix.core.PrefaixError.new(.ConversationBusy, "wait for this conversation's turn to finish before changing models")
+            if core.turns.running_turn_id(rec.id) is .Some(_) || has_pending_compact(core, rec.id) {
+                fail prefaix.core.PrefaixError.new(.ConversationBusy, "wait for this conversation's turn or compaction to finish before changing models")
             }
             let .Some(rc) = json_opt_field(c, "ref") else {
                 fail prefaix.core.PrefaixError.new(.Usage, "missing model ref")
@@ -562,8 +629,8 @@ priv fn dispatch_op(
         "thinking.set" => {
             require_cap(prefaix.core.AgentDriver.capabilities().thinking_levels, "thinkingLevels")?
             let rec = resolve_model_record(core, json_opt_str(c, "conversationId"))?
-            if core.turns.running_turn_id(rec.id) is .Some(_) {
-                fail prefaix.core.PrefaixError.new(.ConversationBusy, "wait for this conversation's turn to finish before changing models")
+            if core.turns.running_turn_id(rec.id) is .Some(_) || has_pending_compact(core, rec.id) {
+                fail prefaix.core.PrefaixError.new(.ConversationBusy, "wait for this conversation's turn or compaction to finish before changing models")
             }
             let level = json_opt_str(c, "level") ?? ""
             let h = ensure_model_session(mut core, rec, parse_env_map(c, "env"))?
@@ -975,6 +1042,9 @@ priv fn start_turn(
     }
 
     core.turns.check_not_busy(rec.id)?
+    if has_pending_compact(core, rec.id) {
+        fail prefaix.core.PrefaixError.new(.ConversationBusy, "this conversation is currently compacting")
+    }
 
     let persona: Option<prefaix.core.PersonaSpec> = if clear_persona {
         .None
@@ -1015,7 +1085,7 @@ priv fn start_turn(
             clear_persona: persona is .None,
             native: .Some(native_ref),
         },
-        core.turns.busy_conversation_ids(),
+        all_busy_conversation_ids(core),
         now_ms(),
     )?
 
@@ -1342,6 +1412,53 @@ priv fn finalize_turn(mut core: Core, move t: TurnState, mut out: Vec<Outbound>)
     }
 }
 
+/// Polls in-flight asynchronous compactions and delivers their deferred `ResOk`/`ResErr` responses.
+pub fn Core.pump_compacts(mut core: Core) -> Vec<Outbound> needs { std.sys.Clock, prefaix.core.AgentDriver } {
+    let out: Vec<Outbound> = []
+    if core.pending_compacts.is_empty() { return out }
+    let now = now_ms()
+    let pending = std.mem.take(mut core.pending_compacts)
+    let remaining: Vec<PendingCompact> = []
+    for pc in pending {
+        match try prefaix.core.AgentDriver.poll_compact(pc.session) {
+            .Ok(.Some(res)) => {
+                core.last_activity_ms = now
+                core.pool.touch(pc.conversation_id, now)
+                if pc.conn_id != 0 {
+                    out.push(Outbound {
+                        conn_id: pc.conn_id,
+                        message: .ResOk { id: pc.req_id.clone(), data_json: encode_compact_json(res) },
+                    })
+                }
+            }
+            .Ok(.None) => {
+                if now >= pc.deadline_ms {
+                    let _ = (try prefaix.core.AgentDriver.abort(pc.session)).ok()
+                    if pc.conn_id != 0 {
+                        let err = prefaix.core.PrefaixError.new(.AgentUnavailable, "timed out waiting for pi RPC response to compact")
+                        out.push(Outbound {
+                            conn_id: pc.conn_id,
+                            message: .ResErr { id: pc.req_id.clone(), error: err.to_info() },
+                        })
+                    }
+                } else {
+                    remaining.push(pc.clone())
+                }
+            }
+            .Err(err) => {
+                if pc.conn_id != 0 {
+                    out.push(Outbound {
+                        conn_id: pc.conn_id,
+                        message: .ResErr { id: pc.req_id.clone(), error: err.to_info() },
+                    })
+                }
+            }
+        }
+    }
+    core.pending_compacts = remaining
+    out
+}
+
 pub fn Core.release_connection(mut core: Core, conn_id: u64) -> Vec<Outbound> needs { std.sys.Fs, prefaix.core.AgentDriver } {
     let out: Vec<Outbound> = []
     let tids: Vec<str> = []
@@ -1364,14 +1481,19 @@ pub fn Core.release_connection(mut core: Core, conn_id: u64) -> Vec<Outbound> ne
             core.turns.active_by_id.insert(tid.clone(), move t)
         }
     }
+    for i in 0..core.pending_compacts.len() {
+        if core.pending_compacts[i].conn_id == conn_id {
+            core.pending_compacts[i].conn_id = 0
+        }
+    }
     out
 }
 
 pub fn Core.tick(mut core: Core, live_connections: u64) -> bool needs { std.sys.Clock, prefaix.core.AgentDriver } {
     if core.stopping { return true }
     let now = now_ms()
-    let _ = core.pool.sweep_idle(core.turns.busy_conversation_ids(), now)
-    if core.turns.active_count() > 0 || live_connections > 0 {
+    let _ = core.pool.sweep_idle(all_busy_conversation_ids(core), now)
+    if core.turns.active_count() > 0 || !core.pending_compacts.is_empty() || live_connections > 0 {
         core.last_activity_ms = now
         return false
     }
@@ -1394,5 +1516,9 @@ pub fn Core.shutdown(mut core: Core) needs { prefaix.core.AgentDriver } {
             core.turns.active_by_id.insert(tid.clone(), move t)
         }
     }
+    for pc in core.pending_compacts {
+        let _ = (try prefaix.core.AgentDriver.abort(pc.session)).ok()
+    }
+    core.pending_compacts.clear()
     core.pool.close_all()
 }
