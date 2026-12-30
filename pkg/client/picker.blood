@@ -191,12 +191,15 @@ priv fn pick_builtin(
     let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
     let poller_opt = (try std.sys.Poll.open()).ok()
     if poller_opt is .Some(poller) {
-        let _ = (try std.sys.Poll.register_fd(mut poller, stdin_fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).ok()
+        let reg = try std.sys.Poll.register_fd(mut poller, stdin_fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+        let polled = reg is .Ok(_)
         let events: Vec<std.sys.PollEvent> = []
         while !done {
-            events.clear()
-            let _ = (try std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000))).ok()
-            if events.is_empty() { continue }
+            if polled {
+                events.clear()
+                let _ = (try std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000))).ok()
+                if events.is_empty() { continue }
+            }
             let raw = read_stdin_chunk()
             if raw.is_empty() { break }
             let keys = decode_keys(raw.view_of())

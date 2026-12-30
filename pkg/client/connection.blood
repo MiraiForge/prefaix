@@ -98,10 +98,19 @@ pub fn Conn.call(mut c: Conn, op: str, params_json: str) -> str needs { std.sys.
     let deadline_ns = std.sys.Clock.now() + 15_000_000_000
     while std.sys.Clock.now() < deadline_ns {
         let msgs = c.poll_messages(50)
-        for msg in msgs {
+        for i in 0..msgs.len() {
+            let msg = msgs[i]
             match msg {
-                .ResOk { id: rid, data_json } if rid == id => return data_json.clone()
+                .ResOk { id: rid, data_json } if rid == id => {
+                    for j in (i + 1)..msgs.len() {
+                        c.queued.push(msgs[j].clone())
+                    }
+                    return data_json.clone()
+                }
                 .ResErr { id: rid, error } if rid == id => {
+                    for j in (i + 1)..msgs.len() {
+                        c.queued.push(msgs[j].clone())
+                    }
                     fail prefaix.core.PrefaixError {
                         code: error.code,
                         message: error.message.clone(),

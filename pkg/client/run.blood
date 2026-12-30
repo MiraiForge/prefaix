@@ -111,11 +111,22 @@ pub fn parse_run_args(argv: Vec<str>, fallback_cwd: str, fallback_pid: u64) -> R
     }
 }
 
+priv fn make_private_dir_all(dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() || dir == "/" || dir == "." { return }
+    if (try std.sys.Fs.exists(dir)).ok() ?? false { return }
+    if (try std.path.parent(dir)).ok() is .Some(parent) {
+        if !parent.is_empty() && parent != dir {
+            make_private_dir_all(parent)
+        }
+    }
+    let _ = (try std.sys.Fs.create_dir_mode(dir, 0o700u32)).ok()
+}
+
 pub fn write_directives(target: str, d: prefaix.shells.Directives) needs { std.sys.Fs } {
     if target.is_empty() || d.nonce.is_empty() { return }
     if (try std.path.parent(target)).ok() is .Some(parent) {
         if !parent.is_empty() {
-            let _ = (try std.sys.Fs.make_dir_all(parent)).ok()
+            make_private_dir_all(parent)
         }
     }
     if (try prefaix.shells.encode_directives(d)).ok() is .Some(encoded) {
@@ -514,9 +525,13 @@ priv fn stream_turn(
         if reg is .Ok(_) {
             stdin_polled = true
         } else {
-            // macOS kqueue rejects TTY/PTY slave fds with EINVAL; fall back to O_NONBLOCK stdin reads.
+            // macOS kqueue rejects TTY/PTY slave fds with EINVAL; probe O_NONBLOCK support
+            // and immediately restore blocking mode so stdout/stderr never see WouldBlock.
             let nb = try std.sys.Net.set_nonblocking(stdin_fd, true)
-            stdin_nonblock = nb is .Ok(_)
+            if nb is .Ok(_) {
+                let _ = (try std.sys.Net.set_nonblocking(stdin_fd, false)).ok()
+                stdin_nonblock = true
+            }
         }
     }
     let events: Vec<std.sys.PollEvent> = []
@@ -537,7 +552,14 @@ priv fn stream_turn(
                 }
             }
             if stdin_ready {
-                let raw = read_stdin_chunk()
+                let raw = if stdin_nonblock {
+                    let _ = (try std.sys.Net.set_nonblocking(stdin_fd, true)).ok()
+                    let chunk = read_stdin_chunk()
+                    let _ = (try std.sys.Net.set_nonblocking(stdin_fd, false)).ok()
+                    chunk
+                } else {
+                    read_stdin_chunk()
+                }
                 for key in decode_keys(raw.view_of()) {
                     match key {
                         .CtrlZ => {
@@ -679,13 +701,7 @@ priv fn stream_turn(
                     }
                     last_seq = seq
                     if event is .UiRequest { id: uid, kind, title, message, options, prefill, .. } {
-                        if stdin_nonblock {
-                            let _ = (try std.sys.Net.set_nonblocking(stdin_fd, false)).ok()
-                        }
                         let resp = run_inline_dialog(kind, title, message, options, prefill, renderer.caps, tty.raw)
-                        if stdin_nonblock {
-                            let _ = (try std.sys.Net.set_nonblocking(stdin_fd, true)).ok()
-                        }
                         send_ui_response(mut client, ev_tid, uid, resp)
                     } else if (edit is .None && !attach) || !(event is .SetBuffer { .. }) {
                         renderer.handle(event, now_ms)
@@ -717,9 +733,6 @@ priv fn stream_turn(
         }
     }
 
-    if stdin_nonblock {
-        let _ = (try std.sys.Net.set_nonblocking(stdin_fd, false)).ok()
-    }
     let _ = (try std.sys.Poll.close(mut poller)).ok()
     let _ = std.os.into_raw(move stdin_fd)
 

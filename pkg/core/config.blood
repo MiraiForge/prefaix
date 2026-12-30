@@ -419,6 +419,12 @@ pub fn is_valid_regex(pattern: str) -> bool {
     false
 }
 
+/// Validates a redaction pattern directly against the regex engine used by `pkg/context/redaction.blood`.
+pub fn is_valid_redact_regex(pattern: str) -> bool {
+    let opts = regex.CompileOptions {}
+    (try regex.Matcher.compile(pattern, opts)).is_ok()
+}
+
 pub fn matches_regex(pattern: str, text: str) -> bool {
     let opts = regex.CompileOptions {}
     if (try regex.Matcher.compile(pattern, opts)).ok() is .Some(m) {
@@ -788,7 +794,7 @@ priv fn apply_context_toml(val: toml.Value, mut ctx: ContextConfig, mut diags: V
             "extra_redact_patterns" => {
                 if parse_string_list_toml(e.value, "context.extra_redact_patterns", mut diags) is .Some(xs) {
                     let ok = for i in 0..xs.len() {
-                        if !is_valid_regex(xs[i]) {
+                        if !is_valid_redact_regex(xs[i]) {
                             add_file_diag(mut diags, "context.extra_redact_patterns", "item ${i + 1}: invalid regular expression")
                             break false
                         }
@@ -1117,6 +1123,32 @@ priv fn apply_env_overrides(
             applied.push(AppliedOverride { env: name, path: "env.allowlist" })
         } else {
             add_env_diag(mut diags, "env.allowlist", name, "expected a JSON array of strings, got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_ENV_DENY", .None) is .Some((name, raw)) {
+        if parse_json_str_list(raw) is .Some(xs) {
+            cfg.env.deny = xs
+            applied.push(AppliedOverride { env: name, path: "env.deny" })
+        } else {
+            add_env_diag(mut diags, "env.deny", name, "expected a JSON array of strings, got \"$raw\"")
+        }
+    }
+    if env_opt(env, "PREFAIX_CONTEXT_EXTRA_REDACT_PATTERNS", .None) is .Some((name, raw)) {
+        if parse_json_str_list(raw) is .Some(xs) {
+            let ok = for i in 0..xs.len() {
+                if !is_valid_redact_regex(xs[i]) {
+                    add_env_diag(mut diags, "context.extra_redact_patterns", name, "item ${i + 1}: \"${xs[i]}\" is not a valid regular expression")
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                cfg.context.extra_redact_patterns = xs
+                applied.push(AppliedOverride { env: name, path: "context.extra_redact_patterns" })
+            }
+        } else {
+            add_env_diag(mut diags, "context.extra_redact_patterns", name, "expected a JSON array of strings, got \"$raw\"")
         }
     }
     if env_opt(env, "PREFAIX_GRAMMAR_PASSTHROUGH", .None) is .Some((name, raw)) {

@@ -137,3 +137,27 @@ test "split_record_bytes preserves multibyte UTF-8 split across reads" {
     assert s2.rest.len() == 2
 }
 
+test "PREFAIX_ENV_DENY and PREFAIX_CONTEXT_EXTRA_REDACT_PATTERNS env overrides apply and validate strictly" {
+    let env: Map<str, str> = Map.new()
+    env.insert("PREFAIX_ENV_DENY", "[\"AWS_SECRET_ACCESS_KEY\", \"GITHUB_TOKEN\"]")
+    env.insert("PREFAIX_CONTEXT_EXTRA_REDACT_PATTERNS", "[\"internal-[A-Za-z0-9]+\"]")
+    let res = resolve_config("", env, "/home/alice")
+    assert res.diagnostics.is_empty()
+    assert res.config.env.deny.len() == 2
+    assert res.config.env.deny[0] == "AWS_SECRET_ACCESS_KEY"
+    assert res.config.context.extra_redact_patterns.len() == 1
+    assert res.config.context.extra_redact_patterns[0] == "internal-[A-Za-z0-9]+"
+
+    // Unsupported lookahead pattern in context.extra_redact_patterns must be rejected at config check time.
+    let bad_env: Map<str, str> = Map.new()
+    bad_env.insert("PREFAIX_CONTEXT_EXTRA_REDACT_PATTERNS", "[\"internal-[A-Za-z0-9]+(?=;)\"]")
+    let bad_res = resolve_config("", bad_env, "/home/alice")
+    assert bad_res.diagnostics.len() == 1
+    assert bad_res.diagnostics[0].path == "context.extra_redact_patterns"
+
+    let bad_toml = resolve_config("[context]\nextra_redact_patterns = [\"tok-[0-9]+(?=;)\"]\n", Map.new(), "/home/alice")
+    assert bad_toml.diagnostics.len() == 1
+    assert bad_toml.diagnostics[0].path == "context.extra_redact_patterns"
+}
+
+

@@ -242,6 +242,10 @@ test "e2e: zsh commands (:new, :c -, :think, :i, :plan, :go, :help)" {
         let s = ShellSession.spawn(.Zsh, "hello", [])?
         errdefer s.close()
 
+        // Run offline :help before the first daemon start to verify runtime_dir is created 0700.
+        s.send_line(":help")?
+        let _ = s.wait_for_turn("prefaix line grammar:", 10_000)?
+
         s.send_line(": first prompt")?
         let _ = s.wait_for_turn("Hello from the fake backend.", 15_000)?
         let c1 = s.run_cmd("printf '%s' \"$$PREFAIX_CONVERSATION_ID\"")?
@@ -264,9 +268,6 @@ test "e2e: zsh commands (:new, :c -, :think, :i, :plan, :go, :help)" {
         let off_i = s.mark()
         s.send_line(":i")?
         let _ = s.wait_for_turn_after("thinking: high", off_i, 10_000)?
-
-        s.send_line(":help")?
-        let _ = s.wait_for_turn("prefaix line grammar:", 10_000)?
 
         let off_p = s.mark()
         s.send_line(":plan write a checklist")?

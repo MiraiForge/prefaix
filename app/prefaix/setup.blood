@@ -201,6 +201,7 @@ pub fn run_setup_or_uninstall(
     // Check symlink / regular file safety.
     let exists = (try std.sys.Fs.exists(file)).ok() ?? false
     let target = file.clone()
+    let before_mode: u16 = 0u16
     if exists {
         let lstat_res = try std.sys.Fs.lstat(file)
         if lstat_res is .Ok(lst) {
@@ -223,6 +224,7 @@ pub fn run_setup_or_uninstall(
             err_str("prefaix $action: Could not read or update the rc file. Check its permissions and command arguments.\n")
             return prefaix.core.EXIT_AGENT_ERROR
         }
+        before_mode = st.mode
     } else {
         // Refuse dangling symlink.
         if (try std.sys.Fs.lstat(file)).ok() is .Some(lst) {
@@ -295,6 +297,41 @@ Add this line to the first existing file among ~/.bash_profile, ~/.bash_login, a
         if !read_stdin_yes() {
             out_str("No files changed.\n")
             return prefaix.core.EXIT_OK
+        }
+        // Revalidate rc file state so concurrent edits made during confirmation are never overwritten.
+        let exists_now = (try std.sys.Fs.exists(file)).ok() ?? false
+        if exists_now != exists {
+            err_str("prefaix $action: The rc file changed while waiting for confirmation; no files were modified.\n")
+            return prefaix.core.EXIT_AGENT_ERROR
+        }
+        if exists_now {
+            let target_now = file.clone()
+            if (try std.sys.Fs.lstat(file)).ok() is .Some(lst_now) {
+                if lst_now.kind == .Symlink {
+                    match try std.sys.Fs.resolve(file) {
+                        .Ok(real) => { target_now = real }
+                        .Err(_) => {
+                            err_str("prefaix $action: The rc file changed while waiting for confirmation; no files were modified.\n")
+                            return prefaix.core.EXIT_AGENT_ERROR
+                        }
+                    }
+                }
+            }
+            let st_now_opt = (try std.sys.Fs.stat(target_now)).ok()
+            let cur_txt_opt: Option<str> = try std.sys.Fs.read_text(target_now)
+            let unchanged = match (st_now_opt, cur_txt_opt) {
+                (.Some(stn), .Some(cur_txt)) => target_now == target && stn.kind == .File && stn.mode == before_mode && cur_txt == before_text
+                _ => false
+            }
+            if !unchanged {
+                err_str("prefaix $action: The rc file changed while waiting for confirmation; no files were modified.\n")
+                return prefaix.core.EXIT_AGENT_ERROR
+            }
+        } else if (try std.sys.Fs.lstat(file)).ok() is .Some(lst_now) {
+            if lst_now.kind == .Symlink {
+                err_str("prefaix $action: The rc file changed while waiting for confirmation; no files were modified.\n")
+                return prefaix.core.EXIT_AGENT_ERROR
+            }
         }
     }
 
