@@ -158,6 +158,19 @@ test "PREFAIX_ENV_DENY and PREFAIX_CONTEXT_EXTRA_REDACT_PATTERNS env overrides a
     let bad_toml = resolve_config("[context]\nextra_redact_patterns = [\"tok-[0-9]+(?=;)\"]\n", Map.new(), "/home/alice")
     assert bad_toml.diagnostics.len() == 1
     assert bad_toml.diagnostics[0].path == "context.extra_redact_patterns"
+
+    // Blank env overrides clear TOML-configured lists cleanly.
+    let clear_env: Map<str, str> = Map.new()
+    clear_env.insert("PREFAIX_ENV_DENY", "")
+    clear_env.insert("PREFAIX_CONTEXT_EXTRA_REDACT_PATTERNS", "  ")
+    let cleared = resolve_config(
+        "[env]\ndeny = [\"SECRET\"]\n[context]\nextra_redact_patterns = [\"tok-[0-9]+\"]\n",
+        clear_env,
+        "/home/alice",
+    )
+    assert cleared.diagnostics.is_empty()
+    assert cleared.config.env.deny.is_empty()
+    assert cleared.config.context.extra_redact_patterns.is_empty()
 }
 
 

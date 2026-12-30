@@ -1126,7 +1126,10 @@ priv fn apply_env_overrides(
         }
     }
     if env_opt(env, "PREFAIX_ENV_DENY", .None) is .Some((name, raw)) {
-        if parse_json_str_list(raw) is .Some(xs) {
+        if raw.trim().is_empty() {
+            cfg.env.deny = []
+            applied.push(AppliedOverride { env: name, path: "env.deny" })
+        } else if parse_json_str_list(raw) is .Some(xs) {
             cfg.env.deny = xs
             applied.push(AppliedOverride { env: name, path: "env.deny" })
         } else {
@@ -1134,7 +1137,10 @@ priv fn apply_env_overrides(
         }
     }
     if env_opt(env, "PREFAIX_CONTEXT_EXTRA_REDACT_PATTERNS", .None) is .Some((name, raw)) {
-        if parse_json_str_list(raw) is .Some(xs) {
+        if raw.trim().is_empty() {
+            cfg.context.extra_redact_patterns = []
+            applied.push(AppliedOverride { env: name, path: "context.extra_redact_patterns" })
+        } else if parse_json_str_list(raw) is .Some(xs) {
             let ok = for i in 0..xs.len() {
                 if !is_valid_redact_regex(xs[i]) {
                     add_env_diag(mut diags, "context.extra_redact_patterns", name, "item ${i + 1}: \"${xs[i]}\" is not a valid regular expression")
