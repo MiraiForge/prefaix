@@ -343,6 +343,8 @@ pub service AgentDriver {
     fn set_thinking(h: SessionHandle, level: str) fails { PrefaixError }
     fn list_commands(h: SessionHandle) -> Vec<AgentCommand> fails { PrefaixError }
     fn compact(h: SessionHandle, focus: Option<str>) -> CompactResult fails { PrefaixError }
+    fn start_compact(h: SessionHandle, focus: Option<str>) -> Option<CompactResult> fails { PrefaixError }
+    fn poll_compact(h: SessionHandle) -> Option<CompactResult> fails { PrefaixError }
     fn last_assistant_text(h: SessionHandle) -> Option<str> fails { PrefaixError }
     fn set_persona(h: SessionHandle, persona: Option<PersonaSpec>) fails { PrefaixError }
     fn rename(h: SessionHandle, title: str) fails { PrefaixError }

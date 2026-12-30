@@ -296,7 +296,7 @@ pub fn run_daemon(
     let last_tick_ms = std.sys.Clock.now() / 1_000_000
 
     while !core.shutdown_requested {
-        let timeout_ns: u64 = if core.turns.active_count() > 0 { 10_000_000 } else { 250_000_000 }
+        let timeout_ns: u64 = if core.turns.active_count() > 0 || !core.pending_compacts.is_empty() { 10_000_000 } else { 250_000_000 }
         events.clear()
         let _ = (try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))).ok()
 
@@ -407,9 +407,13 @@ pub fn run_daemon(
             }
         }
 
-        // Pump active agent turns.
-        if core.turns.active_count() > 0 {
+        // Pump active agent turns and in-flight compactions.
+        if core.turns.active_count() > 0 || !core.pending_compacts.is_empty() {
             let turn_msgs = core.pump_turns()
+            let compact_msgs = core.pump_compacts()
+            for m in compact_msgs {
+                turn_msgs.push(m.clone())
+            }
             let broken = deliver_outbound(mut conns, turn_msgs)
             for bid in broken {
                 let extra = drop_connection(mut poller, mut conns, mut core, bid)

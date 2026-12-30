@@ -4,86 +4,46 @@ Prefix your prompt with `:` and keep working in your shell. Prefaix connects
 zsh, fish, and bash to [pi](https://pi.dev), streams its
 answer below your prompt, and returns your terminal when the turn ends.
 
-The M3 implementation is under validation. **The npm package is not published
-yet.** See the [release gate](docs/RELEASE.md), [design](docs/DESIGN.md), and
+Prefaix compiles to a single standalone native binary written in **Blood `0.0.26`**
+(zero runtime dependencies, pure Blood runtime packages with zero C FFI).
+Prebuilt release archives will be published to GitHub Releases once tagged;
+see the [release gate](docs/RELEASE.md), [design](docs/DESIGN.md), and
 [roadmap](docs/ROADMAP.md).
 
-## Roadmap
+## Native Blood build & validation snapshot
 
-Progress snapshot as of **2026-10-08**. Implementation and release acceptance
-are separate: the core is complete and the triple-shell MVP is implemented,
-but **0.1.0 has not shipped**.
-
-| Milestone | Status | Finished | Remaining |
-|---|---|---|---|
-| **M0 — Foundations** | Complete | Strict TypeScript tooling, builds, CI, architecture/ADRs, layering checks, and private-package safeguards. | Ongoing maintenance. |
-| **M1 — Design spikes** | Complete for measured decisions | S1 lifecycle; S2 pool economics; S3 safe cwd policy; S4–S7 shell/addon/tty mechanics; S8 macOS/Linux startup; S9 bridge/tools/UI. Eleven reviewed native pi fixtures. | Broader terminal/addon versions; the separate controlled native dialog hardening is now verified on pi 1.0.4, not merely inferred from replay. |
-| **M2 — Core** | Complete | Backend-independent AgentPort, fake and pi adapters, bridge, daemon/pool/store, foreground client, safe directives, renderer, CLI, and contracts; cumulative usage/cache-cost accounting, verified live provider/model selection, and resume/bridge/UI fixes. | Ongoing hardening and wider compatibility. Long-held pi 1.0.4 dialogs now use paused acceptance deadlines and safe child replacement on abort. |
-| **M3 — Triple-shell MVP → 0.1.0** | Implemented; acceptance in progress | zsh/fish/bash plugins, bash 3.2 fallback, MVP commands, pickers, prompt status, doctor, setup/uninstall, docs, and green exact-head macOS/Linux CI at `d2de470`, including four 50/50 stability gates and enforced main checks. | Keep the eventual release artifact green; human walkthrough/daily-use checks, release preparation, and explicit publishing approval. |
-| **M4 — Parity and beyond Forge** | In progress | Built-in/custom personas, `:plan` → `:go`, command suggestions, staged commit drafting, and detach/attach. | Steering, completions, TUI handoff, additional conversation commands, richer context capture, and terminal polish. |
-| **M5 — Hardening → 1.0** | Planned | Backend abstraction and safety checks to build on. | A second adapter and backend switching, security review, wider distribution/docs site, WSL/terminal validation, and conditional compiled-client/ble.sh work. |
-
-[S1](docs/spikes/S1-pi-rpc-lifecycle.md) combines real Kimi turns with native pi
-against a **controlled loopback API** for retry/compaction. [S2](docs/spikes/S2-agent-pool-economics.md),
-[S3](docs/spikes/S3-cwd-follow.md), and [S9](docs/spikes/S9-pi-bridge-extension.md)
-use controlled native probes, not natural provider measurements. Shell/TTY
-[S4](docs/spikes/S4-bash-enter-macro.md), [S5](docs/spikes/S5-zsh-widget-coexistence.md),
-[S6](docs/spikes/S6-fish-binding-history.md), [S7](docs/spikes/S7-raw-tty-widgets.md),
-and the cross-platform [S8](docs/spikes/S8-client-startup.md) now have written
-results and decisions. M1 decisions do not replace M3 human/release acceptance.
-
-[Long-held native dialog evidence](docs/spikes/native-dialogs.md) now verifies
-answer, signal/method abort, silent preflight timeout, and native conversation
-recovery. Aborts terminate the held-dialog child rather than claiming pi cancels
-its pending hook gracefully.
-
-**Next: finish the 0.1.0 acceptance and release gates.**
-
-- Keep supported-shell/version and performance CI green for the release
-  artifact. [Exact-head CI at d2de470](docs/VALIDATION.md#green-exact-head-ci-and-main-protection-2026-10-08)
-  passes all **18 jobs**, including four frozen **50/50** native shell stability
-  gates: **200 reruns, zero failures**, on Linux/macOS floor/current pairs.
-  The busy-turn and macOS Node 22 timing failures are fixed. This validates that
-  committed artifact, not subsequent code or an unapproved release.
-- Confirm a clean daily-driver doctor result, a fresh-machine README walkthrough,
-  and three days of daily use on at least two shells without tty corruption or
-  lost typeahead.
-- Maintain the now-enforced **`M3 required checks`** on `main` (strict,
-  GitHub Actions-bound, administrators included). Prepare/verify npm trusted
-  publishing and the prefaix.dev placeholder. Publishing still needs Allan's
-  explicit approval; the package stays private until then.
-
-The [detailed roadmap](docs/ROADMAP.md) defines tasks and acceptance criteria;
-the [validation guide](docs/VALIDATION.md) and [release gate](docs/RELEASE.md)
-define the remaining evidence. This section is a public progress summary, not
-a task tracker.
-
-### Native Blood build & local validation snapshot
-
-Prefaix compiles to a single standalone native binary written in **Blood `0.0.26`**
-(pure Blood with zero C FFI in runtime packages; compile-time capability and
-layering isolation across `pkg/core`, `pkg/shells`, `pkg/context`, `pkg/agents`,
-`pkg/daemon`, `pkg/client`, and `app/prefaix`).
-
-| Metric / Gate | Measured result (Linux `x86_64`, `--release`) |
+| Metric / Gate | Measured result (`--release`) |
 |---|---|
-| Standalone binary (`build/prefaix`) | **2.90 MiB**, zero runtime dependencies |
+| Standalone binary (`build/prefaix`, Linux `x86_64`) | **2.90 MiB**, zero runtime dependencies |
 | Cold CLI startup (`--version` / `init zsh` / `classify`) | **2.55 ms** / **2.52 ms** / **2.68 ms** median |
 | Idle daemon RSS (`VmRSS`) | **3.52 MiB** (`3,520 kB`, down from ~56 MiB on Node) |
-| Warm turn client+daemon overhead | **~5.5 ms** (65.5 ms total including 60 ms fake stream pacing) |
-| `blood check && blood lint` | Zero errors, zero warnings, zero lint advice |
-| `blood test` (unit + 11 recorded `pi` fixtures + native `pty`/`vt` PTY E2E) | **40 passed, 0 failed** (zsh, fish, bash live PTY flows + SIGTERM cleanup) |
-| Parity gate against full Vitest PTY oracle | **97 passed, 0 failed** across all zsh, fish, and bash suites prior to cutover |
+| Warm turn client+daemon overhead | **~5.5 ms** |
+| `blood check && blood lint` | Zero errors, zero warnings, zero lint findings |
+| `blood test` (unit + 11 recorded `pi 1.0.4` fixtures + live zsh/fish/bash PTY E2E) | **52 passed, 0 failed** on Linux (`ubuntu-latest`) & macOS (`macos-latest`) |
+| Real `pi 1.0.4` no-model RPC & bridge smoke | Verified on CI (zero model requests) |
 
-All test validation uses `FakeAgent` and recorded fixtures (**no paid model
-requests**). Full methods and evidence limits are in
+All automated validation uses `FakeAgent`, recorded fixtures, or no-model `pi`
+RPC probes (**no paid model requests**). Full methods and evidence limits are in
 [the validation guide](docs/VALIDATION.md).
 
-## Install from source
+## Install
 
-Requires [Blood `0.0.26`](https://github.com/anomalyco/blood) and `clang`. Full
-interception requires zsh 5.8+, fish 3.6+, or bash 4.4+. macOS `/bin/bash` 3.2
-provides the `pfx` fallback.
+Full interception requires **zsh 5.8+**, **fish 3.6+**, or **bash 4.4+**.
+macOS `/bin/bash` 3.2 provides the `pfx` fallback.
+
+### Prebuilt release binary (once a version tag is published)
+
+Supports `linux-x86_64`, `linux-arm64`, and `macos-arm64` with SHA-256 verification:
+
+```sh
+./scripts/install.sh v0.1.0-beta.1
+# or specify an install directory:
+PREFAIX_INSTALL_DIR=/usr/local/bin ./scripts/install.sh v0.1.0-beta.1
+```
+
+### Build from source
+
+Requires [Blood `0.0.26`](https://github.com/anomalyco/blood) and `clang`:
 
 ```sh
 git clone https://github.com/MiraiForge/prefaix.git
@@ -305,7 +265,7 @@ overrides and backend extensions can change their behavior.
 ## Prompt integration
 
 `prefaix_prompt_info` prints cached status using shell builtins, without
-calling Node or the daemon on prompt draw.
+spawning `prefaix` or contacting the daemon on prompt draw.
 
 - zsh: `[ui] rprompt = "on"` opts into the right prompt; `auto` respects an
   existing theme, and `off` disables it.
@@ -365,26 +325,35 @@ state.
 
 ## Development
 
+Requires [Blood `0.0.26`](https://github.com/anomalyco/blood), `clang`, and
+`zsh`/`fish`/`bash` for the PTY suite:
+
 ```sh
-bun run check
-bun run coverage
-bun run test:e2e
-bun run test:perf
-bun run docs:check
+blood check
+blood lint
+mkdir -p build
+blood build --release prefaix.main -o build/prefaix
+blood test
 ```
 
-Tests use the fake backend and pi fixtures. Coverage must reach 95% for
-statements, branches, functions, and lines. `bun run test:pi-smoke` probes pi
-without a model request. Live tests require `PREFAIX_LIVE_PROVIDER` and
-`PREFAIX_LIVE_MODEL`; the guard refuses Anthropic/OpenAI providers, including
-OpenRouter variants.
+`blood test` runs unit tests across all packages, the 11 recorded `pi 1.0.4`
+fixture replays, and the native zsh/fish/bash PTY end-to-end suite. To probe a
+local `pi` installation without sending a model request:
+
+```sh
+PREFAIX_PI_SMOKE=1 BLOOD_NO_VERDICT_CACHE=1 blood test 'prefaix.agents.pi no-model RPC and bridge smoke'
+```
+
+Live model requests require `PREFAIX_LIVE_PROVIDER` and `PREFAIX_LIVE_MODEL`
+and must pass `./scripts/live-guard.sh`, which refuses Anthropic/OpenAI
+providers (including OpenRouter `anthropic/*` and `openai/*` slugs).
 
 For a no-cost demo, export `PREFAIX_BACKEND=fake` and optionally
 `PREFAIX_FAKE_SCENARIO=long` before opening the shell. Unset these and stop the
-demo daemon (`prefaix daemon stop`) before returning to pi.
+demo daemon (`prefaix daemon stop`) before returning to `pi`.
 
-See the [validation guide](docs/VALIDATION.md) for the shell version matrix and
-50-rerun gate. Publishing requires Allan's explicit approval, separate from
+See the [validation guide](docs/VALIDATION.md) and [release gate](docs/RELEASE.md)
+for release criteria. Publishing requires explicit approval, separate from
 implementation.
 
 ## License
