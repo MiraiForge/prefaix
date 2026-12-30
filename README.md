@@ -19,7 +19,7 @@ see the [release gate](docs/RELEASE.md), [design](docs/DESIGN.md), and
 | Idle daemon RSS (`VmRSS`) | **3.52 MiB** (`3,520 kB`, down from ~56 MiB on Node) |
 | Warm turn client+daemon overhead | **~5.5 ms** |
 | `blood check && blood lint` | Zero errors, zero warnings, zero lint findings |
-| `blood test` (unit + 11 recorded `pi 1.0.4` fixtures + live zsh/fish/bash PTY E2E) | **50 passed, 0 failed** on Linux (`ubuntu-latest`) & macOS (`macos-latest`) |
+| `blood test` (unit + 11 recorded `pi 1.0.4` fixtures + live zsh/fish/bash PTY E2E) | **51 passed, 0 failed** on Linux (`ubuntu-latest`) & macOS (`macos-latest`) |
 | Real `pi 1.0.4` no-model RPC & bridge smoke | Verified on CI (zero model requests) |
 
 All automated validation uses `FakeAgent`, recorded fixtures, or no-model `pi`

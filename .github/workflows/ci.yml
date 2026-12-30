@@ -6,11 +6,6 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
-    inputs:
-      pi_smoke:
-        description: Install pi and run doctor no-model RPC probe
-        type: boolean
-        default: false
   workflow_call:
 
 permissions:

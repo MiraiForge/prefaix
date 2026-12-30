@@ -264,8 +264,14 @@ priv fn read_lines(mut s: PiSession, timeout_ms: u64) -> Vec<str> needs { std.sy
     let timeout_ns = timeout_ms * 1_000_000
     let read_res = try ch.read_stdout_within(mut chunk, timeout_ns)
     restore_child(mut s.child, move ch)
-    if read_res is .Err(_) {
-        fail prefaix.core.PrefaixError.new(.AgentUnavailable, "failed reading pi RPC stdout")
+    match read_res {
+        .Ok(_) => ()
+        .Err(e) => {
+            if e.kind == .TimedOut || e.kind == .WouldBlock {
+                return []
+            }
+            fail prefaix.core.PrefaixError.new(.AgentUnavailable, "failed reading pi RPC stdout")
+        }
     }
     let view = chunk.view_of()
     for i in 0..view.len() {
@@ -315,7 +321,7 @@ priv fn rpc_request_raw(
     cmd_type: str,
     id: str,
     payload: str,
-    timeout_ms: u64 = 5_000,
+    timeout_ms: u64 = 10_000,
 ) -> str needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
     write_rpc_line(mut s, payload)?
 
@@ -324,6 +330,9 @@ priv fn rpc_request_raw(
         let lines = read_lines(mut s, 100)?
         if extract_rpc_response(lines, id, cmd_type, mut s.pending_lines)? is .Some(matched) {
             return matched
+        }
+        if !s.is_alive() {
+            fail prefaix.core.PrefaixError.new(.AgentUnavailable, "pi exited before responding to $cmd_type")
         }
     }
     fail prefaix.core.PrefaixError.new(.AgentUnavailable, "timed out waiting for pi RPC response to $cmd_type")
