@@ -11,19 +11,20 @@ jobs:
   verify:
     uses: ./.github/workflows/ci.yml
 
-  publish:
+  build:
     needs: verify
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            artifact: prefaix-linux-x86_64
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
           - os: macos-latest
-            artifact: prefaix-macos-arm64
+            target: macos-arm64
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -38,15 +39,71 @@ jobs:
             echo "Release tag ${TAG} is not explicitly approved via APPROVED_RELEASE_VERSION." >&2
             exit 1
           fi
-      - name: Install Blood 0.0.26 and build release binary
+      - name: Install Blood 0.0.26 and build release archive
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
         run: |
           bash .agents/install.sh
           export PATH="${HOME}/.local/blood:${PATH}"
-          mkdir -p build
-          blood build --release prefaix.main -o "build/${{ matrix.artifact }}"
-          "build/${{ matrix.artifact }}" --version
-      - name: Upload release asset
+          mkdir -p build dist
+          blood build --release prefaix.main -o build/prefaix
+          ./build/prefaix --version
+          archive="prefaix-${TAG}-${TARGET}.tar.gz"
+          staging="dist/prefaix-${TAG}-${TARGET}"
+          mkdir -p "$staging"
+          cp -f build/prefaix "$staging/prefaix"
+          cp -f LICENSE README.md "$staging/"
+          chmod 0755 "$staging/prefaix"
+          tar -C "$staging" -czf "dist/${archive}" prefaix LICENSE README.md
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+          else
+            (cd dist && shasum -a 256 "${archive}" > "${archive}.sha256")
+          fi
+      - name: Upload release archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ matrix.artifact }}
-          path: build/${{ matrix.artifact }}
+          name: prefaix-${{ matrix.target }}
+          path: |
+            dist/prefaix-*.tar.gz
+            dist/prefaix-*.tar.gz.sha256
+
+  publish-release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Verify explicit approval for this version
+        env:
+          APPROVED_RELEASE_VERSION: ${{ vars.APPROVED_RELEASE_VERSION }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          expected="v${APPROVED_RELEASE_VERSION}"
+          if [ -z "$APPROVED_RELEASE_VERSION" ] || [ "$TAG" != "$expected" ]; then
+            echo "Release tag ${TAG} is not explicitly approved via APPROVED_RELEASE_VERSION." >&2
+            exit 1
+          fi
+      - name: Download release archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Assemble SHA256SUMS.txt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd release-assets
+          cat prefaix-*.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          prerelease_flag=""
+          case "$TAG" in
+            *-*) prerelease_flag="--prerelease" ;;
+          esac
+          gh release create "$TAG" \
+            prefaix-*.tar.gz SHA256SUMS.txt \
+            --title "prefaix ${TAG}" \
+            --generate-notes \
+            $prerelease_flag

@@ -310,11 +310,17 @@ pub fn extract_rpc_response(
     .None
 }
 
-priv fn rpc_request_raw(mut s: PiSession, cmd_type: str, id: str, payload: str) -> str needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+priv fn rpc_request_raw(
+    mut s: PiSession,
+    cmd_type: str,
+    id: str,
+    payload: str,
+    timeout_ms: u64 = 5_000,
+) -> str needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
     write_rpc_line(mut s, payload)?
 
-    // Wait up to 5s for the matching response record while retaining interleaved turn events.
-    for _ in 0..50u64 {
+    let ticks = if timeout_ms < 100 { 1 } else { timeout_ms / 100 }
+    for _ in 0..ticks {
         let lines = read_lines(mut s, 100)?
         if extract_rpc_response(lines, id, cmd_type, mut s.pending_lines)? is .Some(matched) {
             return matched
@@ -673,6 +679,33 @@ pub fn PiSession.rename(mut s: PiSession, title: str) needs { std.sys.Process } 
     w.end_object()
     let _ = rpc_request_raw(mut s, "set_session_name", id, w.finish())?
     s.title = .Some(title.clone())
+}
+
+pub fn parse_compact_response(resp_line: str) -> prefaix.core.CompactResult {
+    let c = std.json.Cursor.new(resp_line)
+    if json_opt_field(c, "data") is .Some(dc) {
+        return prefaix.core.CompactResult {
+            summary: json_opt_str(dc, "summary"),
+            tokens_before: json_opt_u64(dc, "tokensBefore"),
+        }
+    }
+    prefaix.core.CompactResult {}
+}
+
+pub fn PiSession.compact(mut s: PiSession, focus: Option<str>) -> prefaix.core.CompactResult needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let id = next_req_id(mut s)
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("type", "compact")
+    if focus is .Some(f) {
+        if !f.is_empty() {
+            w.field_str("customInstructions", f)
+        }
+    }
+    w.end_object()
+    let resp_line = rpc_request_raw(mut s, "compact", id, w.finish(), 60_000)?
+    parse_compact_response(resp_line)
 }
 
 priv fn cleanup_bridge_files(bridge_dir: Option<str>, child_pid: u32) needs { std.sys.Fs } {

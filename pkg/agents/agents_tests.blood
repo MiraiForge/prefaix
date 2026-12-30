@@ -465,4 +465,79 @@ test "process_pi_turn_line settles turn when pi rejects prompt RPC while preserv
     assert err_evs[0] is .Settled { stop_reason: .Error, .. }
 }
 
+test "parse_compact_response extracts summary and tokensBefore" {
+    let full = parse_compact_response("{\"type\":\"response\",\"id\":\"p9\",\"command\":\"compact\",\"success\":true,\"data\":{\"summary\":\"kept key facts\",\"tokensBefore\":12345}}")
+    assert full.summary == .Some("kept key facts")
+    assert full.tokens_before == .Some(12345)
+
+    let empty = parse_compact_response("{\"type\":\"response\",\"id\":\"p10\",\"command\":\"compact\",\"success\":true,\"data\":{}}")
+    assert empty.summary is .None
+    assert empty.tokens_before is .None
+}
+
+test "pi no-model RPC and bridge smoke" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if (std.sys.Env.var("PREFAIX_PI_SMOKE") ?? "") != "1" {
+            return ()
+        }
+        let pid = std.sys.Process.pid()
+        let base = "/tmp/pfx-pi-smoke-$pid"
+        let rt = std.path.join(base, "run")
+        let root_a = std.path.join(base, "repo-a")
+        let root_b = std.path.join(base, "repo-b")
+        let sess_dir = std.path.join(base, "sessions")
+        let _ = (try std.sys.Fs.remove_tree(base)).ok()
+        std.sys.Fs.make_dir_all(root_a)?
+        std.sys.Fs.make_dir_all(root_b)?
+        std.sys.Fs.make_dir_all(sess_dir)?
+        std.sys.Fs.create_dir_mode(rt, 0o700u32)?
+        defer { let _ = (try std.sys.Fs.remove_tree(base)).ok() }
+
+        let env_map: Map<str, str> = Map.new()
+        for (k, v) in std.sys.Env.vars() {
+            env_map.insert(k.clone(), v.clone())
+        }
+        let pi_bin = std.sys.Env.var("PREFAIX_PI_BIN") ?? "pi"
+        let cfg = prefaix.core.PiConfig {
+            bin: pi_bin,
+            session_dir: .Some(sess_dir),
+            extensions: .NoneMode,
+        }
+        let opts = prefaix.core.OpenOptions {
+            root: root_a.clone(),
+            env: env_map,
+        }
+        let sess = PiSession.open(cfg, rt, opts)?
+        errdefer sess.dispose()
+
+        assert sess.is_alive()
+        assert sess.child_pid > 0
+        assert sess.bridge.loaded
+        assert sess.bridge.command_proposals
+        assert sess.bridge.commit_proposals
+        assert sess.native.session_file is .Some(_)
+
+        // Query models, commands, and idle abort — zero model requests sent.
+        let _models = sess.list_models()?
+        let _cmds = sess.list_commands()?
+        sess.abort()?
+
+        // Verify cross-root resume guard rejects resuming this session in another root.
+        if sess.native.session_file is .Some(sf) {
+            assert_resume_root(sf, root_a)?
+            let mismatch = try assert_resume_root(sf, root_b)
+            assert mismatch is .Err(_)
+            if mismatch is .Err(e) {
+                assert e.code == .Unsupported
+            }
+        }
+
+        let bdir = std.path.join(rt, "bridge")
+        let ready_file = bridge_ready_file(bdir, sess.child_pid)
+        sess.dispose()
+        assert !((try std.sys.Fs.exists(ready_file)).ok() ?? false)
+    }
+}
+
+
 

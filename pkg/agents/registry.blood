@@ -348,14 +348,22 @@ pub fn Registry.list_commands(mut r: Registry, h: prefaix.core.SessionHandle) ->
     fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
 }
 
-pub fn Registry.compact(mut r: Registry, h: prefaix.core.SessionHandle, focus: Option<str>) -> prefaix.core.CompactResult fails { prefaix.core.PrefaixError } {
+pub fn Registry.compact(mut r: Registry, h: prefaix.core.SessionHandle, focus: Option<str>) -> prefaix.core.CompactResult needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
     if r.fake_sessions.remove(h.id) is .Some(s) {
         let res = s.compact(focus)
         r.fake_sessions.insert(h.id, move s)
         return res
     }
-    if r.pi_handles.contains(h.id) {
-        fail prefaix.core.unsupported("pi", "compact")
+    match take_pi_slot(mut r, h.id) {
+        .Some(s) => {
+            let res = try s.compact(focus)
+            put_pi_slot(mut r, h.id, move s)
+            return match res {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+        }
+        .None => ()
     }
     fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
 }

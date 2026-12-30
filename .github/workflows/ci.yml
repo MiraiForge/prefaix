@@ -102,9 +102,9 @@ jobs:
           PREFAIX_LIVE_PROVIDER=openrouter PREFAIX_LIVE_MODEL=moonshotai/kimi-k2 ./scripts/live-guard.sh >/dev/null
 
   pi-smoke:
-    name: Pi no-model smoke
-    if: inputs.pi_smoke == true
+    name: Pi 1.0.4 no-model RPC & bridge smoke
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -112,23 +112,33 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "24"
-      - name: Install pi and Blood 0.0.26
+      - name: Install pi 1.0.4 and pinned Blood 0.0.26
         run: |
           npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.0.4
+          pi --version
           bash .agents/install.sh
           echo "${HOME}/.local/blood" >> "$GITHUB_PATH"
-      - name: Run no-model doctor probe
+      - name: Run real pi 1.0.4 no-model RPC & bridge smoke (zero model requests)
         run: |
-          ./build/prefaix doctor || true
-          ./build/prefaix --version
+          mkdir -p build
+          blood build --release prefaix.main -o build/prefaix
+          PREFAIX_PI_SMOKE=1 BLOOD_NO_VERDICT_CACHE=1 blood test 'prefaix.agents.pi no-model RPC and bridge smoke'
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir -m 0700 "$tmp/run"
+          HOME="$tmp" XDG_RUNTIME_DIR="$tmp/run" XDG_CONFIG_HOME="$tmp/cfg" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache" \
+            ./build/prefaix doctor >"$tmp/doctor.out" 2>&1 || true
+          cat "$tmp/doctor.out"
+          grep -q "pi RPC handshake, state, models, commands, idle abort, and shutdown passed without a model request." "$tmp/doctor.out"
 
   required:
     name: M3 required checks
     if: always()
-    needs: [check]
+    needs: [check, pi-smoke]
     runs-on: ubuntu-latest
     steps:
       - name: Require every validation matrix entry
         env:
           CHECK_RESULT: ${{ needs.check.result }}
-        run: test "$CHECK_RESULT" = success
+          PI_SMOKE_RESULT: ${{ needs.pi-smoke.result }}
+        run: test "$CHECK_RESULT" = success && test "$PI_SMOKE_RESULT" = success
