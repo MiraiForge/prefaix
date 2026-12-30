@@ -1,0 +1,176 @@
+namespace prefaix.core
+
+test "error codes map to exit codes and round-trip" {
+    assert exit_code_for(.Usage) == EXIT_USAGE
+    assert exit_code_for(.DaemonUnavailable) == EXIT_DAEMON_UNAVAILABLE
+    assert exit_code_for(.AgentUnavailable) == EXIT_AGENT_UNAVAILABLE
+    assert exit_code_for(.Aborted) == EXIT_ABORTED
+    assert exit_code_for(.AgentError) == EXIT_AGENT_ERROR
+    assert error_code_from_str("PROTOCOL_MISMATCH") == .Some(.ProtocolMismatch)
+    assert error_code_from_str("UNKNOWN_FUTURE") == .None
+    let e = PrefaixError.from_wire("NOT_A_CODE", "boom", .None)
+    assert e.code == .Internal
+}
+
+test "ulid monotonic generation and validators" {
+    let g = UlidGen.new()
+    let r: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let id1 = g.next(1_700_000_000_000, r)?
+    let id2 = g.next(1_700_000_000_000, r)?
+    let id3 = g.next(1_699_999_999_999, r)?
+    assert is_ulid(id1)
+    assert is_ulid(id2)
+    assert is_ulid(id3)
+    assert ulid_time(id1)? == 1_700_000_000_000
+    assert id1 != id2
+    assert id2 != id3
+
+    let cid = g.next_conversation_id(1_700_000_000_001, r)?
+    let tid = g.next_turn_id(1_700_000_000_002, r)?
+    assert is_conversation_id(cid)
+    assert is_turn_id(tid)
+    assert !is_conversation_id("c_invalid")
+    assert !is_turn_id(cid)
+
+    assert is_shell_id("1234-1700000000-abc9Z")
+    assert !is_shell_id("0-1700000000-abc")
+    assert !is_shell_id("../escape")
+}
+
+test "paths resolution and sun_path fallback" {
+    let env: Map<str, str> = Map.new()
+    let p = resolve_paths(env, "/home/alice", 1000, .Linux)?
+    assert p.config_file == "/home/alice/.config/prefaix/config.toml"
+    assert !p.runtime_fallback
+    assert p.socket == "/home/alice/.local/state/prefaix/run/daemon.sock"
+
+    let long_home = "/home/a_very_long_directory_name_that_pushes_the_unix_socket_path_past_the_sun_path_limit_on_macos_and_linux"
+    let p2 = resolve_paths(env, long_home, 42, .MacOs)?
+    assert p2.runtime_fallback
+    assert p2.runtime_dir == "/tmp/prefaix-42"
+    assert p2.socket == "/tmp/prefaix-42/daemon.sock"
+}
+
+test "protocol split_records and wire round-trip" {
+    let s = split_records("{\"a\":1}\r\n{\"b\":2}\npartial")
+    assert s.lines.len() == 2
+    assert s.lines[0] == "{\"a\":1}"
+    assert s.lines[1] == "{\"b\":2}"
+    assert s.rest == "partial"
+
+    let hello_line = encode_client_record(.Hello { v: PROTOCOL_VERSION, version: "0.1.0", pid: 42 })
+    let parsed_c = parse_client_record(hello_line.trim())
+    assert parsed_c == .Some(.Hello { v: 2, version: "0.1.0", pid: 42 })
+
+    let ev = AgentEvent.TextDelta { block: 0, text: "hello\nworld" }
+    let evt_line = encode_daemon_record(.Evt { turn_id: "t_01", seq: 7, event: ev })
+    let parsed_d = parse_daemon_record(evt_line.trim())
+    assert parsed_d == .Some(.Evt { turn_id: "t_01", seq: 7, event: .TextDelta { block: 0, text: "hello\nworld" } })
+
+    let sum = TurnSummary { turn_id: "t_01", status: .Stop, buffer: .Some("ls -la") }
+    let end_line = encode_daemon_record(.TurnEnd { turn_id: "t_01", summary: sum })
+    let parsed_end = parse_daemon_record(end_line.trim())
+    assert parsed_end == .Some(.TurnEnd { turn_id: "t_01", summary: TurnSummary { turn_id: "t_01", status: .Stop, buffer: .Some("ls -la") } })
+}
+
+test "proposal validation and commit quoting" {
+    assert validate_command_proposal("ls -la", "list files") is .Some(_)
+    assert validate_command_proposal("   ", "empty") is .None
+    assert validate_command_proposal("echo \x1b[31mhi", "ansi") is .None
+
+    let bash_cmd = commit_command("Fix 'quotes' here", .Bash)
+    assert bash_cmd == "git commit -m 'Fix '\\''quotes'\\'' here'"
+    assert commit_message(bash_cmd, .Bash) == .Some("Fix 'quotes' here")
+
+    let fish_cmd = commit_command("Fix \\ and 'q'", .Fish)
+    assert fish_cmd == "git commit -m 'Fix \\\\ and \\'q\\''"
+    assert commit_message(fish_cmd, .Fish) == .Some("Fix \\ and 'q'")
+
+    let a1 = parse_commit_args("--run fix bug")
+    assert a1.run && a1.hint == "fix bug"
+    let a2 = parse_commit_args("-- --run literal")
+    assert !a2.run && a2.hint == "--run literal"
+}
+
+test "config parsing, defaults, env overrides, and diagnostics" {
+    let toml_src = """
+[agent]
+backend = "fake"
+
+[pool]
+max_children = 3
+
+[personas.review]
+tools = ["read", "grep"]
+guideline = "Review carefully."
+"""
+    let env: Map<str, str> = Map.new()
+    env.insert("PREFAIX_UI_PICKER", "builtin")
+    let res = resolve_config(toml_src, env, "/home/alice")
+    assert res.diagnostics.is_empty()
+    assert res.config.agent.backend == .Fake
+    assert res.config.pool.max_children == 3
+    assert res.config.ui.picker == .Builtin
+    assert persona_spec(res.config, "review") is .Some(_)
+    assert persona_spec(res.config, "ask") is .Some(_)
+
+    let bad = resolve_config("[env]\npassthrough = \"allowlist\"\n", Map.new(), "/home/alice")
+    assert bad.diagnostics.len() == 1
+    assert bad.diagnostics[0].path == "env.allowlist"
+}
+
+test "split_record_bytes preserves multibyte UTF-8 split across reads" {
+    // "café\n" = [0x63, 0x61, 0x66, 0xC3, 0xA9, 0x0A]
+    let chunk1: Vec<u8> = [0x63, 0x61, 0x66, 0xC3]
+    let s1 = split_record_bytes(chunk1.view_of())
+    assert s1.lines.is_empty()
+    assert s1.rest.len() == 4
+
+    let buf = s1.rest
+    buf.push(0xA9)
+    buf.push(0x0A)
+    buf.push(0x6F)
+    buf.push(0x6B)
+    let s2 = split_record_bytes(buf.view_of())
+    assert s2.lines.len() == 1
+    assert s2.lines[0] == "café"
+    assert s2.rest.len() == 2
+}
+
+test "PREFAIX_ENV_DENY and PREFAIX_CONTEXT_EXTRA_REDACT_PATTERNS env overrides apply and validate strictly" {
+    let env: Map<str, str> = Map.new()
+    env.insert("PREFAIX_ENV_DENY", "[\"AWS_SECRET_ACCESS_KEY\", \"GITHUB_TOKEN\"]")
+    env.insert("PREFAIX_CONTEXT_EXTRA_REDACT_PATTERNS", "[\"internal-[A-Za-z0-9]+\"]")
+    let res = resolve_config("", env, "/home/alice")
+    assert res.diagnostics.is_empty()
+    assert res.config.env.deny.len() == 2
+    assert res.config.env.deny[0] == "AWS_SECRET_ACCESS_KEY"
+    assert res.config.context.extra_redact_patterns.len() == 1
+    assert res.config.context.extra_redact_patterns[0] == "internal-[A-Za-z0-9]+"
+
+    // Unsupported lookahead pattern in context.extra_redact_patterns must be rejected at config check time.
+    let bad_env: Map<str, str> = Map.new()
+    bad_env.insert("PREFAIX_CONTEXT_EXTRA_REDACT_PATTERNS", "[\"internal-[A-Za-z0-9]+(?=;)\"]")
+    let bad_res = resolve_config("", bad_env, "/home/alice")
+    assert bad_res.diagnostics.len() == 1
+    assert bad_res.diagnostics[0].path == "context.extra_redact_patterns"
+
+    let bad_toml = resolve_config("[context]\nextra_redact_patterns = [\"tok-[0-9]+(?=;)\"]\n", Map.new(), "/home/alice")
+    assert bad_toml.diagnostics.len() == 1
+    assert bad_toml.diagnostics[0].path == "context.extra_redact_patterns"
+
+    // Blank env overrides clear TOML-configured lists cleanly.
+    let clear_env: Map<str, str> = Map.new()
+    clear_env.insert("PREFAIX_ENV_DENY", "")
+    clear_env.insert("PREFAIX_CONTEXT_EXTRA_REDACT_PATTERNS", "  ")
+    let cleared = resolve_config(
+        "[env]\ndeny = [\"SECRET\"]\n[context]\nextra_redact_patterns = [\"tok-[0-9]+\"]\n",
+        clear_env,
+        "/home/alice",
+    )
+    assert cleared.diagnostics.is_empty()
+    assert cleared.config.env.deny.is_empty()
+    assert cleared.config.context.extra_redact_patterns.is_empty()
+}
+
+

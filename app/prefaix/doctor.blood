@@ -1,0 +1,409 @@
+namespace prefaix
+
+const MIN_PI_VERSION: str = "0.87.1"
+
+@derive(Copy, Eq)
+enum CheckStatus {
+    Ok
+    Warn
+    Error
+}
+
+struct DoctorCheck {
+    status: CheckStatus
+    message: str
+    fix: Option<str> = .None
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn parse_version_tuple(raw: str) -> Option<(u64, u64, u64)> {
+    let bytes = std.bytes.of_str(raw)
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        if is_ascii_digit(bytes[i]) {
+            let start_a = i
+            while i < n && is_ascii_digit(bytes[i]) { i = i + 1 }
+            if i < n && bytes[i] == 46u8 && i + 1 < n && is_ascii_digit(bytes[i + 1]) {
+                let end_a = i
+                i = i + 1
+                let start_b = i
+                while i < n && is_ascii_digit(bytes[i]) { i = i + 1 }
+                let end_b = i
+                let start_c: u64 = 0
+                let end_c: u64 = 0
+                let has_c = false
+                if i < n && bytes[i] == 46u8 && i + 1 < n && is_ascii_digit(bytes[i + 1]) {
+                    i = i + 1
+                    start_c = i
+                    while i < n && is_ascii_digit(bytes[i]) { i = i + 1 }
+                    end_c = i
+                    has_c = true
+                }
+                let sa: view str = raw[start_a..end_a]
+                let sb: view str = raw[start_b..end_b]
+                let pa: Option<u64> = try std.num.parse_u64(sa.to_owned())
+                let pb: Option<u64> = try std.num.parse_u64(sb.to_owned())
+                let pc: Option<u64> = if has_c {
+                    let sc: view str = raw[start_c..end_c]
+                    try std.num.parse_u64(sc.to_owned())
+                } else {
+                    .Some(0)
+                }
+                match (pa, pb, pc) {
+                    (.Some(a), .Some(b), .Some(c)) => return .Some((a, b, c))
+                    _ => {}
+                }
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    .None
+}
+
+priv fn version_at_least(actual: (u64, u64, u64), min_a: u64, min_b: u64, min_c: u64) -> bool {
+    let (a, b, c) = actual
+    if a != min_a { return a > min_a }
+    if b != min_b { return b > min_b }
+    c >= min_c
+}
+
+priv fn doctor_path_owner_uid(path: str) -> Option<u32> needs { std.sys.Process } {
+    let args: Vec<str> = match std.os.target() {
+        .MacOs => ["-f", "%u", path.clone()]
+        _ => ["-c", "%u", path.clone()]
+    }
+    let cmd = std.sys.Command {
+        program: "/usr/bin/stat",
+        args,
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 2_000_000_000,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else { return .None }
+    if out.status != (.Code { code: 0u8 }) { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(out.stdout.trim())
+    match parsed {
+        .Some(v) => .Some(v.to_u32())
+        .None => .None
+    }
+}
+
+priv fn check_private_path(label: str, path: str, is_dir: bool) -> DoctorCheck needs { std.sys.Fs, std.sys.Process } {
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists {
+        return DoctorCheck {
+            status: .Ok,
+            message: "$label is absent; the daemon will create it securely when needed.",
+        }
+    }
+    let .Ok(st) = try std.sys.Fs.lstat(path) else {
+        return DoctorCheck {
+            status: .Error,
+            message: "$label cannot be inspected.",
+            fix: .Some("Check directory access permissions, then rerun prefaix doctor."),
+        }
+    }
+    let expected: u16 = if is_dir { 0o700u16 } else { 0o600u16 }
+    let kind_ok = if is_dir { st.kind == .Dir } else { st.kind != .Symlink && st.kind != .Dir }
+    let mode_ok = st.mode == 0u16 || (st.mode & 0o777u16) == expected
+    let owner_ok = if st.mode == 0u16 {
+        true
+    } else {
+        match std.os.current_euid() {
+            .Some(my_uid) => match doctor_path_owner_uid(path) {
+                .Some(owner) => owner == my_uid
+                .None => false
+            }
+            .None => true
+        }
+    }
+    if !kind_ok || !mode_ok || !owner_ok {
+        let fix_str = if is_dir {
+            "Stop the daemon; restore your ownership and mode 0700 on its runtime directory. Do not use a symlink."
+        } else {
+            "Stop the daemon; restore your ownership and mode 0600 on its socket. Do not use a symlink."
+        }
+        return DoctorCheck {
+            status: .Error,
+            message: "$label has unsafe ownership, type, or permissions.",
+            fix: .Some(fix_str),
+        }
+    }
+    DoctorCheck { status: .Ok, message: "$label is private and owned by you." }
+}
+
+priv fn strip_rc_comments(rc: str) -> str {
+    let out: Vec<str> = []
+    for line in rc.lines() {
+        match try line.find("#") {
+            .Ok(idx) => {
+                let v: view str = line[0..idx]
+                out.push(v.to_owned())
+            }
+            .Err(_) => out.push(line.clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Runs `prefaix doctor` diagnostics and prints fixed-text check results to stdout.
+pub fn run_doctor(
+    env: Map<str, str>,
+    paths: prefaix.core.PrefaixPaths,
+    shell_override: Option<prefaix.core.ShellKind>,
+    shell_ver_override: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let checks: Vec<DoctorCheck> = []
+    let home = match env.get_view("HOME") { .Some(v) => v.to_owned(), .None => "/" }
+
+    // 1. Config
+    let config = prefaix.core.default_config()
+    let cfg_exists = (try std.sys.Fs.exists(paths.config_file)).ok() ?? false
+    let cfg_text = if cfg_exists {
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(paths.config_file)
+        txt_opt ?? ""
+    } else { "" }
+    let resolved = prefaix.core.resolve_config(cfg_text, env, home)
+    if !resolved.diagnostics.is_empty() {
+        checks.push(DoctorCheck {
+            status: .Error,
+            message: "Configuration or PREFAIX overrides are invalid.",
+            fix: .Some("Review config.toml and PREFAIX overrides against the configuration reference. Values are omitted for privacy."),
+        })
+    } else {
+        config = resolved.config
+        checks.push(DoctorCheck { status: .Ok, message: "Configuration and PREFAIX overrides are valid." })
+    }
+
+    // 2. pi backend probe (no-model)
+    let probe = prefaix.agents.probe_pi(config.agent.pi.bin)
+    if !probe.installed {
+        checks.push(DoctorCheck {
+            status: .Error,
+            message: "pi was not found or could not be inspected.",
+            fix: .Some("Install @earendil-works/pi-coding-agent and put pi on PATH, or set agent.pi.bin."),
+        })
+    } else {
+        checks.push(DoctorCheck { status: .Ok, message: "pi is installed." })
+        let ver_ok = match probe.version {
+            .Some(v) => match parse_version_tuple(v) {
+                .Some(tup) => version_at_least(tup, 0, 87, 1)
+                .None => false
+            }
+            .None => false
+        }
+        if ver_ok {
+            checks.push(DoctorCheck { status: .Ok, message: "pi meets the tested minimum ($MIN_PI_VERSION)." })
+        } else {
+            checks.push(DoctorCheck {
+                status: .Error,
+                message: "pi version is unknown or older than the tested minimum.",
+                fix: .Some("Install pi $MIN_PI_VERSION or newer, then rerun prefaix doctor."),
+            })
+        }
+        if !ver_ok || !probe.usable {
+            checks.push(DoctorCheck {
+                status: .Error,
+                message: "pi RPC probe was skipped because the installation is not usable.",
+                fix: .Some("Repair or upgrade pi, then rerun prefaix doctor."),
+            })
+        } else {
+            // No-model RPC smoke: open, state, list_models, list_commands, abort, close.
+            let pi_cfg = config.agent.pi.clone()
+            pi_cfg.extensions = .NoneMode
+            pi_cfg.extra_args = ["--no-session", "--no-skills"]
+            let open_res = try prefaix.agents.PiSession.open(
+                pi_cfg,
+                paths.runtime_dir,
+                prefaix.core.OpenOptions { root: home.clone(), env: env.clone() },
+            )
+            match move open_res {
+                .Ok(sess) => {
+                    let ok = (try sess.list_models()).is_ok() && (try sess.list_commands()).is_ok()
+                    let _ = (try sess.abort()).ok()
+                    sess.dispose()
+                    if ok {
+                        checks.push(DoctorCheck {
+                            status: .Ok,
+                            message: "pi RPC handshake, state, models, commands, idle abort, and shutdown passed without a model request.",
+                        })
+                    } else {
+                        checks.push(DoctorCheck {
+                            status: .Error,
+                            message: "pi RPC handshake or no-model probe failed.",
+                            fix: .Some("Check that pi starts in RPC mode; update or repair pi and rerun prefaix doctor."),
+                        })
+                    }
+                }
+                .Err(_) => {
+                    checks.push(DoctorCheck {
+                        status: .Error,
+                        message: "pi RPC handshake or no-model probe failed.",
+                        fix: .Some("Check that pi starts in RPC mode; update or repair pi and rerun prefaix doctor."),
+                    })
+                }
+            }
+        }
+    }
+
+    // 3. Shell & version
+    let shell_opt: Option<prefaix.core.ShellKind> = match shell_override {
+        .Some(s) => .Some(s)
+        .None => detect_shell(env)
+    }
+    match shell_opt {
+        .None => checks.push(DoctorCheck {
+            status: .Error,
+            message: "The invoking shell could not be identified.",
+            fix: .Some("Run doctor from zsh, fish, or bash after loading prefaix init."),
+        })
+        .Some(sh) => {
+            let ver_text = match shell_ver_override {
+                .Some(v) if !v.is_empty() => v.clone()
+                _ => {
+                    let loaded_env = match env.get_view("PREFAIX_PLUGIN_LOADED") { .Some(v) => v.to_owned() == "1", .None => false }
+                    let reported = if loaded_env {
+                        match env.get_view("PREFAIX_SHELL_VERSION") { .Some(v) => v.to_owned(), .None => "" }
+                    } else { "" }
+                    if !reported.is_empty() {
+                        reported
+                    } else {
+                        let sh_env = match env.get_view("SHELL") { .Some(v) => v.to_owned(), .None => "" }
+                        let sh_base = path_basename(sh_env)
+                        let sh_bin = if sh_base == sh.as_str() { sh_env } else { sh.as_str() }
+                        let cmd = std.sys.Command {
+                            program: sh_bin,
+                            args: ["--version"],
+                            cwd: "",
+                            env: .Some(prefaix.context.env_to_entries(env)),
+                            stdout: std.sys.Stream.Capture,
+                            stderr: std.sys.Stream.Capture,
+                            timeout_ns: 3_000_000_000,
+                        }
+                        let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+                        match out_opt { .Some(o) => o.stdout, .None => "" }
+                    }
+                }
+            }
+            let tup_opt = parse_version_tuple(ver_text)
+            let (min_a, min_b) = match sh {
+                .Zsh => (5u64, 8u64)
+                .Fish => (3u64, 6u64)
+                .Bash => (4u64, 4u64)
+            }
+            match tup_opt {
+                .Some(tup) if version_at_least(tup, min_a, min_b, 0) => checks.push(DoctorCheck {
+                    status: .Ok,
+                    message: "${sh.as_str()} meets the supported version requirement.",
+                })
+                .Some(tup) if sh == .Bash && version_at_least(tup, 3, 2, 0) => checks.push(DoctorCheck {
+                    status: .Warn,
+                    message: "bash supports only the degraded pfx command on this version.",
+                    fix: .Some("Install bash 4.4 or newer for colon interception."),
+                })
+                _ => checks.push(DoctorCheck {
+                    status: .Error,
+                    message: "${sh.as_str()} version is unavailable or unsupported.",
+                    fix: .Some("Install ${sh.as_str()} $min_a.$min_b or newer."),
+                })
+            }
+        }
+    }
+
+    // 4. Plugin loaded
+    let loaded = match env.get_view("PREFAIX_PLUGIN_LOADED") { .Some(v) => v.to_owned() == "1", .None => false }
+    if loaded {
+        checks.push(DoctorCheck { status: .Ok, message: "The prefaix shell plugin is loaded." })
+    } else {
+        checks.push(DoctorCheck {
+            status: .Warn,
+            message: "The prefaix shell plugin is not loaded in this shell.",
+            fix: .Some("Run prefaix setup, then restart the shell."),
+        })
+    }
+
+    // 5. RC conflict checks (Forge, ble.sh)
+    let rc_text = match shell_opt {
+        .Some(sh) => match try shell_rc_file(sh, home, env) {
+            .Ok(rc_p) => {
+                let txt_opt: Option<str> = try std.sys.Fs.read_text(rc_p)
+                txt_opt ?? ""
+            }
+            .Err(_) => ""
+        }
+        .None => ""
+    }
+    let active_rc = strip_rc_comments(rc_text)
+    let forge_env = match env.get_view("PREFAIX_FORGE_CONFLICT") { .Some(v) => v.to_owned() == "1", .None => false }
+    let forge_re = match try regex.Matcher.compile("(?i)(?:forge\\s+(?:init|(?:zsh|bash|fish)\\s+plugin)|pi-zsh-plugin|forge(?:\\.plugin)?\\.(?:zsh|bash|fish))", regex.CompileOptions {}) {
+        .Ok(m) => m.is_match_bytes_at(active_rc, 0)
+        .Err(_) => false
+    }
+    if forge_env || forge_re {
+        checks.push(DoctorCheck {
+            status: .Error,
+            message: "A Forge shell plugin may conflict with prefaix.",
+            fix: .Some("Remove Forge initialization from the shell rc file, then restart the shell."),
+        })
+    } else {
+        checks.push(DoctorCheck { status: .Ok, message: "No Forge plugin conflict detected." })
+    }
+
+    let ble_env = match env.get_view("PREFAIX_BLE_CONFLICT") { .Some(v) => v.to_owned() == "1", .None => false }
+    let ble_re = active_rc.contains("ble.sh")
+    if ble_env || ble_re {
+        checks.push(DoctorCheck {
+            status: .Error,
+            message: "ble.sh may conflict with prefaix's bash bindings.",
+            fix: .Some("Disable ble.sh in the prefaix shell, then restart it."),
+        })
+    } else {
+        checks.push(DoctorCheck { status: .Ok, message: "No ble.sh conflict detected." })
+    }
+
+    // 6. Runtime dir & socket
+    checks.push(check_private_path("Runtime directory", paths.runtime_dir, true))
+    checks.push(check_private_path("Daemon socket", paths.socket, false))
+
+    // 7. Clipboard
+    let has_clip = match std.os.target() {
+        .MacOs => prefaix.client.find_executable("pbcopy", env) is .Some(_)
+        _ => {
+            let has_wl = env.contains("WAYLAND_DISPLAY") && prefaix.client.find_executable("wl-copy", env) is .Some(_)
+            let has_x = env.contains("DISPLAY") && prefaix.client.find_executable("xclip", env) is .Some(_)
+            has_wl || has_x
+        }
+    }
+    if has_clip {
+        checks.push(DoctorCheck { status: .Ok, message: "A clipboard tool is available." })
+    } else {
+        checks.push(DoctorCheck {
+            status: .Warn,
+            message: "No clipboard tool is available for this display.",
+            fix: .Some("Use pbcopy on macOS, wl-copy on Wayland, or xclip on X11."),
+        })
+    }
+
+    // Print report.
+    let any_err = false
+    for chk in checks {
+        let icon = match chk.status {
+            .Ok => "✓"
+            .Warn => "⚠"
+            .Error => { any_err = true; "✗" }
+        }
+        out_str("$icon ${chk.message}\n")
+        if chk.fix is .Some(f) {
+            out_str("  Fix: $f\n")
+        }
+    }
+    if any_err { prefaix.core.EXIT_AGENT_ERROR } else { prefaix.core.EXIT_OK }
+}

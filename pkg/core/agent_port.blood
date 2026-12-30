@@ -1,0 +1,350 @@
+namespace prefaix.core
+
+@derive(Copy, Eq, Show)
+pub enum ShellKind {
+    Zsh
+    Fish
+    Bash
+}
+
+pub fn ShellKind.as_str(k: ShellKind) -> str {
+    match k {
+        .Zsh => "zsh"
+        .Fish => "fish"
+        .Bash => "bash"
+    }
+}
+
+pub fn shell_kind_from_str(s: str) -> Option<ShellKind> {
+    match s {
+        "zsh" => .Some(.Zsh)
+        "fish" => .Some(.Fish)
+        "bash" => .Some(.Bash)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct ShellInfo {
+    pub kind: ShellKind
+    pub version: str
+    pub shell_id: str
+    pub pid: u64
+}
+
+@derive(Eq, Show)
+pub struct RecentCommand {
+    pub cmd: str
+    pub exit: Option<i64> = .None
+    pub at: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct TerminalInfo {
+    pub cols: u64 = 80
+    pub rows: u64 = 24
+    pub colors: u64 = 0
+    pub program: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ShellContext {
+    pub shell: ShellInfo
+    pub cwd: str
+    pub recent: Vec<RecentCommand> = []
+    pub os: str = ""
+    pub term: TerminalInfo = TerminalInfo {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct Capabilities {
+    pub steer: bool = false
+    pub follow_up: bool = false
+    pub abort: bool = true
+    pub models: bool = false
+    pub thinking_levels: bool = false
+    pub compact: bool = false
+    pub slash_commands: bool = false
+    pub skills: bool = false
+    pub ui_dialogs: bool = false
+    pub context_sections: bool = false
+    pub personas_without_respawn: bool = false
+    pub command_proposals: bool = false
+    pub handoff_tui: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ProbeResult {
+    pub installed: bool
+    pub usable: bool
+    pub version: Option<str> = .None
+    pub problem: Option<str> = .None
+    pub hint: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct NativeRef {
+    pub session_file: Option<str> = .None
+    pub session_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ModelRef {
+    pub provider: str
+    pub id: str
+}
+
+@derive(Eq, Show)
+pub struct ModelInfo {
+    pub provider: str
+    pub id: str
+    pub name: Option<str> = .None
+    pub context_window: Option<u64> = .None
+    pub reasoning: Option<bool> = .None
+}
+
+@derive(Eq, Show)
+pub struct PersonaSpec {
+    pub name: str
+    pub tools: Option<Vec<str>> = .None
+    pub guideline: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct OpenOptions {
+    pub root: str
+    pub env: Map<str, str>
+    pub resume: Option<NativeRef> = .None
+    pub title: Option<str> = .None
+    pub model: Option<ModelRef> = .None
+    pub thinking: Option<str> = .None
+    pub persona: Option<PersonaSpec> = .None
+}
+
+@derive(Eq, Show)
+pub struct PromptInput {
+    pub text: str
+    pub context: ShellContext
+    pub persona: Option<PersonaSpec> = .None
+    pub command_proposal: bool = false
+    pub commit_style: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum UiResponse {
+    Value { value: str }
+    Confirmed { confirmed: bool }
+    Cancelled
+}
+
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cost_usd: Option<f64> = .None
+}
+
+@derive(Eq, Show)
+pub struct AgentState {
+    pub model: Option<ModelRef> = .None
+    pub thinking: Option<str> = .None
+    pub busy: bool = false
+    pub usage: Option<Usage> = .None
+    pub context_pct: Option<f64> = .None
+    pub name: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum AgentCommandKind {
+    Skill
+    Template
+    Extension
+}
+
+pub fn AgentCommandKind.as_str(k: AgentCommandKind) -> str {
+    match k {
+        .Skill => "skill"
+        .Template => "template"
+        .Extension => "extension"
+    }
+}
+
+pub fn agent_command_kind_from_str(s: str) -> Option<AgentCommandKind> {
+    match s {
+        "skill" => .Some(.Skill)
+        "template" => .Some(.Template)
+        "extension" => .Some(.Extension)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct AgentCommand {
+    pub name: str
+    pub kind: AgentCommandKind
+    pub description: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct CompactResult {
+    pub summary: Option<str> = .None
+    pub tokens_before: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum UiRequestKind {
+    Select
+    Confirm
+    Input
+    Editor
+}
+
+pub fn UiRequestKind.as_str(k: UiRequestKind) -> str {
+    match k {
+        .Select => "select"
+        .Confirm => "confirm"
+        .Input => "input"
+        .Editor => "editor"
+    }
+}
+
+pub fn ui_request_kind_from_str(s: str) -> Option<UiRequestKind> {
+    match s {
+        "select" => .Some(.Select)
+        "confirm" => .Some(.Confirm)
+        "input" => .Some(.Input)
+        "editor" => .Some(.Editor)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NoticeLevel {
+    Info
+    Warn
+    Error
+}
+
+pub fn NoticeLevel.as_str(l: NoticeLevel) -> str {
+    match l {
+        .Info => "info"
+        .Warn => "warn"
+        .Error => "error"
+    }
+}
+
+pub fn notice_level_from_str(s: str) -> Option<NoticeLevel> {
+    match s {
+        "info" => .Some(.Info)
+        "warn" => .Some(.Warn)
+        "error" => .Some(.Error)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StopReason {
+    Stop
+    Aborted
+    Error
+    Length
+}
+
+pub fn StopReason.as_str(r: StopReason) -> str {
+    match r {
+        .Stop => "stop"
+        .Aborted => "aborted"
+        .Error => "error"
+        .Length => "length"
+    }
+}
+
+pub fn stop_reason_from_str(s: str) -> Option<StopReason> {
+    match s {
+        "stop" => .Some(.Stop)
+        "aborted" => .Some(.Aborted)
+        "error" => .Some(.Error)
+        "length" => .Some(.Length)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompactionPhase {
+    Start
+    End
+}
+
+pub fn CompactionPhase.as_str(p: CompactionPhase) -> str {
+    match p {
+        .Start => "start"
+        .End => "end"
+    }
+}
+
+pub fn compaction_phase_from_str(s: str) -> Option<CompactionPhase> {
+    match s {
+        "start" => .Some(.Start)
+        "end" => .Some(.End)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub enum AgentEvent {
+    TurnStart
+    TextDelta { block: u64, text: str }
+    TextEnd { block: u64 }
+    ThinkingDelta { text: str }
+    ToolStart { id: str, name: str, summary: str }
+    ToolUpdate { id: str, preview: Option<str> = .None }
+    ToolEnd { id: str, ok: bool, summary: Option<str> = .None, ms: Option<u64> = .None }
+    UiRequest {
+        id: str
+        kind: UiRequestKind
+        title: str
+        message: Option<str> = .None
+        options: Option<Vec<str>> = .None
+        prefill: Option<str> = .None
+        timeout_ms: Option<u64> = .None
+    }
+    SetBuffer { text: str }
+    Notice { level: NoticeLevel, text: str, source: Option<str> = .None }
+    Status { key: str, text: Option<str> = .None }
+    Retry { attempt: u64, max: u64, delay_ms: u64, reason: str }
+    Compaction { phase: CompactionPhase, reason: str, ok: Option<bool> = .None }
+    Usage { input: u64, output: u64, cost_usd: Option<f64> = .None, context_pct: Option<f64> = .None }
+    Settled { stop_reason: StopReason, error: Option<str> = .None }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SessionHandle {
+    pub id: u64
+}
+
+/// Backend-independent agent service boundary. Concrete adapters in `pkg/agents`
+/// implement layers for this service; `pkg/daemon`, `pkg/client`, and `pkg/shells`
+/// depend only on `pkg/core`.
+pub service AgentDriver {
+    fn backend_id() -> str
+    fn capabilities() -> Capabilities
+    fn probe() -> ProbeResult
+    fn open(options: OpenOptions) -> SessionHandle fails { PrefaixError }
+    fn is_alive(h: SessionHandle) -> bool
+    fn native_ref(h: SessionHandle) -> NativeRef
+    fn start_prompt(h: SessionHandle, input: PromptInput) fails { PrefaixError }
+    fn poll_events(h: SessionHandle, timeout_ms: u64) -> Vec<AgentEvent> fails { PrefaixError }
+    fn abort(h: SessionHandle) fails { PrefaixError }
+    fn respond_ui(h: SessionHandle, request_id: str, response: UiResponse)
+    fn state(h: SessionHandle) -> AgentState fails { PrefaixError }
+    fn list_models(h: SessionHandle) -> Vec<ModelInfo> fails { PrefaixError }
+    fn set_model(h: SessionHandle, model: ModelRef) fails { PrefaixError }
+    fn list_thinking_levels(h: SessionHandle) -> Vec<str> fails { PrefaixError }
+    fn set_thinking(h: SessionHandle, level: str) fails { PrefaixError }
+    fn list_commands(h: SessionHandle) -> Vec<AgentCommand> fails { PrefaixError }
+    fn compact(h: SessionHandle, focus: Option<str>) -> CompactResult fails { PrefaixError }
+    fn last_assistant_text(h: SessionHandle) -> Option<str> fails { PrefaixError }
+    fn set_persona(h: SessionHandle, persona: Option<PersonaSpec>) fails { PrefaixError }
+    fn rename(h: SessionHandle, title: str) fails { PrefaixError }
+    fn close(h: SessionHandle)
+}

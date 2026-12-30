@@ -1,0 +1,398 @@
+namespace prefaix.client
+
+const ESC_DIM: str = "\x1b[2m"
+const ESC_BOLD: str = "\x1b[1m"
+const ESC_RED: str = "\x1b[31m"
+const ESC_GREEN: str = "\x1b[32m"
+const ESC_CYAN: str = "\x1b[36m"
+const ESC_GREY: str = "\x1b[90m"
+const ESC_RESET: str = "\x1b[0m"
+const ESC_CLEAR_LINE: str = "\r\x1b[2K"
+
+@derive(Copy, Eq, Show)
+pub struct TermCaps {
+    pub is_tty: bool
+    pub color: bool
+    pub in_place: bool
+    pub width: u64
+    pub rows: u64
+}
+
+pub fn detect_caps(env: Map<str, str>, is_tty: bool, cols: u64, rows: u64) -> TermCaps {
+    let term = match env.get_view("TERM") { .Some(v) => v.to_owned(), .None => "" }
+    let no_color = env.contains("NO_COLOR")
+    let dumb = term == "dumb"
+    let color = is_tty && !no_color && !dumb
+    let in_place = is_tty && !dumb
+    let w = if cols < 20 { 80 } else { cols }
+    let r = if rows < 5 { 24 } else { rows }
+    TermCaps { is_tty, color, in_place, width: w, rows: r }
+}
+
+pub fn paint(caps: TermCaps, code: str, text: str) -> str {
+    if !caps.color || text.is_empty() { return text.clone() }
+    "$code$text$ESC_RESET"
+}
+
+pub fn render_notice(level: prefaix.core.NoticeLevel, text: str, caps: TermCaps) -> str {
+    let code = match level {
+        .Error => ESC_RED
+        .Warn => ESC_GREY
+        .Info => ESC_DIM
+    }
+    paint(caps, code, text)
+}
+
+pub fn format_ms(ms: Option<u64>) -> str {
+    let .Some(v) = ms else { return "" }
+    if v < 1000 {
+        "${v}ms"
+    } else {
+        let tenths = (v + 50) / 100
+        let secs = tenths / 10
+        let frac = tenths % 10
+        "$secs.${frac}s"
+    }
+}
+
+pub fn format_f64_1(val: f64) -> str {
+    let tenths: u64 = if val <= 0.0 { 0 } else { (val * 10.0 + 0.5).to_u64() }
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac"
+}
+
+pub fn format_f64_3(val: f64) -> str {
+    let millis: u64 = if val <= 0.0 { 0 } else { (val * 1000.0 + 0.5).to_u64() }
+    let whole = millis / 1000
+    let rem = millis % 1000
+    let pad = if rem < 10 { "00$rem" } else if rem < 100 { "0$rem" } else { "$rem" }
+    "$whole.$pad"
+}
+
+priv struct ToolLine {
+    id: str
+    name: str
+    summary: str
+    started_at_ms: u64
+    done: bool
+    ok: bool
+    ms: Option<u64>
+    drawn: bool
+}
+
+pub struct Renderer {
+    pub caps: TermCaps
+    pub footer_fields: Vec<str>
+    pub started_at_ms: u64
+    pub raw_mode: bool
+    pub tools_run: u64
+    pub model: Option<str>
+    pub cost_usd: Option<f64>
+    pub context_pct: Option<f64>
+    pub last_text: str
+    pub buffer: str
+    pub mid_line: bool
+    pub finished: bool
+    pub stdout_buf: str
+    pub stderr_buf: str
+    pub capture_only: bool
+    tools: Vec<ToolLine>
+}
+
+pub fn Renderer.new(caps: TermCaps, footer_fields: Vec<str>, started_at_ms: u64, capture_only: bool) -> Renderer {
+    Renderer {
+        caps,
+        footer_fields: footer_fields.clone(),
+        started_at_ms,
+        raw_mode: false,
+        tools_run: 0,
+        model: .None,
+        cost_usd: .None,
+        context_pct: .None,
+        last_text: "",
+        buffer: "",
+        mid_line: false,
+        finished: false,
+        stdout_buf: "",
+        stderr_buf: "",
+        capture_only,
+        tools: [],
+    }
+}
+
+priv fn write_out(mut r: Renderer, text: str) needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    let formatted = crlf_if_raw(text, r.raw_mode)
+    if r.capture_only {
+        r.stdout_buf = "${r.stdout_buf}$formatted"
+    } else {
+        let _ = (try std.sys.Stdio.write_out_no_sigpipe(formatted)).ok()
+    }
+}
+
+priv fn write_err(mut r: Renderer, text: str) needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    let formatted = crlf_if_raw(text, r.raw_mode)
+    if r.capture_only {
+        r.stderr_buf = "${r.stderr_buf}$formatted"
+    } else {
+        let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(formatted)).ok()
+    }
+}
+
+/// Strips ANSI escape sequences (CSI, OSC, DCS/APC/PM/SOS, bare ESC) and unsafe C0/C1
+/// control characters from untrusted model/agent text while preserving `\n`, `\t`,
+/// printable ASCII, and valid UTF-8 characters.
+pub fn sanitize_terminal_text(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 27u8 {
+            // ESC: strip complete CSI (`ESC [ ... 0x40..0x7E`), OSC (`ESC ] ... BEL/ST`),
+            // or 2-byte escape sequence, and never pass raw ESC through.
+            if i + 1 < n && text.byte(i + 1) == 91u8 {
+                i += 2
+                while i < n {
+                    let c = text.byte(i)
+                    i += 1
+                    if c >= 64u8 && c <= 126u8 { break }
+                }
+            } else if i + 1 < n && (text.byte(i + 1) == 93u8 || text.byte(i + 1) == 80u8 || text.byte(i + 1) == 95u8 || text.byte(i + 1) == 94u8 || text.byte(i + 1) == 88u8) {
+                i += 2
+                while i < n {
+                    let c = text.byte(i)
+                    if c == 7u8 {
+                        i += 1
+                        break
+                    }
+                    if c == 27u8 && i + 1 < n && text.byte(i + 1) == 92u8 {
+                        i += 2
+                        break
+                    }
+                    i += 1
+                }
+            } else if i + 1 < n && text.byte(i + 1) >= 64u8 && text.byte(i + 1) <= 126u8 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if (b <= 8u8) || (b >= 11u8 && b <= 31u8) || b == 127u8 {
+            // Drop unsafe C0/DEL control bytes (preserving \t=9 and \n=10).
+            i += 1
+        } else if b == 0xC2u8 && i + 1 < n {
+            let b2 = text.byte(i + 1)
+            if b2 >= 0x80u8 && b2 <= 0x9Fu8 {
+                // Drop 8-bit C1 control characters (U+0080..U+009F, incl. 0x9B CSI / 0x9D OSC).
+                i += 2
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Renderer.line(mut r: Renderer, text: str) needs { std.sys.Stdio } {
+    write_out(mut r, "$text\n")
+}
+
+pub fn Renderer.notice(mut r: Renderer, text: str, level: prefaix.core.NoticeLevel) needs { std.sys.Stdio } {
+    if r.mid_line {
+        write_out(mut r, "\n")
+        r.mid_line = false
+    }
+    let clean = sanitize_terminal_text(text)
+    let rendered = render_notice(level, clean, r.caps)
+    write_err(mut r, "$rendered\n")
+}
+
+pub fn Renderer.take_buffer(mut r: Renderer) -> str {
+    let out = r.buffer.clone()
+    r.buffer = ""
+    out
+}
+
+priv fn render_tool_line(caps: TermCaps, t: ToolLine) -> str {
+    let status = if t.ok {
+        paint(caps, ESC_GREEN, "✓ ${format_ms(t.ms)}")
+    } else {
+        paint(caps, ESC_RED, "✗ ${format_ms(t.ms)}")
+    }
+    let left = "⏺ ${sanitize_terminal_text(t.name)}  ${sanitize_terminal_text(t.summary)}"
+    let status_plain_len = 2 + format_ms(t.ms).len()
+    let gap: u64 = if caps.width > left.len() + status_plain_len {
+        caps.width - left.len() - status_plain_len
+    } else {
+        1
+    }
+    let spaces = std.bytes.Bytes.with_capacity(gap)
+    for _ in 0..gap { spaces.push_byte(' ') }
+    let sp = spaces.to_str() ?? " "
+    "$left$sp$status"
+}
+
+priv fn flush_finished_tools(mut r: Renderer) needs { std.sys.Stdio } {
+    for i in 0..r.tools.len() {
+        if r.tools[i].done && !r.tools[i].drawn {
+            let line = render_tool_line(r.caps, r.tools[i])
+            r.tools[i].drawn = true
+            if r.caps.in_place && !r.mid_line {
+                write_err(mut r, ESC_CLEAR_LINE)
+            }
+            write_err(mut r, "$line\n")
+        }
+    }
+}
+
+priv fn print_footer(mut r: Renderer, stop_reason: prefaix.core.StopReason, now_ms: u64) needs { std.sys.Stdio } {
+    let elapsed_ms = if now_ms >= r.started_at_ms { now_ms - r.started_at_ms } else { 0 }
+    let secs = format_f64_1(elapsed_ms.to_f64() / 1000.0)
+    let time_str = if stop_reason == .Stop { "${secs}s" } else { "${secs}s (${stop_reason.as_str()})" }
+
+    let parts: Vec<str> = []
+    for f in r.footer_fields {
+        match f {
+            "time" => parts.push(time_str.clone())
+            "tools" => parts.push("${r.tools_run} tools")
+            "cost" => {
+                if r.cost_usd is .Some(c) {
+                    let cs = format_f64_3(c)
+                    parts.push("$$$cs")
+                }
+            }
+            "context" => {
+                if r.context_pct is .Some(p) {
+                    let pct: u64 = if p <= 0.0 { 0 } else { (p + 0.5).to_u64() }
+                    parts.push("ctx ${pct}%")
+                }
+            }
+            "model" => {
+                if r.model is .Some(m) { parts.push(m.clone()) }
+            }
+            _ => ()
+        }
+    }
+    if !parts.is_empty() {
+        let joined = std.text.join(parts, " · ")
+        let line = paint(r.caps, ESC_DIM, "── $joined")
+        write_err(mut r, "$line\n")
+    }
+}
+
+pub fn Renderer.handle(mut r: Renderer, event: prefaix.core.AgentEvent, now_ms: u64) needs { std.sys.Stdio } {
+    match event {
+        .TurnStart => ()
+        .TextDelta { text, .. } => {
+            let safe = sanitize_terminal_text(text)
+            if !safe.is_empty() {
+                write_out(mut r, safe)
+                r.last_text = "${r.last_text}$safe"
+                r.mid_line = !safe.ends_with("\n")
+            }
+        }
+        .TextEnd { .. } => {
+            if r.mid_line {
+                write_out(mut r, "\n")
+                r.mid_line = false
+            }
+        }
+        .ThinkingDelta { .. } => ()
+        .ToolStart { id, name, summary } => {
+            if r.mid_line {
+                write_out(mut r, "\n")
+                r.mid_line = false
+            }
+            r.tools_run += 1
+            r.tools.push(ToolLine {
+                id: id.clone(),
+                name: name.clone(),
+                summary: summary.clone(),
+                started_at_ms: now_ms,
+                done: false,
+                ok: true,
+                ms: .None,
+                drawn: false,
+            })
+        }
+        .ToolUpdate { .. } => ()
+        .ToolEnd { id, ok, summary, ms } => {
+            for i in 0..r.tools.len() {
+                if r.tools[i].id == id {
+                    r.tools[i].done = true
+                    r.tools[i].ok = ok
+                    let dur = ms ?? (if now_ms >= r.tools[i].started_at_ms { now_ms - r.tools[i].started_at_ms } else { 0 })
+                    r.tools[i].ms = .Some(dur)
+                    if summary is .Some(s) {
+                        if !s.is_empty() {
+                            r.tools[i].summary = "${r.tools[i].summary} $s"
+                        }
+                    }
+                    break
+                }
+            }
+            flush_finished_tools(mut r)
+        }
+        .Notice { level, text, .. } => {
+            r.notice(text, level)
+        }
+        .Status { .. } => ()
+        .Retry { attempt, max, reason, .. } => {
+            r.notice("retrying ($attempt/$max): $reason", .Warn)
+        }
+        .Compaction { phase, reason, .. } => {
+            if phase == .Start {
+                r.notice("compacting ($reason)", .Info)
+            }
+        }
+        .Usage { cost_usd, context_pct, .. } => {
+            if cost_usd is .Some(c) { r.cost_usd = .Some(c) }
+            if context_pct is .Some(p) { r.context_pct = .Some(p) }
+        }
+        .SetBuffer { text } => {
+            r.buffer = text.clone()
+        }
+        .UiRequest { .. } => ()
+        .Settled { stop_reason, error } => {
+            if !r.finished {
+                r.finished = true
+                if r.mid_line {
+                    write_out(mut r, "\n")
+                    r.mid_line = false
+                }
+                if error is .Some(e) {
+                    if !e.is_empty() {
+                        r.notice(e, .Error)
+                    }
+                }
+                flush_finished_tools(mut r)
+                print_footer(mut r, stop_reason, now_ms)
+            }
+        }
+    }
+}
+
+pub fn render_select_dialog(title: str, message: Option<str>, options: Vec<str>, selected: u64, caps: TermCaps) -> str {
+    let lines: Vec<str> = []
+    if !title.is_empty() {
+        lines.push(paint(caps, ESC_BOLD, title))
+    }
+    if message is .Some(m) {
+        if !m.is_empty() {
+            lines.push(paint(caps, ESC_GREY, m))
+        }
+    }
+    for i in 0..options.len() {
+        let marker = if i == selected { "❯" } else { " " }
+        let line = "$marker ${options[i]}"
+        lines.push(if i == selected { paint(caps, ESC_BOLD, line) } else { line })
+    }
+    lines.push(paint(caps, ESC_DIM, "↑/↓ to choose · enter to accept · esc to cancel"))
+    std.text.join(lines, "\n")
+}

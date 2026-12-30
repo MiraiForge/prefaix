@@ -1,0 +1,10 @@
+Package {
+    name: "prefaix.e2e"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "prefaix.core" }
+        Dep { name: "prefaix.shells" }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+    ]
+}

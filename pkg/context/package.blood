@@ -1,0 +1,8 @@
+Package {
+    name: "prefaix.context"
+    caps: [.Env, .Fs, .Process]
+    deps: [
+        Dep { name: "prefaix.core" }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

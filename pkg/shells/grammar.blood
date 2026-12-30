@@ -1,0 +1,387 @@
+namespace prefaix.shells
+
+pub const DEFAULT_PASSTHROUGH: str = prefaix.core.DEFAULT_PASSTHROUGH_PATTERN
+
+@derive(Copy, Eq, Show)
+pub enum CommandClass {
+    Run
+    Edit
+}
+
+@derive(Copy, Eq, Show)
+pub enum Milestone {
+    Mvp
+    M4
+    M5
+}
+
+priv fn milestone_rank(m: Milestone) -> u64 {
+    match m {
+        .Mvp => 0
+        .M4 => 1
+        .M5 => 2
+    }
+}
+
+@derive(Eq, Show)
+pub struct CommandSpec {
+    pub name: str
+    pub aliases: Vec<str>
+    pub class: CommandClass
+    pub milestone: Milestone
+    pub summary: str
+    pub takes_args: bool
+}
+
+pub fn commands() -> Vec<CommandSpec> {
+    [
+        CommandSpec { name: "new", aliases: ["n"], class: .Run, milestone: .Mvp, summary: "Start a new conversation, optionally prompting it at once.", takes_args: true },
+        CommandSpec { name: "conversation", aliases: ["c"], class: .Run, milestone: .Mvp, summary: "Switch to another conversation; `:c -` returns to the last one.", takes_args: true },
+        CommandSpec { name: "model", aliases: ["m"], class: .Run, milestone: .Mvp, summary: "Pick or set the model for this conversation.", takes_args: true },
+        CommandSpec { name: "think", aliases: [], class: .Run, milestone: .Mvp, summary: "Set the thinking level: off, low, medium, high, max.", takes_args: true },
+        CommandSpec { name: "info", aliases: ["i"], class: .Run, milestone: .Mvp, summary: "Show the conversation, model, cost, context, backend, and daemon.", takes_args: false },
+        CommandSpec { name: "copy", aliases: [], class: .Run, milestone: .Mvp, summary: "Copy the last answer to the clipboard.", takes_args: false },
+        CommandSpec { name: "help", aliases: ["?"], class: .Run, milestone: .Mvp, summary: "Show this grammar and the command list.", takes_args: true },
+        CommandSpec { name: "doctor", aliases: [], class: .Run, milestone: .Mvp, summary: "Check pi, the shell, the socket, and the config.", takes_args: false },
+        CommandSpec { name: "suggest", aliases: ["s"], class: .Edit, milestone: .M4, summary: "Generate one shell command into the buffer without running it.", takes_args: true },
+        CommandSpec { name: "commit", aliases: [], class: .Edit, milestone: .M4, summary: "Put a `git commit` for the staged diff into the buffer.", takes_args: true },
+        CommandSpec { name: "retry", aliases: ["r"], class: .Run, milestone: .M4, summary: "Run the last prompt again.", takes_args: false },
+        CommandSpec { name: "compact", aliases: [], class: .Run, milestone: .M4, summary: "Compact the conversation, optionally around a focus.", takes_args: true },
+        CommandSpec { name: "rename", aliases: ["rn"], class: .Run, milestone: .M4, summary: "Rename the conversation.", takes_args: true },
+        CommandSpec { name: "skill", aliases: [], class: .Run, milestone: .M4, summary: "Run an agent skill by name.", takes_args: true },
+        CommandSpec { name: "ask", aliases: [], class: .Run, milestone: .M4, summary: "Answer with the configured read-only persona.", takes_args: true },
+        CommandSpec { name: "plan", aliases: [], class: .Run, milestone: .M4, summary: "Produce a numbered plan with read-only tools.", takes_args: true },
+        CommandSpec { name: "go", aliases: [], class: .Run, milestone: .M4, summary: "Execute the completed plan with normal tools in this conversation.", takes_args: false },
+        CommandSpec { name: "attach", aliases: [], class: .Run, milestone: .M4, summary: "Re-attach to a turn and replay its output.", takes_args: false },
+        CommandSpec { name: "abort", aliases: [], class: .Run, milestone: .M4, summary: "Stop a detached turn.", takes_args: false },
+        CommandSpec { name: "tui", aliases: [], class: .Run, milestone: .M4, summary: "Hand this conversation to pi's own TUI.", takes_args: false },
+        CommandSpec { name: "backend", aliases: [], class: .Run, milestone: .M5, summary: "Show the active agent backend.", takes_args: true },
+    ]
+}
+
+pub fn command_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for c in commands() {
+        out.push(c.name.clone())
+        for a in c.aliases {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+priv fn command_for(name: str) -> Option<CommandSpec> {
+    for c in commands() {
+        if c.name == name { return .Some(c.clone()) }
+        for a in c.aliases {
+            if a == name { return .Some(c.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn command_takes_args(name: str) -> bool {
+    match command_for(name) {
+        .Some(c) => c.takes_args
+        .None => true
+    }
+}
+
+@derive(Eq, Show)
+pub enum Parsed {
+    Pass { line: str, reason: str }
+    Prompt { text: str, new_conversation: bool, persona: Option<str> = .None }
+    Command {
+        name: str
+        args: str
+        class: CommandClass
+        milestone: Milestone
+        summary: str
+        known: bool
+    }
+    Agent { name: str, args: str }
+}
+
+@derive(Eq, Show)
+pub struct GrammarOptions {
+    pub passthrough: Option<str> = .None
+    pub personas: Vec<str> = []
+    pub implemented: Milestone = .M4
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn strip_trailing_newlines(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 && (raw.byte(end - 1) == '\n' || raw.byte(end - 1) == '\r') {
+        end -= 1
+    }
+    let s: view str = raw[0..end]
+    s.to_owned()
+}
+
+priv fn find_first_newline(line: str) -> Option<u64> {
+    let n = line.len()
+    for i in 0..n {
+        let b = line.byte(i)
+        if b == '\n' { return .Some(i) }
+        if b == '\r' && i + 1 < n && line.byte(i + 1) == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn trim_start_ws(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && is_ascii_ws(s.byte(i)) { i += 1 }
+    let v: view str = s[i..]
+    v.to_owned()
+}
+
+priv fn matches_passthrough(first_line: str, opts: GrammarOptions) -> bool {
+    let pat = opts.passthrough.clone() ?? DEFAULT_PASSTHROUGH
+    if prefaix.core.is_valid_regex(pat) {
+        return prefaix.core.matches_regex(pat, first_line)
+    }
+    prefaix.core.matches_regex(DEFAULT_PASSTHROUGH, first_line)
+}
+
+priv fn is_command_name_shape(name: str) -> bool {
+    if name.is_empty() { return false }
+    let b0 = name.byte(0)
+    let first_ok = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || b0 == '?'
+    if !first_ok { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_shell_punctuation(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = match b {
+            ':' | '!' | '%' | '&' | '|' | '>' | '<' | '(' | ')' | '{' | '}' | '[' | ']' | ';' => true
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_agent_cmd_char(b: u8, first: bool) -> bool {
+    if first {
+        return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+    }
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == ':' || b == '_' || b == '-'
+}
+
+priv fn is_implemented(cmd: CommandSpec, opts: GrammarOptions) -> bool {
+    match cmd.name {
+        "go" | "suggest" | "commit" | "attach" | "abort" => return true
+        _ => ()
+    }
+    milestone_rank(cmd.milestone) <= milestone_rank(opts.implemented)
+}
+
+priv fn is_builtin_persona(name: str) -> bool {
+    name == "ask" || name == "plan"
+}
+
+priv fn is_configured_persona(name: str, opts: GrammarOptions) -> bool {
+    if is_builtin_persona(name) { return true }
+    for p in opts.personas {
+        if p == name { return true }
+    }
+    false
+}
+
+priv fn parse_first_line(raw: str, opts: GrammarOptions) -> Parsed {
+    let line = strip_trailing_newlines(raw)
+    let first_raw = match find_first_newline(line) {
+        .Some(nl) => {
+            let v: view str = line[0..nl]
+            v.to_owned()
+        }
+        .None => line.clone()
+    }
+    let first_end = first_raw.len()
+    while first_end > 0 && first_raw.byte(first_end - 1) == '\r' { first_end -= 1 }
+    let fv: view str = first_raw[0..first_end]
+    let first_line = fv.to_owned()
+
+    if first_line.is_empty() || !first_line.starts_with(":") {
+        return .Pass { line, reason: "not a prefaix line" }
+    }
+    if first_line.starts_with("\\:") {
+        return .Pass { line, reason: "escaped with a backslash" }
+    }
+    if matches_passthrough(first_line, opts) {
+        return .Pass { line, reason: "matches grammar.passthrough" }
+    }
+
+    let tight_name = !(first_line.len() > 1 && is_ascii_ws(first_line.byte(1)))
+    let after_colon: view str = first_line[1..]
+    let rest = trim_start_ws(after_colon.to_owned())
+    if rest.is_empty() {
+        return .Prompt { text: "", new_conversation: false, persona: .None }
+    }
+
+    if rest.starts_with("/") {
+        let after_slash: view str = rest[1..]
+        let s = after_slash.to_owned()
+        if s.is_empty() || !is_agent_cmd_char(s.byte(0), true) {
+            return .Pass { line, reason: "not an agent command name" }
+        }
+        let end: u64 = 1
+        while end < s.len() && is_agent_cmd_char(s.byte(end), false) { end += 1 }
+        let nv: view str = s[0..end]
+        let cmd_name = nv.to_owned()
+        let arg_start = end
+        while arg_start < s.len() && is_ascii_ws(s.byte(arg_start)) { arg_start += 1 }
+        let av: view str = s[arg_start..]
+        return .Agent { name: cmd_name, args: av.to_owned() }
+    }
+
+    let word_end: u64 = 0
+    while word_end < rest.len() && !is_ascii_ws(rest.byte(word_end)) { word_end += 1 }
+    let wv: view str = rest[0..word_end]
+    let name = wv.to_owned()
+    let arg_start = word_end
+    while arg_start < rest.len() && is_ascii_ws(rest.byte(arg_start)) { arg_start += 1 }
+    let av: view str = rest[arg_start..]
+    let args = av.to_owned()
+
+    let cmd = command_for(name)
+    if is_configured_persona(name, opts) && (cmd is .None || is_builtin_persona(name)) {
+        if args.is_empty() {
+            return .Command {
+                name,
+                args,
+                class: .Run,
+                milestone: .M4,
+                summary: "Run a persona.",
+                known: true,
+            }
+        }
+        return .Prompt { text: args, new_conversation: false, persona: .Some(name) }
+    }
+
+    if cmd is .Some(spec) {
+        if tight_name || args.is_empty() || spec.takes_args {
+            return .Command {
+                name,
+                args,
+                class: spec.class,
+                milestone: spec.milestone,
+                summary: spec.summary.clone(),
+                known: is_implemented(spec, opts),
+            }
+        }
+    }
+
+    if is_command_name_shape(name) && (tight_name || (args.is_empty() && !suggestions(name, command_names()).is_empty())) {
+        return .Command {
+            name,
+            args,
+            class: .Run,
+            milestone: .Mvp,
+            summary: "unknown command",
+            known: false,
+        }
+    }
+
+    if args.is_empty() && is_shell_punctuation(name) {
+        return .Pass { line, reason: "not a command name" }
+    }
+    .Prompt { text: rest, new_conversation: false, persona: .None }
+}
+
+pub fn parse_line(raw: str, options: GrammarOptions) -> Parsed {
+    let parsed = parse_first_line(raw, options)
+    let line = strip_trailing_newlines(raw)
+    let nl = find_first_newline(line)
+    if nl is .None { return parsed }
+    let .Some(idx) = nl else { return parsed }
+    if parsed is .Pass { .. } { return parsed }
+    let tv: view str = line[idx..]
+    let tail = tv.to_owned()
+    match parsed {
+        .Command { name, args, class, milestone, summary, known } => {
+            if summary == "Run a persona." && !tail.trim().is_empty() {
+                .Prompt { text: tail, new_conversation: false, persona: .Some(name) }
+            } else {
+                .Command { name, args: "$args$tail", class, milestone, summary, known }
+            }
+        }
+        .Prompt { text, new_conversation, persona } => {
+            .Prompt { text: "$text$tail", new_conversation, persona }
+        }
+        .Agent { name, args } => {
+            .Agent { name, args: "$args$tail" }
+        }
+        .Pass { line: l, reason } => .Pass { line: l, reason }
+    }
+}
+
+priv struct ScoredCandidate {
+    name: str
+    distance: u64
+}
+
+pub fn suggestions(name: str, candidates: Vec<str>) -> Vec<str> {
+    let needle = std.text.ascii_lower_str(name)
+    if needle.is_empty() { return [] }
+    let limit: u64 = if needle.len() >= 6 { 2 } else { 1 }
+    let scored: Vec<ScoredCandidate> = []
+    for cand in candidates {
+        let d = edit_distance(needle, std.text.ascii_lower_str(cand))
+        if d <= limit {
+            scored.push(ScoredCandidate { name: cand.clone(), distance: d })
+        }
+    }
+    scored.sort_by { a, b =>
+        if a.distance < b.distance { .Less }
+        else if a.distance > b.distance { .Greater }
+        else if a.name < b.name { .Less }
+        else if a.name > b.name { .Greater }
+        else { .Equal }
+    }
+    let out: Vec<str> = []
+    let take = if scored.len() < 3 { scored.len() } else { 3 }
+    for i in 0..take {
+        out.push(scored[i].name.clone())
+    }
+    out
+}
+
+/// Damerau-Levenshtein distance over bytes (ASCII command names).
+priv fn edit_distance(a: str, b: str) -> u64 {
+    if a == b { return 0 }
+    let rows = a.len() + 1
+    let cols = b.len() + 1
+    let table = Vec.filled(rows * cols, 0u64)
+    for i in 0..rows { table[i * cols] = i }
+    for j in 0..cols { table[j] = j }
+    for i in 1..rows {
+        for j in 1..cols {
+            let cost: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let del = table[(i - 1) * cols + j] + 1
+            let ins = table[i * cols + (j - 1)] + 1
+            let sub = table[(i - 1) * cols + (j - 1)] + cost
+            let best = std.num.min(std.num.min(del, ins), sub)
+            if i > 1 && j > 1 && a.byte(i - 1) == b.byte(j - 2) && a.byte(i - 2) == b.byte(j - 1) {
+                let swap = table[(i - 2) * cols + (j - 2)] + 1
+                best = std.num.min(best, swap)
+            }
+            table[i * cols + j] = best
+        }
+    }
+    table[(rows - 1) * cols + (cols - 1)]
+}

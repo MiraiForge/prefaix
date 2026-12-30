@@ -1,0 +1,1398 @@
+namespace prefaix.daemon
+
+pub const STATUS_RUNNING: str = "⟳ running"
+pub const STATUS_DONE: str = "✓ done"
+pub const STATUS_ERROR: str = "✗ error"
+
+pub const DEFAULT_IDLE_MINUTES: u64 = 30
+
+pub struct Outbound {
+    pub conn_id: u64
+    pub message: prefaix.core.DaemonMessage
+}
+
+pub struct Core {
+    pub paths: prefaix.core.PrefaixPaths
+    pub config: prefaix.core.PrefaixConfig
+    pub version: str
+    pub store: ConversationStore
+    pub pool: AgentPool
+    pub turns: TurnManager
+    pub ulid_gen: prefaix.core.UlidGen
+    pub started_at_ms: u64
+    pub last_activity_ms: u64
+    pub idle_minutes: u64
+    pub background_turns: Map<str, str>
+    pub stopping: bool
+    pub shutdown_requested: bool
+}
+
+pub fn Core.new(
+    paths: prefaix.core.PrefaixPaths,
+    config: prefaix.core.PrefaixConfig,
+    version: str,
+    started_at_ms: u64,
+    idle_minutes: u64,
+) -> Core {
+    let retained = if config.pool.max_children < 1 { 8 } else { config.pool.max_children }
+    Core {
+        paths: paths.clone(),
+        config: config.clone(),
+        version: version.clone(),
+        store: ConversationStore.new(paths),
+        pool: AgentPool.new(config),
+        turns: TurnManager.new(DEFAULT_RING_BYTES, retained),
+        ulid_gen: prefaix.core.UlidGen.new(),
+        started_at_ms,
+        last_activity_ms: started_at_ms,
+        idle_minutes,
+        background_turns: Map.new(),
+        stopping: false,
+        shutdown_requested: false,
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn random_ten() -> [u8; 10] needs { std.sys.Random } {
+    let raw_opt: Option<Vec<u8>> = try std.sys.Random.bytes(10)
+    match raw_opt {
+        .Some(v) if v.len() >= 10 => [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]]
+        _ => [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    }
+}
+
+priv fn next_conv_id(mut core: Core) -> str needs { std.sys.Clock, std.sys.Random } fails { prefaix.core.PrefaixError } {
+    let u = core.ulid_gen.next(now_ms(), random_ten())?
+    "c_$u"
+}
+
+priv fn next_turn_id(mut core: Core) -> str needs { std.sys.Clock, std.sys.Random } fails { prefaix.core.PrefaixError } {
+    let u = core.ulid_gen.next(now_ms(), random_ten())?
+    "t_$u"
+}
+
+priv fn host_name() -> str needs { std.sys.Env } {
+    (try std.sys.Env.hostname()).ok() ?? "localhost"
+}
+
+pub fn workspace_root(cwd: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "git",
+        args: ["rev-parse", "--show-toplevel"],
+        cwd: cwd.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 1_500_000_000,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out_opt {
+        .Some(out) => {
+            let root = std.text.from_utf8_lossy(out.stdout).trim()
+            if root.is_empty() { cwd.clone() } else { root }
+        }
+        .None => cwd.clone()
+    }
+}
+
+priv fn parse_shell_info(c: std.json.Cursor, key: str) -> prefaix.core.ShellInfo {
+    match json_opt_field(c, key) {
+        .Some(sc) => prefaix.core.ShellInfo {
+            kind: prefaix.core.shell_kind_from_str(json_opt_str(sc, "kind") ?? "zsh") ?? .Zsh,
+            version: json_opt_str(sc, "version") ?? "",
+            shell_id: json_opt_str(sc, "shellId") ?? "0-0-0",
+            pid: json_opt_u64(sc, "pid") ?? 0,
+        }
+        .None => prefaix.core.ShellInfo { kind: .Zsh, version: "", shell_id: "0-0-0", pid: 0 }
+    }
+}
+
+priv fn parse_env_map(c: std.json.Cursor, key: str) -> Option<Map<str, str>> {
+    let .Some(ec) = json_opt_field(c, key) else { return .None }
+    let out: Map<str, str> = Map.new()
+    let cur = ec
+    while (try cur.next_field()).ok() is .Some(f_opt) {
+        let .Some(f) = f_opt else { break }
+        if (try f.value.as_str()).ok() is .Some(val) {
+            let k = std.text.from_utf8_lossy(f.key_raw)
+            out.insert(k, val)
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_context(c: std.json.Cursor, shell: prefaix.core.ShellInfo, cwd: str) -> prefaix.core.ShellContext {
+    let recent: Vec<prefaix.core.RecentCommand> = []
+    let os_str = ""
+    let term = prefaix.core.TerminalInfo {}
+    if json_opt_field(c, "context") is .Some(cc) {
+        os_str = json_opt_str(cc, "os") ?? ""
+        if json_opt_field(cc, "term") is .Some(tc) {
+            term = prefaix.core.TerminalInfo {
+                cols: json_opt_u64(tc, "cols") ?? 80,
+                rows: json_opt_u64(tc, "rows") ?? 24,
+                colors: json_opt_u64(tc, "colors") ?? 0,
+                program: json_opt_str(tc, "program"),
+            }
+        }
+        if json_opt_field(cc, "recent") is .Some(rc) {
+            let cur = rc
+            while (try cur.next_elem()).ok() is .Some(e_opt) {
+                let .Some(elem) = e_opt else { break }
+                if json_opt_str(elem, "cmd") is .Some(cmd_s) {
+                    let exit_code: Option<i64> = match try elem.opt_i64("exit") {
+                        .Ok(v) => v
+                        .Err(_) => .None
+                    }
+                    recent.push(prefaix.core.RecentCommand {
+                        cmd: cmd_s,
+                        exit: exit_code,
+                        at: json_opt_u64(elem, "at"),
+                    })
+                }
+            }
+        }
+    }
+    prefaix.core.ShellContext { shell: shell.clone(), cwd: cwd.clone(), recent, os: os_str, term }
+}
+
+priv fn require_conv(core: Core, id: str) -> ConversationRecord needs { std.sys.Fs } fails { prefaix.core.PrefaixError } {
+    let .Some(rec) = core.store.get(id) else {
+        fail prefaix.core.PrefaixError.new(.ConversationNotFound, "no conversation with id \"$id\"")
+    }
+    rec
+}
+
+priv fn require_persona(core: Core, name: Option<str>) -> Option<prefaix.core.PersonaSpec> fails { prefaix.core.PrefaixError } {
+    let .Some(n) = name else { return .None }
+    if n.is_empty() { return .None }
+    let .Some(spec) = prefaix.core.persona_spec(core.config, n) else {
+        let names: Vec<str> = []
+        core.config.personas.for_each { k, _ => names.push(k.clone()) }
+        let joined = std.text.join(names, ", ")
+        fail prefaix.core.PrefaixError.with_hint(.Usage, "unknown persona \"$n\"", "Known personas: $joined")
+    }
+    .Some(spec)
+}
+
+priv fn require_cap(flag: bool, feature: str) needs { prefaix.core.AgentDriver } fails { prefaix.core.PrefaixError } {
+    if !flag {
+        fail prefaix.core.unsupported(prefaix.core.AgentDriver.backend_id(), feature)
+    }
+}
+
+priv fn resolve_model_record(core: Core, conv_id: Option<str>) -> ConversationRecord needs { std.sys.Fs } fails { prefaix.core.PrefaixError } {
+    if conv_id is .Some(cid) {
+        if !cid.is_empty() {
+            return require_conv(core, cid)?
+        }
+    }
+    let busy = core.turns.busy_conversation_ids()
+    if !busy.is_empty() {
+        return require_conv(core, busy[0])?
+    }
+    fail prefaix.core.PrefaixError.with_hint(.ConversationNotFound, "no conversation is in play", "Run a `:` first.")
+}
+
+priv fn ensure_model_session(
+    mut core: Core,
+    rec: ConversationRecord,
+    env_opt: Option<Map<str, str>>,
+) -> prefaix.core.SessionHandle needs { std.sys.Fs, std.sys.Clock, prefaix.core.AgentDriver } fails { prefaix.core.PrefaixError } {
+    if core.pool.session(rec.id) is .Some(h) {
+        return h
+    }
+    let .Some(env) = env_opt else {
+        fail prefaix.core.PrefaixError.with_hint(.ConversationNotFound, "that conversation has no warm agent", "Run a `:` in that shell first.")
+    }
+    let h = core.pool.acquire(
+        AcquireRequest {
+            conversation_id: rec.id.clone(),
+            root: rec.root.clone(),
+            env: env.clone(),
+            title: .Some(rec.title.clone()),
+            model: rec.model.clone(),
+            thinking: rec.thinking.clone(),
+            native: .Some(rec.native.clone()),
+        },
+        core.turns.busy_conversation_ids(),
+        now_ms(),
+    )?
+    let updated = rec.clone()
+    updated.native = prefaix.core.AgentDriver.native_ref(h)
+    updated.updated_at = now_iso()
+    core.store.save(updated)?
+    h
+}
+
+priv fn write_status_for_shells(mut core: Core, shells: Vec<str>, turn_id: str, status_text: str, is_detach: bool) needs { std.sys.Fs } {
+    for sid in shells {
+        if is_detach {
+            core.background_turns.insert(sid.clone(), turn_id.clone())
+            let _ = (try prefaix.context.write_shell_status(core.paths, sid, status_text)).ok()
+        } else {
+            let should_write = match core.background_turns.get_view(sid) {
+                .Some(bg_tid) => bg_tid.to_owned() == turn_id
+                .None => true
+            }
+            if should_write {
+                let _ = (try prefaix.context.write_shell_status(core.paths, sid, status_text)).ok()
+            }
+        }
+    }
+}
+
+priv fn cancel_detached_dialogs(mut turn: TurnState, mut out: Vec<Outbound>) needs { prefaix.core.AgentDriver } {
+    let pending = std.mem.take(mut turn.dialogs)
+    for req_id in pending {
+        prefaix.core.AgentDriver.respond_ui(turn.session, req_id, .Cancelled)
+        turn.answered.push(req_id.clone())
+        let ev = prefaix.core.AgentEvent.Notice {
+            level: .Info,
+            text: "dialog cancelled while the turn is detached",
+        }
+        let seq = turn.ring.push(ev)
+        if turn.owner_conn_id is .Some(cid) {
+            out.push(Outbound { conn_id: cid, message: .Evt { turn_id: turn.id.clone(), seq, event: ev } })
+        }
+    }
+}
+
+priv fn push_event(mut turn: TurnState, ev: prefaix.core.AgentEvent, mut out: Vec<Outbound>) {
+    let seq = turn.ring.push(ev)
+    if turn.owner_conn_id is .Some(cid) {
+        out.push(Outbound { conn_id: cid, message: .Evt { turn_id: turn.id.clone(), seq, event: ev.clone() } })
+    }
+}
+
+priv fn apply_cwd_policy(mut core: Core, rec: ConversationRecord, cwd: str) -> ConversationRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } fails { prefaix.core.PrefaixError } {
+    match core.config.workspace.cwd_policy {
+        .Stay => rec.clone()
+        .Follow => {
+            let root = workspace_root(cwd)
+            if root == rec.root { return rec.clone() }
+            let next = rec.clone()
+            next.root = root
+            next
+        }
+        .Split => {
+            let root = workspace_root(cwd)
+            if root == rec.root { return rec.clone() }
+            if core.store.last_in_root(root) is .Some(existing) {
+                return existing
+            }
+            let id = next_conv_id(mut core)?
+            let created = new_record(id, rec.backend, root, .None, .None, rec.created_by.shell, host_name(), now_iso())
+            core.store.save(created)?
+            created
+        }
+    }
+}
+
+/// Dispatches one authenticated protocol v2 client request and returns outbound messages.
+pub fn Core.handle_request(
+    mut core: Core,
+    conn_id: u64,
+    req_id: str,
+    op: str,
+    params_json: str,
+) -> Vec<Outbound> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, prefaix.core.AgentDriver } {
+    core.last_activity_ms = now_ms()
+    let extra_out: Vec<Outbound> = []
+    let res: Result<str, prefaix.core.PrefaixError> = try {
+        dispatch_op(mut core, conn_id, op, params_json, mut extra_out)?
+    }
+    let out: Vec<Outbound> = []
+    match res {
+        .Ok(data_json) => {
+            out.push(Outbound { conn_id, message: .ResOk { id: req_id.clone(), data_json } })
+        }
+        .Err(err) => {
+            out.push(Outbound { conn_id, message: .ResErr { id: req_id.clone(), error: err.to_info() } })
+        }
+    }
+    for m in extra_out {
+        out.push(m.clone())
+    }
+    out
+}
+
+priv fn dispatch_op(
+    mut core: Core,
+    conn_id: u64,
+    op: str,
+    params_json: str,
+    mut extra_out: Vec<Outbound>,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, prefaix.core.AgentDriver } fails { prefaix.core.PrefaixError } {
+    if core.stopping {
+        fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "the daemon is stopping")
+    }
+    let c = std.json.Cursor.new(params_json)
+    match op {
+        "daemon.ping" => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("version", core.version)
+            w.field_u64("pid", std.sys.Process.pid().to_u64())
+            w.field_u64("v", prefaix.core.PROTOCOL_VERSION)
+            w.end_object()
+            w.finish()
+        }
+        "daemon.stop" => {
+            core.shutdown_requested = true
+            "{\"stopping\":true}"
+        }
+        "conv.new" => {
+            let cwd = json_opt_str(c, "cwd") ?? "/"
+            let shell = parse_shell_info(c, "shell")
+            let root = workspace_root(cwd)
+            let id = next_conv_id(mut core)?
+            let rec = new_record(id, prefaix.core.AgentDriver.backend_id(), root, .None, .None, shell.kind, host_name(), now_iso())
+            core.store.save(rec)?
+            encode_summary_json(summarize(rec))
+        }
+        "conv.select" => {
+            let cid = json_opt_str(c, "conversationId") ?? ""
+            let rec = require_conv(core, cid)?
+            let shell = parse_shell_info(c, "shell")
+            let prev_param = json_opt_str(c, "previousConversationId")
+            let prev_hints = read_shell_hints(core.paths, shell.shell_id)
+            let old_id: Option<str> = match prev_param {
+                .Some(p) if !p.is_empty() => .Some(p)
+                _ => prev_hints.current.clone()
+            }
+            let next_prev: Option<str> = match old_id {
+                .Some(o) if o != rec.id => .Some(o)
+                _ => prev_hints.previous.clone()
+            }
+            let roots = prev_hints.roots.clone()
+            roots.insert(rec.root.clone(), rec.id.clone())
+            write_shell_hints(core.paths, shell.shell_id, ShellHints {
+                pid: shell.pid,
+                current: .Some(rec.id.clone()),
+                previous: next_prev,
+                roots,
+            })?
+            encode_summary_json(summarize(rec))
+        }
+        "conv.previous" => {
+            let shell_id = json_opt_str(c, "shellId") ?? ""
+            let fallback = json_opt_str(c, "fallback")
+            let hints = read_shell_hints(core.paths, shell_id)
+            let target: Option<str> = match fallback {
+                .Some(f) if !f.is_empty() => .Some(f)
+                _ => hints.previous
+            }
+            let .Some(id) = target else {
+                fail prefaix.core.PrefaixError.new(.Usage, "there is no previous conversation in this shell")
+            }
+            let rec = require_conv(core, id)?
+            encode_summary_json(summarize(rec))
+        }
+        "conv.list" => {
+            let query = json_opt_str(c, "query") ?? ""
+            let limit = json_opt_u64(c, "limit") ?? 20
+            let records = core.store.search(query, limit)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_array("conversations") { mut w =>
+                for rec in records {
+                    write_summary_json(mut w, summarize(rec))
+                }
+            }
+            w.end_object()
+            w.finish()
+        }
+        "conv.get" => {
+            let cid = json_opt_str(c, "conversationId") ?? ""
+            let rec = require_conv(core, cid)?
+            encode_summary_json(summarize(rec))
+        }
+        "conv.rename" => {
+            let cid = json_opt_str(c, "conversationId") ?? ""
+            let raw_title = json_opt_str(c, "title") ?? ""
+            let rec = require_conv(core, cid)?
+            let trimmed = raw_title.trim()
+            let title = if trimmed.len() <= TITLE_LIMIT {
+                trimmed
+            } else {
+                let b = trimmed.floor_char_boundary(TITLE_LIMIT)
+                let v: view str = trimmed[0..b]
+                v.to_owned()
+            }
+            if core.pool.session(rec.id) is .Some(h) {
+                let _ = (try prefaix.core.AgentDriver.rename(h, title)).ok()
+            }
+            let updated = rec.clone()
+            updated.title = title
+            updated.updated_at = now_iso()
+            core.store.save(updated)?
+            encode_summary_json(summarize(updated))
+        }
+        "conv.rm" => {
+            let cid = json_opt_str(c, "conversationId") ?? ""
+            let rec = require_conv(core, cid)?
+            if core.turns.running_turn_id(rec.id) is .Some(_) {
+                fail prefaix.core.PrefaixError.with_hint(
+                    .ConversationBusy,
+                    "this conversation has a turn running",
+                    "Abort it first, then remove the conversation.",
+                )
+            }
+            core.pool.release(rec.id)
+            let _ = core.store.remove(rec.id)
+            "{\"removed\":true}"
+        }
+        "conv.lastText" => {
+            let cid = json_opt_str(c, "conversationId") ?? ""
+            let live_txt: Option<str> = match core.pool.session(cid) {
+                .Some(h) => match try prefaix.core.AgentDriver.last_assistant_text(h) {
+                    .Ok(t) => t
+                    .Err(_) => .None
+                }
+                .None => .None
+            }
+            let final_txt: Option<str> = match live_txt {
+                .Some(t) => .Some(t)
+                .None => match core.store.get(cid) {
+                    .Some(r) => r.last_assistant_text
+                    .None => .None
+                }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            match final_txt {
+                .Some(t) => w.field_str("text", t)
+                .None => w.field_null("text")
+            }
+            w.end_object()
+            w.finish()
+        }
+        "conv.compact" => {
+            let cid = json_opt_str(c, "conversationId") ?? ""
+            let focus = json_opt_str(c, "focus")
+            let _ = require_conv(core, cid)?
+            require_cap(prefaix.core.AgentDriver.capabilities().compact, ":compact")?
+            let .Some(h) = core.pool.session(cid) else {
+                fail prefaix.core.unsupported(prefaix.core.AgentDriver.backend_id(), ":compact")
+            }
+            let res = prefaix.core.AgentDriver.compact(h, focus)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if res.summary is .Some(s) { w.field_str("summary", s) }
+            if res.tokens_before is .Some(tb) { w.field_u64("tokensBefore", tb) }
+            w.end_object()
+            w.finish()
+        }
+        "model.list" => {
+            let caps = prefaix.core.AgentDriver.capabilities()
+            require_cap(caps.models, "models")?
+            let rec = resolve_model_record(core, json_opt_str(c, "conversationId"))?
+            let h = ensure_model_session(mut core, rec, parse_env_map(c, "env"))?
+            let models = prefaix.core.AgentDriver.list_models(h)?
+            let levels: Option<Vec<str>> = if caps.thinking_levels {
+                (try prefaix.core.AgentDriver.list_thinking_levels(h)).ok()
+            } else { .None }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_array("models") { mut w =>
+                for m in models {
+                    w.begin_object()
+                    w.field_str("provider", m.provider)
+                    w.field_str("id", m.id)
+                    if m.name is .Some(n) { w.field_str("name", n) }
+                    if m.context_window is .Some(cw) { w.field_u64("contextWindow", cw) }
+                    if m.reasoning is .Some(r) { w.field_bool("reasoning", r) }
+                    w.end_object()
+                }
+            }
+            if levels is .Some(lvs) {
+                w.field_array("thinkingLevels") { mut w =>
+                    for lv in lvs { w.str(lv) }
+                }
+            }
+            w.end_object()
+            w.finish()
+        }
+        "model.set" => {
+            let caps = prefaix.core.AgentDriver.capabilities()
+            require_cap(caps.models, "models")?
+            let rec = resolve_model_record(core, json_opt_str(c, "conversationId"))?
+            if core.turns.running_turn_id(rec.id) is .Some(_) {
+                fail prefaix.core.PrefaixError.new(.ConversationBusy, "wait for this conversation's turn to finish before changing models")
+            }
+            let .Some(rc) = json_opt_field(c, "ref") else {
+                fail prefaix.core.PrefaixError.new(.Usage, "missing model ref")
+            }
+            let mref = prefaix.core.ModelRef {
+                provider: json_opt_str(rc, "provider") ?? "",
+                id: json_opt_str(rc, "id") ?? "",
+            }
+            let h = ensure_model_session(mut core, rec, parse_env_map(c, "env"))?
+            prefaix.core.AgentDriver.set_model(h, mref)?
+            let updated = rec.clone()
+            updated.model = .Some(mref.clone())
+            updated.updated_at = now_iso()
+            core.store.save(updated)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_object("model") { mut w =>
+                w.field_str("provider", mref.provider)
+                w.field_str("id", mref.id)
+            }
+            w.end_object()
+            w.finish()
+        }
+        "thinking.list" => {
+            require_cap(prefaix.core.AgentDriver.capabilities().thinking_levels, "thinkingLevels")?
+            let rec = resolve_model_record(core, json_opt_str(c, "conversationId"))?
+            let h = ensure_model_session(mut core, rec, parse_env_map(c, "env"))?
+            let levels = prefaix.core.AgentDriver.list_thinking_levels(h)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_array("levels") { mut w =>
+                for lv in levels { w.str(lv) }
+            }
+            w.end_object()
+            w.finish()
+        }
+        "thinking.set" => {
+            require_cap(prefaix.core.AgentDriver.capabilities().thinking_levels, "thinkingLevels")?
+            let rec = resolve_model_record(core, json_opt_str(c, "conversationId"))?
+            if core.turns.running_turn_id(rec.id) is .Some(_) {
+                fail prefaix.core.PrefaixError.new(.ConversationBusy, "wait for this conversation's turn to finish before changing models")
+            }
+            let level = json_opt_str(c, "level") ?? ""
+            let h = ensure_model_session(mut core, rec, parse_env_map(c, "env"))?
+            let levels = prefaix.core.AgentDriver.list_thinking_levels(h)?
+            if !levels.contains(level) {
+                let joined = std.text.join(levels, ", ")
+                fail prefaix.core.PrefaixError.new(.Usage, "unknown thinking level \"$level\"; choose $joined")
+            }
+            prefaix.core.AgentDriver.set_thinking(h, level)?
+            let updated = rec.clone()
+            updated.thinking = .Some(level.clone())
+            updated.updated_at = now_iso()
+            core.store.save(updated)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("level", level)
+            w.end_object()
+            w.finish()
+        }
+        "commands.list" => {
+            require_cap(prefaix.core.AgentDriver.capabilities().slash_commands, "slashCommands")?
+            let cid = json_opt_str(c, "conversationId")
+            let env_opt = parse_env_map(c, "env")
+            let cwd_opt = json_opt_str(c, "cwd")
+            let temporary = (cid is .None || cid == .Some("")) && env_opt is .Some(_) && cwd_opt is .Some(_)
+            let h = if temporary {
+                let root = workspace_root(cwd_opt ?? "/")
+                prefaix.core.AgentDriver.open(prefaix.core.OpenOptions { root, env: env_opt ?? Map.new() })?
+            } else {
+                let rec = resolve_model_record(core, cid)?
+                ensure_model_session(mut core, rec, env_opt)?
+            }
+            let cmds_res = try prefaix.core.AgentDriver.list_commands(h)
+            if temporary { prefaix.core.AgentDriver.close(h) }
+            let cmds = match cmds_res {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_array("commands") { mut w =>
+                for cmd in cmds {
+                    w.begin_object()
+                    w.field_str("name", cmd.name)
+                    w.field_str("kind", cmd.kind.as_str())
+                    if cmd.description is .Some(d) { w.field_str("description", d) }
+                    w.end_object()
+                }
+            }
+            w.end_object()
+            w.finish()
+        }
+        "status.get" => {
+            let cid = json_opt_str(c, "conversationId")
+            let rec_opt: Option<ConversationRecord> = match cid {
+                .Some(id) if !id.is_empty() => core.store.get(id)
+                _ => {
+                    let all = core.store.list()
+                    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+                }
+            }
+            let pstats = core.pool.stats()
+            let state_opt: Option<prefaix.core.AgentState> = match rec_opt {
+                .Some(r) => match core.pool.session(r.id) {
+                    .Some(h) => (try prefaix.core.AgentDriver.state(h)).ok()
+                    .None => .None
+                }
+                .None => .None
+            }
+            let model: Option<prefaix.core.ModelRef> = match state_opt {
+                .Some(st) if st.model is .Some(_) => st.model.clone()
+                _ => match rec_opt { .Some(r) => r.model.clone(), .None => .None }
+            }
+            let thinking: Option<str> = match state_opt {
+                .Some(st) if st.thinking is .Some(_) => st.thinking.clone()
+                _ => match rec_opt { .Some(r) => r.thinking.clone(), .None => .None }
+            }
+            let usage: Option<prefaix.core.Usage> = match state_opt {
+                .Some(st) if st.usage is .Some(_) => st.usage
+                _ => match rec_opt { .Some(r) => r.usage, .None => .None }
+            }
+            let ctx_pct: Option<f64> = match state_opt {
+                .Some(st) if st.context_pct is .Some(_) => st.context_pct
+                _ => match rec_opt { .Some(r) => r.stats.last_context_pct, .None => .None }
+            }
+            let turns_n = core.turns.active_count()
+            let uptime = if now_ms() >= core.started_at_ms { now_ms() - core.started_at_ms } else { 0 }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("version", core.version)
+            w.field_u64("pid", std.sys.Process.pid().to_u64())
+            w.field_str("backend", prefaix.core.AgentDriver.backend_id())
+            w.field_u64("uptimeMs", uptime)
+            w.field_u64("clients", turns_n)
+            w.field_u64("turns", turns_n)
+            w.field_u64("children", pstats.children)
+            if rec_opt is .Some(r) {
+                w.key("conversation")
+                write_summary_json(mut w, summarize(r))
+            }
+            if model is .Some(m) {
+                w.field_object("model") { mut w =>
+                    w.field_str("provider", m.provider)
+                    w.field_str("id", m.id)
+                }
+            }
+            if thinking is .Some(th) { w.field_str("thinking", th) }
+            if usage is .Some(u) {
+                w.field_object("usage") { mut w =>
+                    w.field_u64("input", u.input)
+                    w.field_u64("output", u.output)
+                    if u.cost_usd is .Some(cu) { w.field_f64("costUsd", cu) }
+                }
+            }
+            if ctx_pct is .Some(p) { w.field_f64("contextPct", p) }
+            w.field_str("state", if turns_n == 0 { "idle" } else { "busy" })
+            w.end_object()
+            w.finish()
+        }
+        "turn.start" | "turn.suggest" | "turn.commit" => {
+            let forced_edit: Option<prefaix.core.EditKind> = match op {
+                "turn.suggest" => .Some(.Suggest)
+                "turn.commit" => .Some(.Commit)
+                _ => match json_opt_str(c, "edit") {
+                    .Some(es) => prefaix.core.edit_kind_from_str(es)
+                    .None => .None
+                }
+            }
+            start_turn(mut core, conn_id, c, forced_edit)?
+        }
+        "turn.abort" => {
+            let tid_opt = json_opt_str(c, "turnId")
+            let cid_opt = json_opt_str(c, "conversationId")
+            let target_tid = match tid_opt {
+                .Some(tid) if !tid.is_empty() => tid.clone()
+                _ => match core.turns.running_turn_id(cid_opt ?? "") {
+                    .Some(tid) => tid
+                    .None => fail prefaix.core.PrefaixError.new(.ConversationNotFound, "no detached turn is running in this conversation")
+                }
+            }
+            let .Some(t) = core.turns.active_by_id.remove(target_tid) else {
+                fail prefaix.core.PrefaixError.new(.ConversationNotFound, "no turn with id \"$target_tid\"")
+            }
+            if tid_opt is .None && t.owner != .Detached && t.owner_conn_id != .Some(conn_id) {
+                core.turns.active_by_id.insert(target_tid, move t)
+                fail prefaix.core.PrefaixError.new(.ConversationBusy, "this turn is attached to another foreground client")
+            }
+            t.aborted = true
+            let _ = (try prefaix.core.AgentDriver.abort(t.session)).ok()
+            let tid_out = t.id.clone()
+            core.turns.active_by_id.insert(target_tid, move t)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("turnId", tid_out)
+            w.end_object()
+            w.finish()
+        }
+        "turn.detach" => {
+            let tid = json_opt_str(c, "turnId") ?? ""
+            let .Some(t) = core.turns.active_by_id.remove(tid) else {
+                fail prefaix.core.PrefaixError.new(.ConversationNotFound, "the turn is already finishing or no longer running")
+            }
+            if t.finishing {
+                core.turns.active_by_id.insert(tid, move t)
+                fail prefaix.core.PrefaixError.new(.ConversationNotFound, "the turn is already finishing or no longer running")
+            }
+            if t.owner_conn_id != .Some(conn_id) {
+                core.turns.active_by_id.insert(tid, move t)
+                fail prefaix.core.PrefaixError.new(.Usage, "only the owning foreground client can detach this turn")
+            }
+            if t.edit is .Some(_) {
+                core.turns.active_by_id.insert(tid, move t)
+                fail prefaix.core.PrefaixError.new(.Unsupported, "edit turns cannot detach; review or cancel the proposal here")
+            }
+            t.owner = .Detached
+            t.owner_conn_id = .None
+            cancel_detached_dialogs(mut t, mut extra_out)
+            let shells = t.status_shells.clone()
+            let conv_id = t.conversation_id.clone()
+            let turn_id = t.id.clone()
+            core.turns.active_by_id.insert(tid, move t)
+            write_status_for_shells(mut core, shells, turn_id, STATUS_RUNNING, true)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("turnId", turn_id)
+            w.field_str("conversationId", conv_id)
+            w.end_object()
+            w.finish()
+        }
+        "turn.attach" => {
+            let cid = json_opt_str(c, "conversationId") ?? ""
+            if cid.is_empty() {
+                fail prefaix.core.PrefaixError.with_hint(.ConversationNotFound, "a conversation id is required to attach", "prefaix debug tap <conversation>")
+            }
+            let from_seq = json_opt_u64(c, "fromSeq") ?? 0
+            let follow = json_opt_bool(c, "follow") ?? false
+            let has_shell = json_opt_field(c, "shell") is .Some(_)
+            let shell = parse_shell_info(c, "shell")
+            attach_turn(mut core, conn_id, cid, from_seq, follow, has_shell, shell, mut extra_out)?
+        }
+        "ui.respond" => {
+            let tid = json_opt_str(c, "turnId") ?? ""
+            let req_uid = json_opt_str(c, "requestId") ?? ""
+            let .Some(t) = core.turns.active_by_id.remove(tid) else {
+                fail prefaix.core.PrefaixError.with_hint(
+                    .ConversationNotFound,
+                    "turn \"$tid\" is no longer running",
+                    "Its dialog has already closed; ask the agent again.",
+                )
+            }
+            if !t.dialogs.contains(req_uid) {
+                core.turns.active_by_id.insert(tid, move t)
+                fail prefaix.core.PrefaixError.new(.Usage, "this turn never asked for dialog \"$req_uid\"")
+            }
+            let resp: prefaix.core.UiResponse = match json_opt_field(c, "response") {
+                .Some(rc) => {
+                    if json_opt_bool(rc, "cancelled") == .Some(true) {
+                        .Cancelled
+                    } else if json_opt_bool(rc, "confirmed") is .Some(b) {
+                        .Confirmed { confirmed: b }
+                    } else if json_opt_str(rc, "value") is .Some(v) {
+                        .Value { value: v }
+                    } else {
+                        .Cancelled
+                    }
+                }
+                .None => .Cancelled
+            }
+            prefaix.core.AgentDriver.respond_ui(t.session, req_uid, resp)
+            t.answered.push(req_uid.clone())
+            let kept: Vec<str> = []
+            for d in t.dialogs { if d != req_uid { kept.push(d.clone()) } }
+            t.dialogs = kept
+            core.turns.active_by_id.insert(tid, move t)
+            "{\"ok\":true}"
+        }
+        _ => fail prefaix.core.PrefaixError.new(.Usage, "unknown operation \"$op\"")
+    }
+}
+
+priv fn attach_turn(
+    mut core: Core,
+    conn_id: u64,
+    cid: str,
+    from_seq: u64,
+    follow: bool,
+    has_shell: bool,
+    shell: prefaix.core.ShellInfo,
+    mut extra_out: Vec<Outbound>,
+) -> str fails { prefaix.core.PrefaixError } {
+    // Check active turn first, then last finished turn.
+    if core.turns.running_turn_id(cid) is .Some(active_tid) {
+        let .Some(t) = core.turns.active_by_id.remove(active_tid) else {
+            fail prefaix.core.PrefaixError.new(.ConversationNotFound, "no turn on record for \"$cid\"")
+        }
+        if follow {
+            if t.owner_conn_id is .Some(oc) && oc != conn_id {
+                core.turns.active_by_id.insert(active_tid, move t)
+                fail prefaix.core.PrefaixError.new(.ConversationBusy, "this turn is still attached to another foreground client")
+            }
+            if t.edit is .Some(_) {
+                core.turns.active_by_id.insert(active_tid, move t)
+                fail prefaix.core.PrefaixError.new(.Unsupported, "running edit turns cannot be attached from another client")
+            }
+            if has_shell && !t.status_shells.contains(shell.shell_id) {
+                t.status_shells.push(shell.shell_id.clone())
+            }
+            t.owner = .Attached
+            t.owner_conn_id = .Some(conn_id)
+        }
+        let cursor = if from_seq < 1 { 1 } else { from_seq }
+        let oldest = t.ring.oldest_seq()
+        for entry in t.ring.since(cursor) {
+            let answered = follow && entry.event is .UiRequest { id, .. } && t.answered.contains(id)
+            let ev = if answered {
+                prefaix.core.AgentEvent.Notice { level: .Info, text: "previous dialog already answered or cancelled" }
+            } else {
+                entry.event.clone()
+            }
+            extra_out.push(Outbound { conn_id, message: .Evt { turn_id: t.id.clone(), seq: entry.seq, event: ev } })
+        }
+        let tid_out = t.id.clone()
+        let conv_out = t.conversation_id.clone()
+        let edit_out = t.edit
+        core.turns.active_by_id.insert(active_tid, move t)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("turnId", tid_out)
+        w.field_u64("fromSeq", oldest)
+        if follow {
+            w.field_bool("following", true)
+            w.field_str("conversationId", conv_out)
+            if edit_out is .Some(ek) { w.field_str("edit", ek.as_str()) }
+        }
+        w.end_object()
+        return w.finish()
+    }
+
+    let .Some(finished) = core.turns.last_by_conv.get_view(cid) else {
+        fail prefaix.core.PrefaixError.with_hint(.ConversationNotFound, "no turn on record for \"$cid\"", "Run a `:` in that shell first.")
+    }
+    if follow && finished.edit is .Some(_) && has_shell && finished.shell_kind != shell.kind {
+        fail prefaix.core.PrefaixError.new(.Usage, "edit proposals can only be replayed in their original shell")
+    }
+    let cursor = if from_seq < 1 { 1 } else { from_seq }
+    let oldest = finished.ring.oldest_seq()
+    for entry in finished.ring.since(cursor) {
+        let answered = follow && entry.event is .UiRequest { id, .. } && finished.answered.contains(id)
+        let ev = if answered {
+            prefaix.core.AgentEvent.Notice { level: .Info, text: "previous dialog already answered or cancelled" }
+        } else {
+            entry.event.clone()
+        }
+        extra_out.push(Outbound { conn_id, message: .Evt { turn_id: finished.id.clone(), seq: entry.seq, event: ev } })
+    }
+    if finished.summary is .Some(sum) {
+        extra_out.push(Outbound { conn_id, message: .TurnEnd { turn_id: finished.id.clone(), summary: sum.clone() } })
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("turnId", finished.id)
+    w.field_u64("fromSeq", oldest)
+    if follow {
+        w.field_bool("following", true)
+        w.field_str("conversationId", finished.conversation_id)
+        if finished.edit is .Some(ek) { w.field_str("edit", ek.as_str()) }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn start_turn(
+    mut core: Core,
+    conn_id: u64,
+    c: std.json.Cursor,
+    forced_edit: Option<prefaix.core.EditKind>,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, prefaix.core.AgentDriver } fails { prefaix.core.PrefaixError } {
+    let raw_text = json_opt_str(c, "text") ?? ""
+    let cwd = json_opt_str(c, "cwd") ?? "/"
+    let shell = parse_shell_info(c, "shell")
+    let env = parse_env_map(c, "env") ?? Map.new()
+    let conv_id_param = json_opt_str(c, "conversationId")
+    let new_conv = json_opt_bool(c, "newConversation") ?? false
+    let execute_plan = json_opt_bool(c, "executePlan") ?? false
+    let on_disc: prefaix.core.DisconnectPolicy = match json_opt_str(c, "onDisconnect") {
+        .Some(s) => prefaix.core.disconnect_policy_from_str(s) ?? .Abort
+        .None => .Abort
+    }
+    // Distinguish explicit persona: null vs omitted vs string.
+    let persona_field_present = json_opt_field(c, "persona") is .Some(_)
+    let persona_str = json_opt_str(c, "persona")
+    let explicit_clear_persona = persona_field_present && persona_str is .None
+
+    let caps = prefaix.core.AgentDriver.capabilities()
+    if forced_edit is .Some(ek) {
+        if execute_plan || persona_field_present || (ek == .Suggest && raw_text.trim().is_empty()) {
+            fail prefaix.core.PrefaixError.new(.Usage, "invalid edit turn")
+        }
+        require_cap(caps.command_proposals, "commandProposals")?
+    }
+    if forced_edit is .None && raw_text.starts_with("/") {
+        require_cap(caps.slash_commands, "slashCommands")?
+    }
+    let requested_persona = require_persona(core, persona_str)?
+
+    if execute_plan {
+        if conv_id_param is .None || conv_id_param == .Some("") || new_conv || persona_str is .Some(_) {
+            fail prefaix.core.PrefaixError.with_hint(
+                .Usage,
+                ":go requires the active planning conversation",
+                "Use :plan <task> first, then :go without arguments.",
+            )
+        }
+    }
+
+    // Resolve or create conversation record.
+    let rec = if !new_conv && conv_id_param is .Some(cid) && !cid.is_empty() {
+        require_conv(core, cid)?
+    } else {
+        let root = workspace_root(cwd)
+        let id = next_conv_id(mut core)?
+        let created = new_record(id, prefaix.core.AgentDriver.backend_id(), root, .Some(raw_text.clone()), .None, shell.kind, host_name(), now_iso())
+        core.store.save(created)?
+        created
+    }
+
+    let prompt_text = raw_text.clone()
+    let clear_persona = explicit_clear_persona
+    if execute_plan {
+        let cur_root = workspace_root(cwd)
+        if cur_root != rec.root {
+            fail prefaix.core.PrefaixError.with_hint(
+                .Usage,
+                ":go cannot execute a plan in a different workspace",
+                "Return to ${rec.root}, or make a new plan here.",
+            )
+        }
+        if rec.persona != .Some("plan") || !rec.plan_ready {
+            fail prefaix.core.PrefaixError.with_hint(
+                .Usage,
+                "no completed plan to execute",
+                "Use :plan <task> and wait for a successful answer before :go.",
+            )
+        }
+        prompt_text = prefaix.core.PLAN_EXECUTION_PROMPT
+        clear_persona = true
+    } else {
+        rec = apply_cwd_policy(mut core, rec, cwd)?
+    }
+
+    core.turns.check_not_busy(rec.id)?
+
+    let persona: Option<prefaix.core.PersonaSpec> = if clear_persona {
+        .None
+    } else if requested_persona is .Some(p) {
+        .Some(p)
+    } else {
+        require_persona(core, rec.persona)?
+    }
+
+    // Update title / plan_ready / root before acquiring child.
+    let dirty = false
+    if rec.title == "new conversation" && rec.stats.turns == 0 {
+        rec.title = title_from(prompt_text)
+        dirty = true
+    }
+    if rec.plan_ready {
+        rec.plan_ready = false
+        dirty = true
+    }
+    if dirty {
+        rec.updated_at = now_iso()
+        core.store.save(rec)?
+    }
+
+    let native_ref = match core.pool.session(rec.id) {
+        .Some(h) => prefaix.core.AgentDriver.native_ref(h)
+        .None => rec.native.clone()
+    }
+    let session = core.pool.acquire(
+        AcquireRequest {
+            conversation_id: rec.id.clone(),
+            root: rec.root.clone(),
+            env: env.clone(),
+            title: .Some(rec.title.clone()),
+            model: rec.model.clone(),
+            thinking: rec.thinking.clone(),
+            persona: persona.clone(),
+            clear_persona: persona is .None,
+            native: .Some(native_ref),
+        },
+        core.turns.busy_conversation_ids(),
+        now_ms(),
+    )?
+
+    let updated_native = prefaix.core.AgentDriver.native_ref(session)
+    let persona_name: Option<str> = match persona {
+        .Some(p) => .Some(p.name.clone())
+        .None => .None
+    }
+    if updated_native != rec.native || persona_name != rec.persona {
+        rec.native = updated_native
+        rec.persona = persona_name
+        rec.updated_at = now_iso()
+        core.store.save(rec)?
+    }
+
+    // Handle :commit staged diff and :suggest temporary model swap.
+    let staged_diff_hash: Option<str> = .None
+    let actual_prompt = prompt_text.clone()
+    let pre_notices: Vec<prefaix.core.AgentEvent> = []
+    if forced_edit == .Some(.Commit) {
+        let diff = prefaix.context.staged_diff(cwd, env, core.config.commands.commit.max_diff_bytes)?
+        staged_diff_hash = .Some(diff.hash)
+        let dw = std.json.Writer.new()
+        dw.begin_object()
+        dw.field_str("hint", prompt_text)
+        dw.field_str("stagedDiff", diff.text)
+        dw.field_bool("truncated", diff.truncated)
+        dw.end_object()
+        let payload = dw.finish()
+        actual_prompt = "Draft a commit message from this JSON data:\n$payload"
+        if diff.truncated {
+            pre_notices.push(.Notice {
+                level: .Warn,
+                text: "staged diff truncated to ${core.config.commands.commit.max_diff_bytes} bytes; message may omit changes",
+            })
+        }
+    }
+
+    let restore_model: Option<prefaix.core.ModelRef> = .None
+    let restore_thinking: Option<str> = .None
+    if forced_edit == .Some(.Suggest) {
+        if core.config.commands.suggest.model is .Some(smodel) {
+            require_cap(caps.models, "models")?
+            let st = prefaix.core.AgentDriver.state(session)?
+            let .Some(cur_m) = st.model else {
+                fail prefaix.core.PrefaixError.new(.Unsupported, "cannot restore the current model after :suggest")
+            }
+            let models = prefaix.core.AgentDriver.list_models(session)?
+            let matched: Vec<prefaix.core.ModelRef> = []
+            for m in models {
+                if smodel == "${m.provider}/${m.id}" || smodel == m.id {
+                    matched.push(prefaix.core.ModelRef { provider: m.provider.clone(), id: m.id.clone() })
+                }
+            }
+            if matched.len() != 1 {
+                fail prefaix.core.PrefaixError.new(.ConfigInvalid, "suggest model \"$smodel\" is unavailable or ambiguous")
+            }
+            prefaix.core.AgentDriver.set_model(session, matched[0])?
+            restore_model = .Some(cur_m)
+            restore_thinking = st.thinking
+        }
+    }
+
+    let turn_id = next_turn_id(mut core)?
+    let shell_ctx = parse_context(c, shell, cwd)
+    let commit_style: Option<str> = if forced_edit == .Some(.Commit) {
+        .Some(core.config.commands.commit.style.clone())
+    } else { .None }
+
+    prefaix.core.AgentDriver.start_prompt(session, prefaix.core.PromptInput {
+        text: actual_prompt,
+        context: shell_ctx,
+        persona,
+        command_proposal: forced_edit is .Some(_),
+        commit_style,
+    })?
+
+    let turn = TurnState {
+        id: turn_id.clone(),
+        conversation_id: rec.id.clone(),
+        shell_id: shell.shell_id.clone(),
+        shell_kind: shell.kind,
+        ring: EventRing.new(core.turns.ring_bytes),
+        owner: .Attached,
+        owner_conn_id: .Some(conn_id),
+        started_at_ms: now_ms(),
+        finished: false,
+        finishing: false,
+        aborted: false,
+        edit: forced_edit,
+        status_shells: [shell.shell_id],
+        buffer: .None,
+        proposals: 0,
+        staged_diff_hash,
+        summary: .None,
+        on_disconnect: on_disc,
+        dialogs: [],
+        answered: [],
+        prompt_text,
+        root: rec.root,
+        env,
+        session,
+        restore_model,
+        restore_thinking,
+        saw_settled: false,
+        last_status: .Stop,
+        last_error: .None,
+    }
+    for n in pre_notices {
+        let _ = turn.ring.push(n)
+    }
+    core.turns.register(move turn)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("turnId", turn_id)
+    w.field_str("conversationId", rec.id)
+    w.end_object()
+    w.finish()
+}
+
+/// Advances all active turns by polling their agent sessions and emitting events / TurnEnd.
+pub fn Core.pump_turns(mut core: Core) -> Vec<Outbound> needs { std.sys.Clock, std.sys.Fs, prefaix.core.AgentDriver } {
+    let out: Vec<Outbound> = []
+    let active_ids: Vec<str> = []
+    core.turns.active_by_id.for_each { tid, _ => active_ids.push(tid.clone()) }
+
+    for tid in active_ids {
+        let .Some(t) = core.turns.active_by_id.remove(tid) else { continue }
+        let evs_res = try prefaix.core.AgentDriver.poll_events(t.session, 0)
+        match evs_res {
+            .Ok(evs) => {
+                for ev in evs {
+                    match ev {
+                        .Settled { stop_reason, error } => {
+                            t.saw_settled = true
+                            t.last_status = stop_reason
+                            t.last_error = error.clone()
+                            if t.edit is .None {
+                                push_event(mut t, ev, mut out)
+                            }
+                        }
+                        .UiRequest { id, .. } => {
+                            t.dialogs.push(id.clone())
+                            if t.owner == .Detached {
+                                cancel_detached_dialogs(mut t, mut out)
+                            } else {
+                                push_event(mut t, ev, mut out)
+                            }
+                        }
+                        .SetBuffer { text } => {
+                            if t.edit is .Some(ek) {
+                                t.proposals += 1
+                                let valid = prefaix.core.validate_command_proposal(text, "")
+                                t.buffer = match valid {
+                                    .Some(p) => {
+                                        if ek == .Commit && prefaix.core.commit_message(p.command, t.shell_kind) is .None {
+                                            .None
+                                        } else {
+                                            .Some(p.command)
+                                        }
+                                    }
+                                    .None => .None
+                                }
+                            } else {
+                                push_event(mut t, ev, mut out)
+                            }
+                        }
+                        _ => {
+                            push_event(mut t, ev, mut out)
+                        }
+                    }
+                }
+            }
+            .Err(err) => {
+                t.saw_settled = true
+                let is_ab = t.aborted
+                t.last_status = if is_ab { .Aborted } else { .Error }
+                t.last_error = if is_ab { .None } else { .Some(err.message.clone()) }
+                let _ = core.pool.note_crash(t.conversation_id, now_ms())
+                push_event(mut t, .Notice {
+                    level: if is_ab { .Info } else { .Error },
+                    text: if is_ab { "turn aborted" } else { err.message },
+                    source: .Some(prefaix.core.AgentDriver.backend_id()),
+                }, mut out)
+                if t.edit is .None {
+                    push_event(mut t, .Settled { stop_reason: t.last_status, error: t.last_error.clone() }, mut out)
+                }
+            }
+        }
+
+        if t.saw_settled {
+            finalize_turn(mut core, move t, mut out)
+        } else {
+            core.turns.active_by_id.insert(tid.clone(), move t)
+        }
+    }
+    out
+}
+
+priv fn finalize_turn(mut core: Core, move t: TurnState, mut out: Vec<Outbound>) needs { std.sys.Clock, std.sys.Fs, prefaix.core.AgentDriver } {
+    t.finishing = true
+    let summary = prefaix.core.TurnSummary {
+        turn_id: t.id.clone(),
+        status: t.last_status,
+        error: t.last_error.clone(),
+    }
+
+    // Restore :suggest temporary model if swapped.
+    if t.restore_model is .Some(rm) {
+        let r_res: Result<(), prefaix.core.PrefaixError> = try {
+            prefaix.core.AgentDriver.set_model(t.session, rm)?
+            if t.restore_thinking is .Some(rth) {
+                prefaix.core.AgentDriver.set_thinking(t.session, rth)?
+            }
+        }
+        if r_res is .Err(e) {
+            core.pool.release(t.conversation_id)
+            if summary.status != .Aborted {
+                summary = prefaix.core.TurnSummary {
+                    turn_id: t.id.clone(),
+                    status: .Error,
+                    error: .Some("could not restore the model after :suggest: ${e.message}"),
+                }
+            }
+        }
+    }
+
+    if t.edit is .Some(_) && summary.status == .Stop && (t.proposals != 1 || t.buffer is .None) {
+        summary = prefaix.core.TurnSummary {
+            turn_id: t.id.clone(),
+            status: .Error,
+            error: .Some("the edit turn did not return exactly one valid command proposal"),
+        }
+    }
+
+    // Record outcome to conversation store before notifying the client.
+    if core.store.get(t.conversation_id) is .Some(rec) {
+        let st_opt = (try prefaix.core.AgentDriver.state(t.session)).ok()
+        let last_txt: Option<str> = match try prefaix.core.AgentDriver.last_assistant_text(t.session) {
+            .Ok(v) => v
+            .Err(_) => .None
+        }
+        if summary.status == .Stop {
+            rec.stats.turns += 1
+        }
+        if st_opt is .Some(st) {
+            if st.usage is .Some(u) {
+                rec.usage = .Some(u)
+                if u.cost_usd is .Some(cu) {
+                    rec.stats.cost_usd = .Some((rec.stats.cost_usd ?? 0.0) + cu)
+                }
+                summary.usage = .Some(u)
+            }
+            if st.context_pct is .Some(p) {
+                rec.stats.last_context_pct = .Some(p)
+                summary.context_pct = .Some(p)
+            }
+            if t.restore_model is .Some(rm) {
+                rec.model = .Some(rm.clone())
+            } else if st.model is .Some(m) {
+                rec.model = .Some(m)
+            }
+            if t.restore_thinking is .Some(rth) {
+                rec.thinking = .Some(rth.clone())
+            } else if st.thinking is .Some(th) {
+                rec.thinking = .Some(th)
+            }
+        }
+        rec.native = prefaix.core.AgentDriver.native_ref(t.session)
+        let non_empty_last = match last_txt {
+            .Some(lt) => !lt.trim().is_empty()
+            .None => false
+        }
+        rec.plan_ready = t.edit is .None && rec.persona == .Some("plan") && summary.status == .Stop && non_empty_last
+        if last_txt is .Some(lt) {
+            rec.last_assistant_text = .Some(lt)
+        }
+        rec.updated_at = now_iso()
+        let save_res = try core.store.save(rec)
+        if save_res is .Err(e) {
+            let err_msg = "could not persist the turn outcome: ${e.message}"
+            summary = prefaix.core.TurnSummary {
+                turn_id: t.id.clone(),
+                status: .Error,
+                error: .Some(err_msg.clone()),
+            }
+            push_event(mut t, .Notice {
+                level: .Error,
+                text: err_msg,
+                source: .Some(prefaix.core.AgentDriver.backend_id()),
+            }, mut out)
+        }
+    }
+
+    // Update shell status files and warm spare.
+    core.last_activity_ms = now_ms()
+    let status_txt = if summary.status == .Error { STATUS_ERROR } else { STATUS_DONE }
+    write_status_for_shells(mut core, t.status_shells, t.id, status_txt, false)
+    core.pool.touch(t.conversation_id, now_ms())
+    if !core.stopping {
+        core.pool.warm_spare(t.root, t.env, now_ms())
+    }
+
+    if t.edit is .Some(_) {
+        if t.aborted {
+            summary = prefaix.core.TurnSummary { turn_id: t.id.clone(), status: .Aborted }
+        }
+        if summary.status == .Stop {
+            if t.buffer.clone() is .Some(buf) {
+                summary.buffer = .Some(buf.clone())
+                summary.staged_diff_hash = t.staged_diff_hash.clone()
+                push_event(mut t, .SetBuffer { text: buf }, mut out)
+            }
+        }
+        push_event(mut t, .Settled { stop_reason: summary.status, error: summary.error.clone() }, mut out)
+    }
+
+    let owner_conn = t.owner_conn_id
+    let tid = t.id.clone()
+    core.turns.finish_state(move t, summary.clone())
+    if owner_conn is .Some(conn_id) {
+        out.push(Outbound { conn_id, message: .TurnEnd { turn_id: tid, summary } })
+    }
+}
+
+pub fn Core.release_connection(mut core: Core, conn_id: u64) -> Vec<Outbound> needs { std.sys.Fs, prefaix.core.AgentDriver } {
+    let out: Vec<Outbound> = []
+    let tids: Vec<str> = []
+    core.turns.active_by_id.for_each { tid, t =>
+        if t.owner_conn_id == .Some(conn_id) { tids.push(tid.clone()) }
+    }
+    for tid in tids {
+        let .Some(t) = core.turns.active_by_id.remove(tid) else { continue }
+        t.owner_conn_id = .None
+        if t.on_disconnect == .Continue {
+            t.owner = .Detached
+            cancel_detached_dialogs(mut t, mut out)
+            let shells = t.status_shells.clone()
+            let turn_id = t.id.clone()
+            core.turns.active_by_id.insert(tid.clone(), move t)
+            write_status_for_shells(mut core, shells, turn_id, STATUS_RUNNING, true)
+        } else {
+            t.aborted = true
+            let _ = (try prefaix.core.AgentDriver.abort(t.session)).ok()
+            core.turns.active_by_id.insert(tid.clone(), move t)
+        }
+    }
+    out
+}
+
+pub fn Core.tick(mut core: Core, live_connections: u64) -> bool needs { std.sys.Clock, prefaix.core.AgentDriver } {
+    if core.stopping { return true }
+    let now = now_ms()
+    let _ = core.pool.sweep_idle(core.turns.busy_conversation_ids(), now)
+    if core.turns.active_count() > 0 || live_connections > 0 {
+        core.last_activity_ms = now
+        return false
+    }
+    let idle_limit_ms = core.idle_minutes * 60_000
+    if now >= core.last_activity_ms && now - core.last_activity_ms >= idle_limit_ms {
+        core.shutdown_requested = true
+        return true
+    }
+    false
+}
+
+pub fn Core.shutdown(mut core: Core) needs { prefaix.core.AgentDriver } {
+    core.stopping = true
+    let tids: Vec<str> = []
+    core.turns.active_by_id.for_each { tid, _ => tids.push(tid.clone()) }
+    for tid in tids {
+        if core.turns.active_by_id.remove(tid) is .Some(t) {
+            t.aborted = true
+            let _ = (try prefaix.core.AgentDriver.abort(t.session)).ok()
+            core.turns.active_by_id.insert(tid.clone(), move t)
+        }
+    }
+    core.pool.close_all()
+}

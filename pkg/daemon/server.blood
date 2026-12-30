@@ -1,0 +1,444 @@
+namespace prefaix.daemon
+
+const LISTENER_TOKEN: u64 = 1
+const SIGNAL_TOKEN: u64 = 2
+const FIRST_CONN_TOKEN: u64 = 10
+
+priv struct ClientConn {
+    id: u64
+    fd: std.os.Fd
+    pid: u64
+    hello_done: bool
+    read_buf: Vec<u8>
+    closed: bool
+}
+
+priv fn close_conn(move c: ClientConn) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move c.fd)
+}
+
+priv fn send_message(fd: std.os.Fd, msg: prefaix.core.DaemonMessage) -> bool needs { std.sys.Net } {
+    let encoded = prefaix.core.encode_daemon_record(msg)
+    match try std.sys.Net.send(fd, encoded) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn path_owner_uid(path: str) -> Option<u32> needs { std.sys.Process } {
+    let args: Vec<str> = match std.os.target() {
+        .MacOs => ["-f", "%u", path.clone()]
+        _ => ["-c", "%u", path.clone()]
+    }
+    let cmd = std.sys.Command {
+        program: "/usr/bin/stat",
+        args,
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 2_000_000_000,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else { return .None }
+    if out.status != (.Code { code: 0u8 }) { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(out.stdout.trim())
+    match parsed {
+        .Some(v) => .Some(v.to_u32())
+        .None => .None
+    }
+}
+
+priv fn assert_runtime_dir(paths: prefaix.core.PrefaixPaths) needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let parent = (try std.path.parent(paths.runtime_dir)).ok() ?? ""
+    if !parent.is_empty() && parent != "." && parent != paths.runtime_dir {
+        let pm = try std.sys.Fs.make_dir_all(parent)
+        if pm is .Err(e) {
+            fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "could not create runtime parent directory: ${e.kind.message()}")
+        }
+    }
+    let mk_res = try std.sys.Fs.create_dir_mode(paths.runtime_dir, 0o700u32)
+    if mk_res is .Err(e) {
+        if e.kind != .Exists {
+            fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "could not create runtime directory: ${e.kind.message()}")
+        }
+    }
+    let st_res = try std.sys.Fs.lstat(paths.runtime_dir)
+    let .Ok(st) = st_res else {
+        fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "could not inspect runtime directory: ${paths.runtime_dir}")
+    }
+    if st.kind != .Dir {
+        fail prefaix.core.PrefaixError.with_hint(
+            .DaemonUnavailable,
+            "the prefaix runtime directory must be a private directory, not a symlink or file: ${paths.runtime_dir}",
+            "Remove ${paths.runtime_dir} and let prefaix recreate it with mode 0700.",
+        )
+    }
+    if st.mode != 0u16 && (st.mode & 0o777u16) != 0o700u16 {
+        fail prefaix.core.PrefaixError.with_hint(
+            .DaemonUnavailable,
+            "the prefaix runtime directory must have mode 0700: ${paths.runtime_dir}",
+            "chmod 700 ${paths.runtime_dir}",
+        )
+    }
+    if st.mode != 0u16 {
+        if std.os.current_euid() is .Some(my_uid) {
+            let owner_ok = match path_owner_uid(paths.runtime_dir) {
+                .Some(owner) => owner == my_uid
+                .None => false
+            }
+            if !owner_ok {
+                fail prefaix.core.PrefaixError.with_hint(
+                    .DaemonUnavailable,
+                    "the prefaix runtime directory is not owned by the current user: ${paths.runtime_dir}",
+                    "Use a private directory owned by your user (mode 0700) via XDG_RUNTIME_DIR or PREFAIX_SOCKET.",
+                )
+            }
+        }
+    }
+}
+
+priv fn remove_stale_socket(paths: prefaix.core.PrefaixPaths) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { prefaix.core.PrefaixError } {
+    let exists = (try std.sys.Fs.exists(paths.socket)).ok() ?? false
+    if !exists { return }
+    let probe = try std.sys.Unix.connect(paths.socket)
+    match move probe {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            fail prefaix.core.PrefaixError.with_hint(
+                .DaemonUnavailable,
+                "another prefaix daemon is already listening on this socket",
+                "Run `prefaix daemon status`, or stop it first.",
+            )
+        }
+        .Err(_) => {
+            let _ = (try std.sys.Fs.remove(paths.socket)).ok()
+        }
+    }
+}
+
+priv fn rotate_log_if_large(paths: prefaix.core.PrefaixPaths) needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(paths.daemon_log)).ok() is .Some(st) {
+        if st.len >= 4 * 1024 * 1024 {
+            let _ = (try std.sys.Fs.rename(paths.daemon_log, "${paths.daemon_log}.1")).ok()
+        }
+    }
+}
+
+priv fn handle_client_line(
+    mut core: Core,
+    conn_id: u64,
+    mut hello_done: bool,
+    mut peer_pid: u64,
+    line: str,
+) -> (Vec<Outbound>, bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, prefaix.core.AgentDriver } {
+    let .Some(msg) = prefaix.core.parse_client_record(line) else {
+        return ([], false)
+    }
+    match msg {
+        .Hello { v, pid, .. } => {
+            if v != prefaix.core.PROTOCOL_VERSION {
+                let err = prefaix.core.PrefaixError.with_hint(
+                    .ProtocolMismatch,
+                    "this daemon speaks protocol v${prefaix.core.PROTOCOL_VERSION}, the client asked for v$v",
+                    "The client and daemon are from different versions. Stop the daemon with its original CLI, or terminate the PID recorded in daemon.lock, then retry.",
+                )
+                return ([Outbound { conn_id, message: .ResErr { id: "r0", error: err.to_info() } }], true)
+            }
+            hello_done = true
+            peer_pid = pid
+            return ([Outbound {
+                conn_id,
+                message: .Hello {
+                    v: prefaix.core.PROTOCOL_VERSION,
+                    version: core.version.clone(),
+                    pid: std.sys.Process.pid().to_u64(),
+                },
+            }], false)
+        }
+        .Req { id, op, params_json } => {
+            if !hello_done {
+                let err = prefaix.core.PrefaixError.new(.ProtocolMismatch, "send hello before any request")
+                return ([Outbound { conn_id, message: .ResErr { id, error: err.to_info() } }], false)
+            }
+            let out = core.handle_request(conn_id, id, op, params_json)
+            (out, false)
+        }
+    }
+}
+
+priv fn find_conn_slot(conns: Vec<Option<ClientConn>>, conn_id: u64) -> Option<u64> {
+    let slots = conns.view_linear()
+    for i in 0..slots.len() {
+        if slots[i] is .Some(c) {
+            if c.id == conn_id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn live_conn_count(conns: Vec<Option<ClientConn>>) -> u64 {
+    let count: u64 = 0
+    let slots = conns.view_linear()
+    for i in 0..slots.len() {
+        if slots[i] is .Some(c) {
+            if !c.closed { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn deliver_outbound(
+    mut conns: Vec<Option<ClientConn>>,
+    outbound: Vec<Outbound>,
+) -> Vec<u64> needs { std.sys.Net } {
+    let broken: Vec<u64> = []
+    for item in outbound {
+        if find_conn_slot(conns, item.conn_id) is .Some(idx) {
+            let none_val: Option<ClientConn> = .None
+            match std.mem.replace(mut conns[idx], move none_val) {
+                .Some(c) => {
+                    if !c.closed {
+                        if !send_message(c.fd, item.message) {
+                            c.closed = true
+                            broken.push(c.id)
+                        }
+                    }
+                    let old = std.mem.replace(mut conns[idx], .Some(move c))
+                    match move old {
+                        .Some(prev) => close_conn(move prev)
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    broken
+}
+
+priv fn drop_connection(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<Option<ClientConn>>,
+    mut core: Core,
+    conn_id: u64,
+) -> Vec<Outbound> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, prefaix.core.AgentDriver } {
+    if find_conn_slot(conns, conn_id) is .Some(idx) {
+        let none_val: Option<ClientConn> = .None
+        match std.mem.replace(mut conns[idx], move none_val) {
+            .Some(c) => {
+                let _ = (try std.sys.Poll.deregister_fd(mut poller, c.fd.borrow())).ok()
+                close_conn(move c)
+            }
+            .None => ()
+        }
+    }
+    core.release_connection(conn_id)
+}
+
+/// Runs the headless prefaix daemon until stopped via `daemon.stop`, idle timeout, or SIGINT/SIGTERM.
+pub fn run_daemon(
+    paths: prefaix.core.PrefaixPaths,
+    config: prefaix.core.PrefaixConfig,
+    version: str,
+    idle_minutes: u64 = DEFAULT_IDLE_MINUTES,
+) needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Unix,
+    prefaix.core.AgentDriver,
+} fails { prefaix.core.PrefaixError } {
+    std.sys.Process.ignore_sigpipe()
+    assert_runtime_dir(paths)?
+    let _ = (try std.sys.Fs.make_dir_all(paths.logs_dir)).ok()
+    let _ = (try std.sys.Fs.create_dir_mode(paths.turns_dir, 0o700u32)).ok()
+    rotate_log_if_large(paths)
+
+    let lock = try_lock(paths.lock)?
+    remove_stale_socket(paths)?
+
+    let listen_res = try std.sys.Unix.listen_with_mode(paths.socket, 64, 0o600)
+    let .Ok(listener) = move listen_res else {
+        lock.release()
+        fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "failed to bind daemon socket at ${paths.socket}")
+    }
+    let _ = (try std.sys.Net.set_nonblocking(listener, true)).ok()
+
+    let poller_res = try std.sys.Poll.open()
+    let .Ok(poller) = move poller_res else {
+        std.sys.Net.close_quiet(move listener)
+        let _ = (try std.sys.Fs.remove(paths.socket)).ok()
+        lock.release()
+        fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "failed to open poller")
+    }
+    let _ = (try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))).ok()
+
+    let sig_watcher: Option<std.sys.SignalWatcher> = match move (try std.sys.Signals.open([.Int, .Term])) {
+        .Ok(sw) => {
+            if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+                let _ = (try std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable))).ok()
+            }
+            .Some(move sw)
+        }
+        .Err(_) => .None
+    }
+
+    let core = Core.new(paths, config, version, std.sys.Clock.now() / 1_000_000, idle_minutes)
+    let conns: Vec<Option<ClientConn>> = Vec.new_linear<Option<ClientConn>>()
+    let next_conn_id: u64 = FIRST_CONN_TOKEN
+    let events: Vec<std.sys.PollEvent> = []
+    let last_tick_ms = std.sys.Clock.now() / 1_000_000
+
+    while !core.shutdown_requested {
+        let timeout_ns: u64 = if core.turns.active_count() > 0 { 10_000_000 } else { 250_000_000 }
+        events.clear()
+        let _ = (try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))).ok()
+
+        if sig_watcher is .Some(sw) {
+            if ((try std.sys.Signals.try_recv(sw)).ok() ?? .None) is .Some(_) {
+                core.shutdown_requested = true
+                break
+            }
+        }
+
+        for ev in events {
+            let tok = ev.token.raw
+            if tok == SIGNAL_TOKEN {
+                core.shutdown_requested = true
+                break
+            } else if tok == LISTENER_TOKEN {
+                // Accept all pending connections.
+                for _ in 0..32u64 {
+                    let acc = try std.sys.Net.accept_nonblocking(listener)
+                    match move acc {
+                        .Ok(cfd) => {
+                            let peer_ok = match std.os.current_euid() {
+                                .Some(my_uid) => match try std.sys.Unix.peer(cfd) {
+                                    .Ok(p) => p.uid() == my_uid
+                                    .Err(_) => false
+                                }
+                                .None => true
+                            }
+                            if !peer_ok {
+                                std.sys.Net.close_quiet(move cfd)
+                                continue
+                            }
+                            let _ = (try std.sys.Net.set_nonblocking(cfd, true)).ok()
+                            let cid = next_conn_id
+                            next_conn_id += 1
+                            let _ = (try std.sys.Poll.register_fd(mut poller, cfd.borrow(), std.sys.Token { raw: cid }, std.sys.Interest.of(.Readable))).ok()
+                            conns.push_linear(.Some(ClientConn {
+                                id: cid,
+                                fd: move cfd,
+                                pid: 0,
+                                hello_done: false,
+                                read_buf: [],
+                                closed: false,
+                            }))
+                        }
+                        .Err(_) => break
+                    }
+                }
+            } else {
+                let conn_id = tok
+                let should_close = false
+                let outbound: Vec<Outbound> = []
+                if find_conn_slot(conns, conn_id) is .Some(idx) {
+                    let none_val: Option<ClientConn> = .None
+                    match std.mem.replace(mut conns[idx], move none_val) {
+                        .Some(c) => {
+                            let chunk = std.bytes.Bytes.new()
+                            let r_res = try std.sys.Net.recv_upto(c.fd, mut chunk, 65536)
+                            match r_res {
+                                .Ok(n) => {
+                                    if n == 0 {
+                                        should_close = true
+                                    } else {
+                                        let view = chunk.view_of()
+                                        for i in 0..view.len() {
+                                            c.read_buf.push(view[i])
+                                        }
+                                        let split = prefaix.core.split_record_bytes(c.read_buf.view_of())
+                                        c.read_buf = split.rest
+                                        for line in split.lines {
+                                            let (msgs, close_after) = handle_client_line(
+                                                mut core,
+                                                c.id,
+                                                mut c.hello_done,
+                                                mut c.pid,
+                                                line,
+                                            )
+                                            for m in msgs { outbound.push(m.clone()) }
+                                            if close_after { should_close = true }
+                                        }
+                                    }
+                                }
+                                .Err(e) => {
+                                    if e.kind != .WouldBlock {
+                                        should_close = true
+                                    }
+                                }
+                            }
+                            if ev.hangup || ev.error {
+                                should_close = true
+                            }
+                            let old = std.mem.replace(mut conns[idx], .Some(move c))
+                            match move old {
+                                .Some(prev) => close_conn(move prev)
+                                .None => ()
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+
+                let broken = deliver_outbound(mut conns, outbound)
+                if should_close { broken.push(conn_id) }
+                for bid in broken {
+                    let extra = drop_connection(mut poller, mut conns, mut core, bid)
+                    let _ = deliver_outbound(mut conns, extra)
+                }
+            }
+        }
+
+        // Pump active agent turns.
+        if core.turns.active_count() > 0 {
+            let turn_msgs = core.pump_turns()
+            let broken = deliver_outbound(mut conns, turn_msgs)
+            for bid in broken {
+                let extra = drop_connection(mut poller, mut conns, mut core, bid)
+                let _ = deliver_outbound(mut conns, extra)
+            }
+        }
+
+        // Periodic idle tick (every 5 seconds).
+        let now = std.sys.Clock.now() / 1_000_000
+        if now >= last_tick_ms + 5_000 {
+            last_tick_ms = now
+            let _ = core.tick(live_conn_count(conns))
+        }
+    }
+
+    // Clean shutdown.
+    core.shutdown()
+    conns.drain_with { move opt =>
+        match move opt {
+            .Some(c) => close_conn(move c)
+            .None => ()
+        }
+    }
+    match move sig_watcher {
+        .Some(sw) => { let _ = (try std.sys.Signals.close(move sw)).ok() }
+        .None => ()
+    }
+    let _ = (try std.sys.Poll.close(mut poller)).ok()
+    std.sys.Net.close_quiet(move listener)
+    let _ = (try std.sys.Fs.remove(paths.socket)).ok()
+    lock.release()
+}

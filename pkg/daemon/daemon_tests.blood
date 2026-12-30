@@ -1,0 +1,375 @@
+namespace prefaix.daemon
+
+priv struct StubAgentState {
+    next_id: u64
+    open_count: u64
+    closed_ids: Vec<u64>
+    busy_ids: Map<u64, Vec<prefaix.core.AgentEvent>>
+    last_texts: Map<u64, str>
+    models: Map<u64, prefaix.core.ModelRef>
+    thinkings: Map<u64, str>
+    personas: Map<u64, Option<prefaix.core.PersonaSpec>>
+}
+
+priv layer StubAgent(move init: StubAgentState): prefaix.core.AgentDriver {
+    let store: std.sync.Shared<std.sync.Mutex<StubAgentState>> = std.sync.Shared.new_mutex(move init)
+
+    fn backend_id() -> str { "stub" }
+
+    fn capabilities() -> prefaix.core.Capabilities {
+        prefaix.core.Capabilities {
+            abort: true,
+            models: true,
+            thinking_levels: true,
+            compact: true,
+            slash_commands: true,
+            skills: true,
+            ui_dialogs: true,
+            personas_without_respawn: true,
+            command_proposals: true,
+        }
+    }
+
+    fn probe() -> prefaix.core.ProbeResult {
+        prefaix.core.ProbeResult { installed: true, usable: true, version: .Some("stub/1") }
+    }
+
+    fn open(opts: prefaix.core.OpenOptions) -> prefaix.core.SessionHandle fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut s =>
+            s.next_id += 1
+            s.open_count += 1
+            let id = s.next_id
+            s.models.insert(id, opts.model.clone() ?? prefaix.core.ModelRef { provider: "fake", id: "fake-fast" })
+            s.thinkings.insert(id, opts.thinking.clone() ?? "off")
+            s.personas.insert(id, opts.persona.clone())
+            prefaix.core.SessionHandle { id }
+        }
+    }
+
+    fn is_alive(h: prefaix.core.SessionHandle) -> bool {
+        store.with_mutex { s => !s.closed_ids.contains(h.id) }
+    }
+
+    fn native_ref(h: prefaix.core.SessionHandle) -> prefaix.core.NativeRef {
+        prefaix.core.NativeRef { session_id: .Some("stub-${h.id}") }
+    }
+
+    fn start_prompt(h: prefaix.core.SessionHandle, input: prefaix.core.PromptInput) fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut s =>
+            let evs: Vec<prefaix.core.AgentEvent> = if input.command_proposal {
+                [
+                    .TurnStart,
+                    .TextDelta { block: 0, text: "Suggested command." },
+                    .TextEnd { block: 0 },
+                    .SetBuffer { text: "git status" },
+                    .Settled { stop_reason: .Stop },
+                ]
+            } else {
+                [
+                    .TurnStart,
+                    .TextDelta { block: 0, text: "Reply to: ${input.text}" },
+                    .TextEnd { block: 0 },
+                    .Usage { input: 20, output: 10, cost_usd: .Some(0.001) },
+                    .Settled { stop_reason: .Stop },
+                ]
+            }
+            s.last_texts.insert(h.id, "Reply to: ${input.text}")
+            s.busy_ids.insert(h.id, evs)
+        }
+    }
+
+    fn poll_events(h: prefaix.core.SessionHandle, _timeout_ms: u64) -> Vec<prefaix.core.AgentEvent> fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut s =>
+            match s.busy_ids.remove(h.id) {
+                .Some(evs) => evs
+                .None => []
+            }
+        }
+    }
+
+    fn abort(h: prefaix.core.SessionHandle) fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut s =>
+            s.busy_ids.insert(h.id, [.Settled { stop_reason: .Aborted }])
+        }
+    }
+
+    fn respond_ui(_h: prefaix.core.SessionHandle, _request_id: str, _response: prefaix.core.UiResponse) {}
+
+    fn state(h: prefaix.core.SessionHandle) -> prefaix.core.AgentState fails { prefaix.core.PrefaixError } {
+        store.with_mutex { s =>
+            let model: Option<prefaix.core.ModelRef> = match s.models.get_view(h.id) { .Some(m) => .Some(m.to_owned()), .None => .None }
+            let thinking: Option<str> = match s.thinkings.get_view(h.id) { .Some(t) => .Some(t.to_owned()), .None => .None }
+            prefaix.core.AgentState {
+                model,
+                thinking,
+                busy: s.busy_ids.contains(h.id),
+                usage: .Some(prefaix.core.Usage { input: 20, output: 10, cost_usd: .Some(0.001) }),
+                context_pct: .Some(5.0),
+            }
+        }
+    }
+
+    fn list_models(_h: prefaix.core.SessionHandle) -> Vec<prefaix.core.ModelInfo> fails { prefaix.core.PrefaixError } {
+        [
+            prefaix.core.ModelInfo { provider: "fake", id: "fake-fast" },
+            prefaix.core.ModelInfo { provider: "fake", id: "fake-slow" },
+        ]
+    }
+
+    fn set_model(h: prefaix.core.SessionHandle, model: prefaix.core.ModelRef) fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut s => s.models.insert(h.id, model.clone()) }
+    }
+
+    fn list_thinking_levels(_h: prefaix.core.SessionHandle) -> Vec<str> fails { prefaix.core.PrefaixError } {
+        ["off", "low", "medium", "high"]
+    }
+
+    fn set_thinking(h: prefaix.core.SessionHandle, level: str) fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut s => s.thinkings.insert(h.id, level.clone()) }
+    }
+
+    fn list_commands(_h: prefaix.core.SessionHandle) -> Vec<prefaix.core.AgentCommand> fails { prefaix.core.PrefaixError } {
+        [prefaix.core.AgentCommand { name: "review", kind: .Skill, description: .Some("Review diff") }]
+    }
+
+    fn compact(_h: prefaix.core.SessionHandle, _focus: Option<str>) -> prefaix.core.CompactResult fails { prefaix.core.PrefaixError } {
+        prefaix.core.CompactResult { summary: .Some("compacted"), tokens_before: .Some(30) }
+    }
+
+    fn last_assistant_text(h: prefaix.core.SessionHandle) -> Option<str> fails { prefaix.core.PrefaixError } {
+        store.with_mutex { s =>
+            match s.last_texts.get_view(h.id) {
+                .Some(t) => .Some(t.to_owned())
+                .None => .None
+            }
+        }
+    }
+
+    fn set_persona(h: prefaix.core.SessionHandle, persona: Option<prefaix.core.PersonaSpec>) fails { prefaix.core.PrefaixError } {
+        store.with_mutex { mut s => s.personas.insert(h.id, persona.clone()) }
+    }
+
+    fn rename(_h: prefaix.core.SessionHandle, _title: str) fails { prefaix.core.PrefaixError } {}
+
+    fn close(h: prefaix.core.SessionHandle) {
+        store.with_mutex { mut s => s.closed_ids.push(h.id) }
+    }
+}
+
+priv fn make_stub_state() -> StubAgentState {
+    StubAgentState {
+        next_id: 0,
+        open_count: 0,
+        closed_ids: [],
+        busy_ids: Map.new(),
+        last_texts: Map.new(),
+        models: Map.new(),
+        thinkings: Map.new(),
+        personas: Map.new(),
+    }
+}
+
+priv fn test_paths() -> prefaix.core.PrefaixPaths fails { prefaix.core.PrefaixError } {
+    let env: Map<str, str> = Map.new()
+    env.insert("XDG_CONFIG_HOME", "/tmp/c")
+    env.insert("XDG_STATE_HOME", "/tmp/d")
+    env.insert("XDG_RUNTIME_DIR", "/tmp/r")
+    prefaix.core.resolve_paths(env, "/tmp/h", 1000, .Linux)?
+}
+
+test "title_from strips leading colon and clamps at 60 bytes" {
+    assert title_from(": how does git bisect work?\nsecond line") == "how does git bisect work?"
+    assert title_from("   multiple   spaces\t\there  ") == "multiple spaces here"
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let t = title_from(long)
+    assert t.ends_with("…")
+    assert t.len() <= 62
+}
+
+test "ConversationStore saves, lists newest-first, searches, and quarantines corrupt JSON" {
+    let paths = test_paths()?
+    provide { std.sys.MemFs } {
+        let store = ConversationStore.new(paths)
+        let id1 = "c_01J00000000000000000000001"
+        let id2 = "c_01J00000000000000000000002"
+        let id_bad = "c_01J00000000000000000000003"
+        let r1 = new_record(id1, "fake", "/repo/a", .Some("alpha task"), .None, .Zsh, "box", "2026-01-01T00:00:01Z")
+        let r2 = new_record(id2, "fake", "/repo/b", .Some("beta task"), .None, .Fish, "box", "2026-01-01T00:00:05Z")
+        store.save(r1)?
+        store.save(r2)?
+
+        let all = store.list()
+        assert all.len() == 2
+        assert all[0].id == id2
+        assert all[1].id == id1
+
+        let found = store.search("ALPHA", 10)
+        assert found.len() == 1 && found[0].id == id1
+
+        // Corrupt file gets quarantined rather than breaking list().
+        let bad_file = prefaix.core.conversation_file(paths, id_bad)?
+        std.sys.Fs.write_atomic(bad_file, "{not json")?
+        assert store.get(id_bad) is .None
+        assert std.sys.Fs.exists(std.path.join(paths.conversations_dir, ".corrupt/$id_bad.json"))?
+    }
+}
+
+test "EventRing evicts oldest non-settled entries while pinning Settled" {
+    let ring = EventRing.new(120)
+    let _ = ring.push(.TurnStart)
+    let _ = ring.push(.TextDelta { block: 0, text: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" })
+    let _ = ring.push(.TextDelta { block: 0, text: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" })
+    let s_seq = ring.push(.Settled { stop_reason: .Stop })
+    assert ring.settled_seq == .Some(s_seq)
+    assert ring.oldest_seq() > 1
+    let tail = ring.since(s_seq)
+    assert tail.len() == 1
+    assert tail[0].event is .Settled { .. }
+}
+
+test "AgentPool reuses warm children, respawns on env drift, and evicts LRU" {
+    let config = prefaix.core.default_config()
+    config.pool.max_children = 2
+    config.pool.spare = false
+    provide { StubAgent(make_stub_state()) } {
+        let pool = AgentPool.new(config)
+        let env1: Map<str, str> = Map.new()
+        env1.insert("PATH", "/usr/bin")
+
+        let h1 = pool.acquire(AcquireRequest { conversation_id: "c1", root: "/r", env: env1.clone() }, [], 1000)?
+        let h1_again = pool.acquire(AcquireRequest { conversation_id: "c1", root: "/r", env: env1.clone() }, [], 1100)?
+        assert h1 == h1_again
+
+        // Env drift forces respawn.
+        let env2: Map<str, str> = Map.new()
+        env2.insert("PATH", "/opt/bin")
+        let h1_new = pool.acquire(AcquireRequest { conversation_id: "c1", root: "/r", env: env2 }, [], 1200)?
+        assert h1_new != h1
+
+        // Fill pool and evict LRU (c1 at 1200 < c2 at 1300).
+        let _ = pool.acquire(AcquireRequest { conversation_id: "c2", root: "/r", env: env1.clone() }, [], 1300)?
+        let _ = pool.acquire(AcquireRequest { conversation_id: "c3", root: "/r", env: env1.clone() }, [], 1400)?
+        assert pool.stats().children == 2
+        assert pool.session("c1") is .None
+        assert pool.session("c2") is .Some(_)
+        assert pool.session("c3") is .Some(_)
+    }
+}
+
+test "Core executes full turn.start, turn.suggest, conv.list, and status.get lifecycle" {
+    let paths = test_paths()?
+    let config = prefaix.core.default_config()
+    config.pool.spare = false
+    provide {
+        std.sys.MemFs
+        std.sys.Clock.Fixed
+        std.sys.Env.Test
+        std.sys.Process.Test
+        std.sys.Random.Live
+        StubAgent(make_stub_state())
+    } {
+        let core = Core.new(paths, config, "0.1.0", 0, 30)
+
+        // Ping
+        let ping_out = core.handle_request(1, "r1", "daemon.ping", "{}")
+        assert ping_out.len() == 1
+        assert ping_out[0].message is .ResOk { .. }
+
+        // Start a regular turn
+        let start_params = "{\"text\":\"explain git\",\"cwd\":\"/tmp\",\"shell\":{\"kind\":\"zsh\",\"version\":\"5.9\",\"shellId\":\"1-1-a\",\"pid\":1},\"env\":{},\"context\":{\"recent\":[],\"os\":\"linux\",\"term\":{\"cols\":80,\"rows\":24,\"colors\":256}}}"
+        let start_out = core.handle_request(1, "r2", "turn.start", start_params)
+        assert start_out.len() == 1
+        let conv_id = match start_out[0].message {
+            .ResOk { data_json, .. } => {
+                let c = std.json.Cursor.new(data_json)
+                json_opt_str(c, "conversationId") ?? ""
+            }
+            _ => ""
+        }
+        assert !conv_id.is_empty()
+
+        // Pump turn to completion
+        let pumped = core.pump_turns()
+        let saw_text = false
+        let saw_end = false
+        for m in pumped {
+            if m.message is .Evt { event: .TextDelta { .. }, .. } { saw_text = true }
+            if m.message is .TurnEnd { summary, .. } {
+                assert summary.status == .Stop
+                saw_end = true
+            }
+        }
+        assert saw_text && saw_end
+
+        // Conversation persisted with turns == 1
+        let stored = core.store.get(conv_id)
+        assert stored is .Some(_)
+        if stored is .Some(rec) {
+            assert rec.stats.turns == 1
+            assert rec.last_assistant_text == .Some("Reply to: explain git")
+        }
+
+        // :suggest edit turn returns buffer in TurnEnd summary
+        let sug_params = "{\"conversationId\":\"$conv_id\",\"text\":\"check git status\",\"cwd\":\"/tmp\",\"shell\":{\"kind\":\"zsh\",\"version\":\"5.9\",\"shellId\":\"1-1-a\",\"pid\":1},\"env\":{},\"context\":{\"recent\":[],\"os\":\"linux\",\"term\":{\"cols\":80,\"rows\":24,\"colors\":256}}}"
+        let sug_out = core.handle_request(1, "r3", "turn.suggest", sug_params)
+        assert sug_out.len() == 1
+        assert sug_out[0].message is .ResOk { .. }
+        let sug_pumped = core.pump_turns()
+        let got_buf = false
+        for m in sug_pumped {
+            if m.message is .TurnEnd { summary, .. } {
+                if summary.buffer == .Some("git status") { got_buf = true }
+            }
+        }
+        assert got_buf
+    }
+}
+
+test "TurnManager.finish_state enforces retained_turns garbage collection" {
+    let tm = TurnManager.new(4096, 2)
+    let convs: Vec<str> = ["c1", "c2", "c3", "c4"]
+    for i in 0..convs.len() {
+        let cid = convs[i]
+        let tid = "t$i"
+        let t = TurnState {
+            id: tid.clone(),
+            conversation_id: cid.clone(),
+            shell_id: "s1",
+            shell_kind: .Zsh,
+            ring: EventRing.new(1024),
+            owner: .Attached,
+            owner_conn_id: .Some(1),
+            started_at_ms: 1000 + i * 100,
+            finished: false,
+            finishing: false,
+            aborted: false,
+            edit: .None,
+            status_shells: [],
+            buffer: .None,
+            proposals: 0,
+            staged_diff_hash: .None,
+            summary: .None,
+            on_disconnect: .Abort,
+            dialogs: [],
+            answered: [],
+            prompt_text: "hi",
+            root: "/tmp",
+            env: Map.new(),
+            session: prefaix.core.SessionHandle { id: i + 1 },
+            restore_model: .None,
+            restore_thinking: .None,
+            saw_settled: true,
+            last_status: .Stop,
+            last_error: .None,
+        }
+        tm.active_by_conv.insert(cid.clone(), tid.clone())
+        tm.finish_state(move t, prefaix.core.TurnSummary { turn_id: tid, status: .Stop })
+    }
+    assert tm.active_by_conv.is_empty()
+    assert tm.last_by_conv.len() == 2
+    assert tm.last_by_conv.get_view("c1") is .None
+    assert tm.last_by_conv.get_view("c2") is .None
+    assert tm.last_by_conv.get_view("c3") is .Some(_)
+    assert tm.last_by_conv.get_view("c4") is .Some(_)
+}
+

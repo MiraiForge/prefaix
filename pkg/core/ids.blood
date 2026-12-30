@@ -1,0 +1,187 @@
+namespace prefaix.core
+
+const CROCKFORD: [u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+const TIME_CHARS: u64 = 10
+const RANDOM_CHARS: u64 = 16
+const MAX_TIME: u64 = 281_474_976_710_655 // 2^48 - 1
+
+priv fn crockford_val(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u64())
+    }
+    if b >= 'A' && b <= 'H' {
+        return .Some((b - 'A').to_u64() + 10)
+    }
+    if b == 'J' || b == 'K' {
+        return .Some((b - 'J').to_u64() + 18)
+    }
+    if b == 'M' || b == 'N' {
+        return .Some((b - 'M').to_u64() + 20)
+    }
+    if b >= 'P' && b <= 'T' {
+        return .Some((b - 'P').to_u64() + 22)
+    }
+    if b >= 'V' && b <= 'Z' {
+        return .Some((b - 'V').to_u64() + 27)
+    }
+    .None
+}
+
+pub fn is_ulid(s: str) -> bool {
+    if s.len() != 26 { return false }
+    let first = s.byte(0)
+    if first < '0' || first > '7' { return false }
+    for i in 1..26u64 {
+        if crockford_val(s.byte(i)) is .None { return false }
+    }
+    true
+}
+
+pub fn is_conversation_id(s: str) -> bool {
+    if s.len() != 28 || !s.starts_with("c_") { return false }
+    let body: view str = s[2..]
+    is_ulid(body.to_owned())
+}
+
+pub fn is_turn_id(s: str) -> bool {
+    if s.len() != 28 || !s.starts_with("t_") { return false }
+    let body: view str = s[2..]
+    is_ulid(body.to_owned())
+}
+
+/// Validates `<pid>-<epoch>-<rand>` matching `^[1-9][0-9]{0,9}-[0-9]{1,16}-[A-Za-z0-9]{1,32}$`.
+pub fn is_shell_id(s: str) -> bool {
+    let n = s.len()
+    if n < 5 || n > 60 { return false }
+    let i: u64 = 0
+    // pid: [1-9][0-9]{0,9}
+    if i >= n { return false }
+    let b0 = s.byte(i)
+    if b0 < '1' || b0 > '9' { return false }
+    i += 1
+    let pid_digits: u64 = 1
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        pid_digits += 1
+        i += 1
+    }
+    if pid_digits > 10 || i >= n || s.byte(i) != '-' { return false }
+    i += 1
+    // epoch: [0-9]{1,16}
+    let epoch_digits: u64 = 0
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        epoch_digits += 1
+        i += 1
+    }
+    if epoch_digits == 0 || epoch_digits > 16 || i >= n || s.byte(i) != '-' { return false }
+    i += 1
+    // rand: [A-Za-z0-9]{1,32}
+    let rand_chars: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        if !ok { return false }
+        rand_chars += 1
+        i += 1
+    }
+    rand_chars >= 1 && rand_chars <= 32
+}
+
+pub fn ulid_time(id: str) -> u64 fails { PrefaixError } {
+    if !is_ulid(id) {
+        fail PrefaixError.new(.Usage, "Not a ULID: $id")
+    }
+    let time: u64 = 0
+    for i in 0..TIME_CHARS {
+        let digit = crockford_val(id.byte(i)) ?? 0
+        time = time * 32 + digit
+    }
+    time
+}
+
+/// Monotonic ULID generator storing an 80-bit random part as (hi: u16, lo: u64).
+@derive(Copy)
+pub struct UlidGen {
+    priv has_last: bool = false
+    priv last_time: u64 = 0
+    priv rand_hi: u16 = 0
+    priv rand_lo: u64 = 0
+}
+
+pub fn UlidGen.new() -> UlidGen {
+    UlidGen {}
+}
+
+priv fn encode_ulid(time: u64, rand_hi: u16, rand_lo: u64) -> str {
+    let buf: [u8; 26] = [0; 26]
+    let t = time
+    let ti: u64 = TIME_CHARS
+    while ti > 0 {
+        ti -= 1
+        buf[ti] = CROCKFORD[t & 31]
+        t = t >> 5
+    }
+    // 80-bit random encoded into buf[10..26]: low 64 bits + high 16 bits.
+    let lo = rand_lo
+    let hi = rand_hi.to_u64()
+    let ri: u64 = RANDOM_CHARS
+    while ri > 0 {
+        ri -= 1
+        buf[TIME_CHARS + ri] = CROCKFORD[lo & 31]
+        // Shift 80-bit (hi, lo) right by 5 bits
+        lo = (lo >> 5) | ((hi & 31) << 59)
+        hi = hi >> 5
+    }
+    std.text.from_utf8_slice(buf) ?? ""
+}
+
+pub fn UlidGen.next(mut g: UlidGen, now_ms: u64, rand_bytes: [u8; 10]) -> str fails { PrefaixError } {
+    if now_ms > MAX_TIME {
+        fail PrefaixError.new(.Internal, "ULID time out of range: $now_ms")
+    }
+    if g.has_last && now_ms <= g.last_time {
+        if g.rand_lo == std.u64.MAX {
+            if g.rand_hi == std.u16.MAX {
+                fail PrefaixError.new(.Internal, "ULID random component overflowed")
+            }
+            g.rand_hi += 1
+            g.rand_lo = 0
+        } else {
+            g.rand_lo += 1
+        }
+    } else {
+        g.has_last = true
+        g.last_time = now_ms
+        g.rand_hi = (rand_bytes[0].to_u16() << 8) | rand_bytes[1].to_u16()
+        let lo: u64 = 0
+        for i in 2..10u64 {
+            lo = (lo << 8) | rand_bytes[i].to_u64()
+        }
+        g.rand_lo = lo
+    }
+    encode_ulid(g.last_time, g.rand_hi, g.rand_lo)
+}
+
+pub fn UlidGen.next_conversation_id(mut g: UlidGen, now_ms: u64, rand_bytes: [u8; 10]) -> str fails { PrefaixError } {
+    let id = g.next(now_ms, rand_bytes)?
+    "c_$id"
+}
+
+pub fn UlidGen.next_turn_id(mut g: UlidGen, now_ms: u64, rand_bytes: [u8; 10]) -> str fails { PrefaixError } {
+    let id = g.next(now_ms, rand_bytes)?
+    "t_$id"
+}
+
+@derive(Copy)
+pub struct RequestIdGen {
+    priv seq: u64 = 0
+}
+
+pub fn RequestIdGen.new() -> RequestIdGen {
+    RequestIdGen {}
+}
+
+pub fn RequestIdGen.next(mut g: RequestIdGen) -> str {
+    g.seq += 1
+    let n = g.seq
+    "r$n"
+}

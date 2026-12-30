@@ -1,0 +1,325 @@
+namespace prefaix.agents
+
+pub const FAKE_ID: str = "fake"
+
+pub fn fake_capabilities() -> prefaix.core.Capabilities {
+    prefaix.core.Capabilities {
+        steer: true,
+        follow_up: true,
+        abort: true,
+        models: true,
+        thinking_levels: true,
+        compact: true,
+        slash_commands: true,
+        skills: true,
+        ui_dialogs: true,
+        context_sections: true,
+        personas_without_respawn: true,
+        command_proposals: true,
+        handoff_tui: false,
+    }
+}
+
+pub fn fake_models() -> Vec<prefaix.core.ModelInfo> {
+    [
+        prefaix.core.ModelInfo {
+            provider: "fake",
+            id: "fake-fast",
+            name: .Some("Fake (fast)"),
+            context_window: .Some(200_000),
+            reasoning: .None,
+        },
+        prefaix.core.ModelInfo {
+            provider: "fake",
+            id: "fake-slow",
+            name: .Some("Fake (slow, thorough)"),
+            context_window: .Some(200_000),
+            reasoning: .Some(true),
+        },
+    ]
+}
+
+pub fn fake_thinking_levels() -> Vec<str> {
+    ["off", "low", "medium", "high"]
+}
+
+pub fn fake_commands() -> Vec<prefaix.core.AgentCommand> {
+    [
+        prefaix.core.AgentCommand { name: "review", kind: .Skill, description: .Some("Review the current diff") },
+        prefaix.core.AgentCommand { name: "explain", kind: .Template, description: .Some("Explain a file") },
+        prefaix.core.AgentCommand { name: "init-rules", kind: .Extension, description: .Some("Write agent rules") },
+    ]
+}
+
+pub struct FakeSession {
+    pub session_id: str
+    pub title: str
+    pub root: str
+    pub model: prefaix.core.ModelRef
+    pub thinking: str
+    pub persona: Option<prefaix.core.PersonaSpec>
+    pub usage: prefaix.core.Usage
+    pub context_pct: f64
+    pub scenario_name: str
+    pub command_proposal: Option<str>
+    pub closed: bool
+    pub busy: bool
+    pub aborted: bool
+    pub steps: Vec<ScenarioStep>
+    pub step_idx: u64
+    pub saw_usage: bool
+    pub last_prompt_len: u64
+    pub blocks: Map<u64, str>
+    pub last_block: Option<u64>
+    pub pending_ui: Option<str>
+    pub ui_answers: Map<str, prefaix.core.UiResponse>
+}
+
+pub fn FakeSession.new(
+    session_id: str,
+    options: prefaix.core.OpenOptions,
+    scenario_name: str,
+    command_proposal: Option<str>,
+) -> FakeSession {
+    let model = options.model.clone() ?? prefaix.core.ModelRef { provider: "fake", id: "fake-fast" }
+    let thinking = options.thinking.clone() ?? "off"
+    let title = options.title.clone() ?? session_id.clone()
+    FakeSession {
+        session_id: session_id.clone(),
+        title,
+        root: options.root.clone(),
+        model,
+        thinking,
+        persona: options.persona.clone(),
+        usage: prefaix.core.Usage { input: 0, output: 0, cost_usd: .Some(0.0) },
+        context_pct: 0.0,
+        scenario_name: scenario_name.clone(),
+        command_proposal: command_proposal.clone(),
+        closed: false,
+        busy: false,
+        aborted: false,
+        steps: [],
+        step_idx: 0,
+        saw_usage: false,
+        last_prompt_len: 0,
+        blocks: Map.new(),
+        last_block: .None,
+        pending_ui: .None,
+        ui_answers: Map.new(),
+    }
+}
+
+pub fn FakeSession.start_prompt(mut s: FakeSession, input: prefaix.core.PromptInput) fails { prefaix.core.PrefaixError } {
+    if s.closed {
+        fail prefaix.core.PrefaixError.new(.AgentUnavailable, "fake session is closed")
+    }
+    if s.busy {
+        fail prefaix.core.PrefaixError.new(.ConversationBusy, "fake session already has a turn running")
+    }
+    s.busy = true
+    s.aborted = false
+    s.blocks = Map.new()
+    s.last_block = .None
+    s.pending_ui = .None
+    s.saw_usage = false
+    s.last_prompt_len = input.text.len()
+    if input.persona is .Some(p) {
+        s.persona = .Some(p.clone())
+    }
+    if input.command_proposal && s.command_proposal is .Some(prop) {
+        let cmd_text = match input.commit_style {
+            .Some(_) => prefaix.core.commit_command("feat: draft staged changes", input.context.shell.kind)
+            .None => prop.clone()
+        }
+        s.steps = [
+            .Event { event: .TurnStart },
+            .Event { event: .TextDelta { block: 0, text: "Review this fake command before pressing Enter." } },
+            .Event { event: .TextEnd { block: 0 } },
+            .Event { event: .SetBuffer { text: cmd_text } },
+        ]
+    } else {
+        s.steps = scenario_steps(s.scenario_name)?
+    }
+    s.step_idx = 0
+}
+
+priv fn record_event(mut s: FakeSession, ev: prefaix.core.AgentEvent) {
+    match ev {
+        .TextDelta { block, text } => {
+            let prev = match s.blocks.get_view(block) {
+                .Some(v) => v.to_owned()
+                .None => ""
+            }
+            s.blocks.insert(block, "$prev$text")
+        }
+        .TextEnd { block } => {
+            s.last_block = .Some(block)
+        }
+        .UiRequest { id, .. } => {
+            s.pending_ui = .Some(id.clone())
+        }
+        .Usage { input, output, cost_usd, .. } => {
+            s.usage.input += input
+            s.usage.output += output
+            let prev_cost = s.usage.cost_usd ?? 0.0
+            let add_cost = cost_usd ?? 0.0
+            s.usage.cost_usd = .Some(prev_cost + add_cost)
+            let used = (s.usage.input + s.usage.output).to_f64() / 200_000.0
+            let clamped = if used > 1.0 { 1.0 } else { used }
+            s.context_pct = clamped * 100.0
+        }
+        .Settled { .. } => {
+            s.busy = false
+        }
+        _ => ()
+    }
+}
+
+/// Advances the scripted fake turn by one step (or settles on abort / completion).
+pub fn FakeSession.poll_events(mut s: FakeSession) -> Vec<prefaix.core.AgentEvent> {
+    if !s.busy {
+        return []
+    }
+    if s.aborted {
+        let ev = prefaix.core.AgentEvent.Settled { stop_reason: .Aborted }
+        record_event(mut s, ev)
+        return [ev]
+    }
+    if s.step_idx < s.steps.len() {
+        let step = s.steps[s.step_idx].clone()
+        match step {
+            .AwaitUi { into } => {
+                let .Some(uid) = s.pending_ui.clone() else {
+                    s.step_idx += 1
+                    return []
+                }
+                let ans_opt = s.ui_answers.remove(uid)
+                let .Some(ans) = ans_opt else {
+                    // Still waiting for respond_ui.
+                    return []
+                }
+                s.pending_ui = .None
+                s.step_idx += 1
+                let out: Vec<prefaix.core.AgentEvent> = []
+                if into is .Some(spec) {
+                    let ans_s = answer_text(ans)
+                    let ev1 = prefaix.core.AgentEvent.TextDelta {
+                        block: spec.block,
+                        text: "${spec.prefix}$ans_s${spec.suffix}",
+                    }
+                    let ev2 = prefaix.core.AgentEvent.TextEnd { block: spec.block }
+                    record_event(mut s, ev1)
+                    record_event(mut s, ev2)
+                    out.push(ev1)
+                    out.push(ev2)
+                }
+                return out
+            }
+            .Event { event } => {
+                s.step_idx += 1
+                if event is .Usage { .. } { s.saw_usage = true }
+                record_event(mut s, event)
+                return [event]
+            }
+        }
+    }
+
+    // End of steps without explicit Settled: emit synthetic usage if needed, then Settled.
+    let out: Vec<prefaix.core.AgentEvent> = []
+    if !s.saw_usage {
+        let out_chars: u64 = 0
+        s.blocks.for_each { _, txt =>
+            out_chars += txt.len()
+        }
+        let inp = s.last_prompt_len + 40
+        let cost = inp.to_f64() * 0.00000015 + out_chars.to_f64() * 0.0000006
+        let u_ev = prefaix.core.AgentEvent.Usage { input: inp, output: out_chars, cost_usd: .Some(cost) }
+        record_event(mut s, u_ev)
+        out.push(u_ev)
+        s.saw_usage = true
+    }
+    let settled = prefaix.core.AgentEvent.Settled { stop_reason: .Stop }
+    record_event(mut s, settled)
+    out.push(settled)
+    out
+}
+
+pub fn FakeSession.abort(mut s: FakeSession) {
+    if s.busy {
+        s.aborted = true
+    }
+}
+
+pub fn FakeSession.respond_ui(mut s: FakeSession, request_id: str, resp: prefaix.core.UiResponse) {
+    s.ui_answers.insert(request_id.clone(), resp.clone())
+}
+
+pub fn FakeSession.state(s: FakeSession) -> prefaix.core.AgentState {
+    prefaix.core.AgentState {
+        model: .Some(s.model.clone()),
+        thinking: .Some(s.thinking.clone()),
+        busy: s.busy,
+        usage: .Some(s.usage),
+        context_pct: .Some(s.context_pct),
+        name: .Some(s.title.clone()),
+    }
+}
+
+pub fn FakeSession.set_model(mut s: FakeSession, model: prefaix.core.ModelRef) fails { prefaix.core.PrefaixError } {
+    let ok = for m in fake_models() {
+        if m.provider == model.provider && m.id == model.id { break true }
+    } else { false }
+    if !ok {
+        fail prefaix.core.PrefaixError.with_hint(
+            .AgentError,
+            "fake backend has no model ${model.provider}/${model.id}",
+            "Known models: fake/fake-fast, fake/fake-slow",
+        )
+    }
+    s.model = model.clone()
+}
+
+pub fn FakeSession.set_thinking(mut s: FakeSession, level: str) fails { prefaix.core.PrefaixError } {
+    let ok = for lv in fake_thinking_levels() {
+        if lv == level { break true }
+    } else { false }
+    if !ok {
+        fail prefaix.core.PrefaixError.with_hint(
+            .AgentError,
+            "fake backend has no thinking level \"$level\"",
+            "Known levels: off, low, medium, high",
+        )
+    }
+    s.thinking = level.clone()
+}
+
+pub fn FakeSession.compact(mut s: FakeSession, focus: Option<str>) -> prefaix.core.CompactResult {
+    let tokens = s.usage.input + s.usage.output
+    s.usage = prefaix.core.Usage { input: 0, output: 0, cost_usd: .Some(0.0) }
+    s.context_pct = 0.0
+    s.blocks = Map.new()
+    s.last_block = .None
+    let suffix = match focus {
+        .Some(f) if !f.is_empty() => " around $f"
+        _ => ""
+    }
+    prefaix.core.CompactResult {
+        summary: .Some("fake: compacted $tokens tokens$suffix"),
+        tokens_before: .Some(tokens),
+    }
+}
+
+pub fn FakeSession.last_assistant_text(s: FakeSession) -> Option<str> {
+    let .Some(b) = s.last_block else { return .None }
+    if s.blocks.get_view(b) is .Some(v) {
+        let txt = v.to_owned()
+        if !txt.is_empty() { return .Some(txt) }
+    }
+    .None
+}
+
+pub fn FakeSession.close(mut s: FakeSession) {
+    s.closed = true
+    s.aborted = true
+    s.busy = false
+}

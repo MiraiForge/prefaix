@@ -1,0 +1,619 @@
+namespace prefaix.core
+
+pub const PROTOCOL_VERSION: u64 = 2
+
+pub const PLAN_EXECUTION_PROMPT: str = "Execute the plan above. Use the normal tools to implement it."
+
+pub fn is_operation_name(op: str) -> bool {
+    match op {
+        "turn.start"
+        | "turn.suggest"
+        | "turn.commit"
+        | "turn.abort"
+        | "turn.detach"
+        | "ui.respond"
+        | "turn.attach"
+        | "conv.new"
+        | "conv.select"
+        | "conv.previous"
+        | "conv.list"
+        | "conv.get"
+        | "conv.rename"
+        | "conv.rm"
+        | "conv.lastText"
+        | "conv.compact"
+        | "model.list"
+        | "model.set"
+        | "thinking.list"
+        | "thinking.set"
+        | "commands.list"
+        | "status.get"
+        | "daemon.ping"
+        | "daemon.stop" => true
+        _ => false
+    }
+}
+
+@derive(Eq, Show)
+pub struct SplitRecords {
+    pub lines: Vec<str>
+    pub rest: str
+}
+
+/// Splits a chunk into complete records on LF alone, stripping trailing CR while
+/// keeping bare CR and U+2028/U+2029 intact.
+pub fn split_records(buf: str) -> SplitRecords {
+    let lines: Vec<str> = []
+    let n = buf.len()
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if buf.byte(i) == '\n' {
+            let end = if i > from && buf.byte(i - 1) == '\r' { i - 1 } else { i }
+            let seg: view str = buf[from..end]
+            lines.push(seg.to_owned())
+            from = i + 1
+        }
+        i += 1
+    }
+    let tail: view str = buf[from..]
+    SplitRecords { lines, rest: tail.to_owned() }
+}
+
+@derive(Eq, Show)
+pub struct SplitByteRecords {
+    pub lines: Vec<str>
+    pub rest: Vec<u8>
+}
+
+/// Splits raw bytes into complete UTF-8 records on LF (`0x0A`), stripping a trailing
+/// CR (`0x0D`) while retaining any incomplete trailing record bytes verbatim so
+/// multi-byte UTF-8 characters split across socket/pipe reads are never corrupted.
+pub fn split_record_bytes(buf: [u8]) -> SplitByteRecords {
+    let lines: Vec<str> = []
+    let n = buf.len()
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if buf[i] == 10u8 {
+            let end = if i > from && buf[i - 1] == 13u8 { i - 1 } else { i }
+            let seg = std.bytes.Bytes.with_capacity(end - from)
+            for j in from..end {
+                seg.push_byte(buf[j])
+            }
+            lines.push(std.text.from_utf8_lossy(seg.view_of()))
+            from = i + 1
+        }
+        i += 1
+    }
+    let rest: Vec<u8> = []
+    for j in from..n {
+        rest.push(buf[j])
+    }
+    SplitByteRecords { lines, rest }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditKind {
+    Suggest
+    Commit
+}
+
+pub fn EditKind.as_str(k: EditKind) -> str {
+    match k {
+        .Suggest => "suggest"
+        .Commit => "commit"
+    }
+}
+
+pub fn edit_kind_from_str(s: str) -> Option<EditKind> {
+    match s {
+        "suggest" => .Some(.Suggest)
+        "commit" => .Some(.Commit)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisconnectPolicy {
+    Abort
+    Continue
+}
+
+pub fn DisconnectPolicy.as_str(p: DisconnectPolicy) -> str {
+    match p {
+        .Abort => "abort"
+        .Continue => "continue"
+    }
+}
+
+pub fn disconnect_policy_from_str(s: str) -> Option<DisconnectPolicy> {
+    match s {
+        "abort" => .Some(.Abort)
+        "continue" => .Some(.Continue)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct TurnSummary {
+    pub turn_id: str
+    pub status: StopReason
+    pub error: Option<str> = .None
+    pub staged_diff_hash: Option<str> = .None
+    pub usage: Option<Usage> = .None
+    pub context_pct: Option<f64> = .None
+    pub buffer: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct CreatedBy {
+    pub shell: ShellKind
+    pub host: str
+}
+
+@derive(Eq, Show)
+pub struct ConversationSummary {
+    pub id: str
+    pub title: str
+    pub root: str
+    pub backend: str
+    pub created_at: str
+    pub updated_at: str
+    pub turns: u64 = 0
+    pub cost_usd: Option<f64> = .None
+    pub last_context_pct: Option<f64> = .None
+    pub model: Option<ModelRef> = .None
+    pub thinking: Option<str> = .None
+    pub persona: Option<str> = .None
+    pub created_by: CreatedBy
+}
+
+@derive(Eq, Show)
+pub struct StatusSnapshot {
+    pub version: str
+    pub pid: u64
+    pub backend: str
+    pub uptime_ms: u64
+    pub clients: u64
+    pub turns: u64
+    pub children: u64
+    pub conversation: Option<ConversationSummary> = .None
+    pub model: Option<ModelRef> = .None
+    pub thinking: Option<str> = .None
+    pub usage: Option<Usage> = .None
+    pub context_pct: Option<f64> = .None
+    pub state: str
+}
+
+@derive(Eq, Show)
+pub enum ClientMessage {
+    Hello { v: u64, version: str, pid: u64 }
+    Req { id: str, op: str, params_json: str }
+}
+
+@derive(Eq, Show)
+pub enum DaemonMessage {
+    Hello { v: u64, version: str, pid: u64 }
+    ResOk { id: str, data_json: str }
+    ResErr { id: str, error: ErrorInfo }
+    Evt { turn_id: str, seq: u64, event: AgentEvent }
+    TurnEnd { turn_id: str, summary: TurnSummary }
+}
+
+// --- JSON encoding helpers ---
+
+pub fn write_error_info(mut w: std.json.Writer, info: ErrorInfo) {
+    w.begin_object()
+    w.field_str("code", info.code.as_str())
+    w.field_str("message", info.message)
+    if info.hint is .Some(h) {
+        w.field_str("hint", h)
+    }
+    w.end_object()
+}
+
+pub fn write_agent_event(mut w: std.json.Writer, ev: AgentEvent) {
+    w.begin_object()
+    match ev {
+        .TurnStart => {
+            w.field_str("type", "turn_start")
+        }
+        .TextDelta { block, text } => {
+            w.field_str("type", "text_delta")
+            w.field_u64("block", block)
+            w.field_str("text", text)
+        }
+        .TextEnd { block } => {
+            w.field_str("type", "text_end")
+            w.field_u64("block", block)
+        }
+        .ThinkingDelta { text } => {
+            w.field_str("type", "thinking_delta")
+            w.field_str("text", text)
+        }
+        .ToolStart { id, name, summary } => {
+            w.field_str("type", "tool_start")
+            w.field_str("id", id)
+            w.field_str("name", name)
+            w.field_str("summary", summary)
+        }
+        .ToolUpdate { id, preview } => {
+            w.field_str("type", "tool_update")
+            w.field_str("id", id)
+            if preview is .Some(p) { w.field_str("preview", p) }
+        }
+        .ToolEnd { id, ok, summary, ms } => {
+            w.field_str("type", "tool_end")
+            w.field_str("id", id)
+            w.field_bool("ok", ok)
+            if summary is .Some(s) { w.field_str("summary", s) }
+            if ms is .Some(m) { w.field_u64("ms", m) }
+        }
+        .UiRequest { id, kind, title, message, options, prefill, timeout_ms } => {
+            w.field_str("type", "ui_request")
+            w.field_str("id", id)
+            w.field_str("kind", kind.as_str())
+            w.field_str("title", title)
+            if message is .Some(m) { w.field_str("message", m) }
+            if options is .Some(opts) {
+                w.field_array("options") { mut w =>
+                    for o in opts {
+                        w.str(o)
+                    }
+                }
+            }
+            if prefill is .Some(p) { w.field_str("prefill", p) }
+            if timeout_ms is .Some(t) { w.field_u64("timeoutMs", t) }
+        }
+        .SetBuffer { text } => {
+            w.field_str("type", "set_buffer")
+            w.field_str("text", text)
+        }
+        .Notice { level, text, source } => {
+            w.field_str("type", "notice")
+            w.field_str("level", level.as_str())
+            w.field_str("text", text)
+            if source is .Some(s) { w.field_str("source", s) }
+        }
+        .Status { key, text } => {
+            w.field_str("type", "status")
+            w.field_str("key", key)
+            if text is .Some(t) { w.field_str("text", t) }
+        }
+        .Retry { attempt, max, delay_ms, reason } => {
+            w.field_str("type", "retry")
+            w.field_u64("attempt", attempt)
+            w.field_u64("max", max)
+            w.field_u64("delayMs", delay_ms)
+            w.field_str("reason", reason)
+        }
+        .Compaction { phase, reason, ok } => {
+            w.field_str("type", "compaction")
+            w.field_str("phase", phase.as_str())
+            w.field_str("reason", reason)
+            if ok is .Some(v) { w.field_bool("ok", v) }
+        }
+        .Usage { input, output, cost_usd, context_pct } => {
+            w.field_str("type", "usage")
+            w.field_u64("input", input)
+            w.field_u64("output", output)
+            if cost_usd is .Some(c) { w.field_f64("costUsd", c) }
+            if context_pct is .Some(p) { w.field_f64("contextPct", p) }
+        }
+        .Settled { stop_reason, error } => {
+            w.field_str("type", "settled")
+            w.field_str("stopReason", stop_reason.as_str())
+            if error is .Some(e) { w.field_str("error", e) }
+        }
+    }
+    w.end_object()
+}
+
+pub fn encode_agent_event(ev: AgentEvent) -> str {
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    write_agent_event(mut w, ev)
+    w.finish()
+}
+
+pub fn encode_turn_summary(summary: TurnSummary) -> str {
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    w.begin_object()
+    w.field_str("turnId", summary.turn_id)
+    w.field_str("status", summary.status.as_str())
+    if summary.error is .Some(e) { w.field_str("error", e) }
+    if summary.staged_diff_hash is .Some(h) { w.field_str("stagedDiffHash", h) }
+    if summary.usage is .Some(u) {
+        w.field_object("usage") { mut w =>
+            w.field_u64("input", u.input)
+            w.field_u64("output", u.output)
+            if u.cost_usd is .Some(c) { w.field_f64("costUsd", c) }
+            if summary.context_pct is .Some(p) { w.field_f64("contextPct", p) }
+        }
+    }
+    if summary.buffer is .Some(b) { w.field_str("buffer", b) }
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_client_record(msg: ClientMessage) -> str {
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    w.begin_object()
+    match msg {
+        .Hello { v, version, pid } => {
+            w.field_str("t", "hello")
+            w.field_u64("v", v)
+            w.field_str("version", version)
+            w.field_u64("pid", pid)
+        }
+        .Req { id, op, params_json } => {
+            w.field_str("t", "req")
+            w.field_str("id", id)
+            w.field_str("op", op)
+            if (try w.field_raw("params", params_json)).is_err() {
+                w.field_object("params") { mut _w => () }
+            }
+        }
+    }
+    w.end_object()
+    let line = w.finish()
+    "$line\n"
+}
+
+pub fn encode_daemon_record(msg: DaemonMessage) -> str {
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    w.begin_object()
+    match msg {
+        .Hello { v, version, pid } => {
+            w.field_str("t", "hello")
+            w.field_u64("v", v)
+            w.field_str("version", version)
+            w.field_u64("pid", pid)
+        }
+        .ResOk { id, data_json } => {
+            w.field_str("t", "res")
+            w.field_str("id", id)
+            w.field_bool("ok", true)
+            if (try w.field_raw("data", data_json)).is_err() {
+                w.field_null("data")
+            }
+        }
+        .ResErr { id, error } => {
+            w.field_str("t", "res")
+            w.field_str("id", id)
+            w.field_bool("ok", false)
+            w.field_object("error") { mut w =>
+                w.field_str("code", error.code.as_str())
+                w.field_str("message", error.message)
+                if error.hint is .Some(h) { w.field_str("hint", h) }
+            }
+        }
+        .Evt { turn_id, seq, event } => {
+            w.field_str("t", "evt")
+            w.field_str("turnId", turn_id)
+            w.field_u64("seq", seq)
+            let ev_json = encode_agent_event(event)
+            if (try w.field_raw("e", ev_json)).is_err() {
+                w.field_null("e")
+            }
+        }
+        .TurnEnd { turn_id, summary } => {
+            w.field_str("t", "turn.end")
+            w.field_str("turnId", turn_id)
+            let sum_json = encode_turn_summary(summary)
+            if (try w.field_raw("summary", sum_json)).is_err() {
+                w.field_null("summary")
+            }
+        }
+    }
+    w.end_object()
+    let line = w.finish()
+    "$line\n"
+}
+
+// --- JSON decoding helpers ---
+
+priv fn decode_str_array(c: std.json.Cursor) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let cur = c
+    while (try cur.next_elem()).ok() is .Some(elem_opt) {
+        let .Some(elem) = elem_opt else { break }
+        let .Ok(s) = try elem.as_str() else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+pub fn decode_agent_event(c: std.json.Cursor) -> Option<AgentEvent> {
+    let .Ok(.Some(kind)) = try c.opt_str("type") else { return .None }
+    match kind {
+        "turn_start" => .Some(.TurnStart)
+        "text_delta" => {
+            let .Ok(.Some(block)) = try c.opt_u64("block") else { return .None }
+            let .Ok(.Some(text)) = try c.opt_str("text") else { return .None }
+            .Some(.TextDelta { block, text })
+        }
+        "text_end" => {
+            let .Ok(.Some(block)) = try c.opt_u64("block") else { return .None }
+            .Some(.TextEnd { block })
+        }
+        "thinking_delta" => {
+            let .Ok(.Some(text)) = try c.opt_str("text") else { return .None }
+            .Some(.ThinkingDelta { text })
+        }
+        "tool_start" => {
+            let .Ok(.Some(id)) = try c.opt_str("id") else { return .None }
+            let .Ok(.Some(name)) = try c.opt_str("name") else { return .None }
+            let .Ok(.Some(summary)) = try c.opt_str("summary") else { return .None }
+            .Some(.ToolStart { id, name, summary })
+        }
+        "tool_update" => {
+            let .Ok(.Some(id)) = try c.opt_str("id") else { return .None }
+            let preview = (try c.opt_str("preview")).ok() ?? .None
+            .Some(.ToolUpdate { id, preview })
+        }
+        "tool_end" => {
+            let .Ok(.Some(id)) = try c.opt_str("id") else { return .None }
+            let .Ok(.Some(ok)) = try c.opt_bool("ok") else { return .None }
+            let summary = (try c.opt_str("summary")).ok() ?? .None
+            let ms = (try c.opt_u64("ms")).ok() ?? .None
+            .Some(.ToolEnd { id, ok, summary, ms })
+        }
+        "ui_request" => {
+            let .Ok(.Some(id)) = try c.opt_str("id") else { return .None }
+            let .Ok(.Some(k_str)) = try c.opt_str("kind") else { return .None }
+            let .Some(ui_kind) = ui_request_kind_from_str(k_str) else { return .None }
+            let .Ok(.Some(title)) = try c.opt_str("title") else { return .None }
+            let message = (try c.opt_str("message")).ok() ?? .None
+            let options: Option<Vec<str>> = match (try c.opt_field("options")).ok() ?? .None {
+                .Some(arr_c) => decode_str_array(arr_c)
+                .None => .None
+            }
+            let prefill = (try c.opt_str("prefill")).ok() ?? .None
+            let timeout_ms = (try c.opt_u64("timeoutMs")).ok() ?? .None
+            .Some(.UiRequest { id, kind: ui_kind, title, message, options, prefill, timeout_ms })
+        }
+        "set_buffer" => {
+            let .Ok(.Some(text)) = try c.opt_str("text") else { return .None }
+            .Some(.SetBuffer { text })
+        }
+        "notice" => {
+            let .Ok(.Some(lvl_str)) = try c.opt_str("level") else { return .None }
+            let .Some(level) = notice_level_from_str(lvl_str) else { return .None }
+            let .Ok(.Some(text)) = try c.opt_str("text") else { return .None }
+            let source = (try c.opt_str("source")).ok() ?? .None
+            .Some(.Notice { level, text, source })
+        }
+        "status" => {
+            let .Ok(.Some(key)) = try c.opt_str("key") else { return .None }
+            let text = (try c.opt_str("text")).ok() ?? .None
+            .Some(.Status { key, text })
+        }
+        "retry" => {
+            let .Ok(.Some(attempt)) = try c.opt_u64("attempt") else { return .None }
+            let .Ok(.Some(max)) = try c.opt_u64("max") else { return .None }
+            let .Ok(.Some(delay_ms)) = try c.opt_u64("delayMs") else { return .None }
+            let .Ok(.Some(reason)) = try c.opt_str("reason") else { return .None }
+            .Some(.Retry { attempt, max, delay_ms, reason })
+        }
+        "compaction" => {
+            let .Ok(.Some(ph_str)) = try c.opt_str("phase") else { return .None }
+            let .Some(phase) = compaction_phase_from_str(ph_str) else { return .None }
+            let .Ok(.Some(reason)) = try c.opt_str("reason") else { return .None }
+            let ok = (try c.opt_bool("ok")).ok() ?? .None
+            .Some(.Compaction { phase, reason, ok })
+        }
+        "usage" => {
+            let .Ok(.Some(input)) = try c.opt_u64("input") else { return .None }
+            let .Ok(.Some(output)) = try c.opt_u64("output") else { return .None }
+            let cost_usd = (try c.opt_f64("costUsd")).ok() ?? .None
+            let context_pct = (try c.opt_f64("contextPct")).ok() ?? .None
+            .Some(.Usage { input, output, cost_usd, context_pct })
+        }
+        "settled" => {
+            let .Ok(.Some(sr_str)) = try c.opt_str("stopReason") else { return .None }
+            let .Some(stop_reason) = stop_reason_from_str(sr_str) else { return .None }
+            let error = (try c.opt_str("error")).ok() ?? .None
+            .Some(.Settled { stop_reason, error })
+        }
+        _ => .None
+    }
+}
+
+pub fn decode_turn_summary(c: std.json.Cursor) -> Option<TurnSummary> {
+    let .Ok(.Some(turn_id)) = try c.opt_str("turnId") else { return .None }
+    let .Ok(.Some(st_str)) = try c.opt_str("status") else { return .None }
+    let .Some(status) = stop_reason_from_str(st_str) else { return .None }
+    let error = (try c.opt_str("error")).ok() ?? .None
+    let staged_diff_hash = (try c.opt_str("stagedDiffHash")).ok() ?? .None
+    let buffer = (try c.opt_str("buffer")).ok() ?? .None
+    let usage: Option<Usage> = .None
+    let context_pct: Option<f64> = .None
+    if ((try c.opt_field("usage")).ok() ?? .None) is .Some(uc) {
+        let inp = (try uc.opt_u64("input")).ok() ?? .None
+        let outp = (try uc.opt_u64("output")).ok() ?? .None
+        if inp is .Some(i) && outp is .Some(o) {
+            let cost_usd = (try uc.opt_f64("costUsd")).ok() ?? .None
+            usage = .Some(Usage { input: i, output: o, cost_usd })
+            context_pct = (try uc.opt_f64("contextPct")).ok() ?? .None
+        }
+    }
+    .Some(TurnSummary { turn_id, status, error, staged_diff_hash, usage, context_pct, buffer })
+}
+
+pub fn parse_client_record(line: str) -> Option<ClientMessage> {
+    if line.is_empty() { return .None }
+    let c = std.json.Cursor.new(line)
+    let .Ok(.Some(kind)) = try c.opt_str("t") else { return .None }
+    match kind {
+        "hello" => {
+            let .Ok(.Some(v)) = try c.opt_u64("v") else { return .None }
+            let .Ok(.Some(version)) = try c.opt_str("version") else { return .None }
+            let .Ok(.Some(pid)) = try c.opt_u64("pid") else { return .None }
+            .Some(.Hello { v, version, pid })
+        }
+        "req" => {
+            let .Ok(.Some(id)) = try c.opt_str("id") else { return .None }
+            let .Ok(.Some(op)) = try c.opt_str("op") else { return .None }
+            if !is_operation_name(op) { return .None }
+            let params_json = match (try c.opt_field("params")).ok() ?? .None {
+                .Some(pc) => {
+                    let .Ok(raw) = try pc.raw() else { return .None }
+                    std.text.from_utf8_slice(raw) ?? "{}"
+                }
+                .None => "{}"
+            }
+            .Some(.Req { id, op, params_json })
+        }
+        _ => .None
+    }
+}
+
+pub fn parse_daemon_record(line: str) -> Option<DaemonMessage> {
+    if line.is_empty() { return .None }
+    let c = std.json.Cursor.new(line)
+    let .Ok(.Some(kind)) = try c.opt_str("t") else { return .None }
+    match kind {
+        "hello" => {
+            let .Ok(.Some(v)) = try c.opt_u64("v") else { return .None }
+            let .Ok(.Some(version)) = try c.opt_str("version") else { return .None }
+            let .Ok(.Some(pid)) = try c.opt_u64("pid") else { return .None }
+            .Some(.Hello { v, version, pid })
+        }
+        "res" => {
+            let .Ok(.Some(id)) = try c.opt_str("id") else { return .None }
+            let .Ok(.Some(ok)) = try c.opt_bool("ok") else { return .None }
+            if ok {
+                let data_json = match (try c.opt_field("data")).ok() ?? .None {
+                    .Some(dc) => {
+                        let .Ok(raw) = try dc.raw() else { return .None }
+                        std.text.from_utf8_slice(raw) ?? "{}"
+                    }
+                    .None => "{}"
+                }
+                .Some(.ResOk { id, data_json })
+            } else {
+                let .Ok(.Some(ec)) = try c.opt_field("error") else { return .None }
+                let .Ok(.Some(code_str)) = try ec.opt_str("code") else { return .None }
+                let .Ok(.Some(message)) = try ec.opt_str("message") else { return .None }
+                let hint = (try ec.opt_str("hint")).ok() ?? .None
+                let code = error_code_from_str(code_str) ?? .Internal
+                .Some(.ResErr { id, error: ErrorInfo { code, message, hint } })
+            }
+        }
+        "evt" => {
+            let .Ok(.Some(turn_id)) = try c.opt_str("turnId") else { return .None }
+            let .Ok(.Some(seq)) = try c.opt_u64("seq") else { return .None }
+            let .Ok(.Some(ec)) = try c.opt_field("e") else { return .None }
+            let .Some(event) = decode_agent_event(ec) else { return .None }
+            .Some(.Evt { turn_id, seq, event })
+        }
+        "turn.end" => {
+            let .Ok(.Some(turn_id)) = try c.opt_str("turnId") else { return .None }
+            let .Ok(.Some(sc)) = try c.opt_field("summary") else { return .None }
+            let .Some(summary) = decode_turn_summary(sc) else { return .None }
+            .Some(.TurnEnd { turn_id, summary })
+        }
+        _ => .None
+    }
+}

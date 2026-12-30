@@ -1,0 +1,462 @@
+namespace prefaix.agents
+
+const PROPOSE_COMMAND_TOOL: str = "propose_command"
+const PROPOSE_COMMIT_TOOL: str = "propose_commit"
+
+priv struct ToolState {
+    name: str
+    started_at: u64
+    has_update: bool
+    last_update_at: u64
+}
+
+pub struct TurnMapper {
+    pub command_proposals: bool
+    pub commit_proposals: bool
+    pub tool_update_throttle_ms: u64
+    pub usage_throttle_ms: u64
+    pub announced: bool
+    pub settled: bool
+    pub abort_requested: bool
+    pub last_stop_reason: prefaix.core.StopReason
+    pub last_error: Option<str>
+    pub usage_input: u64
+    pub usage_output: u64
+    pub usage_cost: Option<f64>
+    pub msg_input: u64
+    pub msg_output: u64
+    pub msg_cost: Option<f64>
+    pub prev_input: u64
+    pub prev_output: u64
+    pub prev_cost: Option<f64>
+    pub emitted_input: u64
+    pub emitted_output: u64
+    pub emitted_cost: Option<f64>
+    pub last_usage_at: Option<u64>
+    pub block_counter: u64
+    pub blocks_by_index: Map<u64, u64>
+    pub tools: Map<str, ToolState>
+    pub ui_counter: u64
+    pub pi_ids: Map<str, str>
+}
+
+@derive(Copy, Eq)
+pub enum ProposalMode {
+    None
+    Command
+    Commit
+}
+
+pub fn TurnMapper.new(mode: ProposalMode) -> TurnMapper {
+    let command_proposals = mode != .None
+    let commit_proposals = mode == .Commit
+    TurnMapper {
+        command_proposals,
+        commit_proposals,
+        tool_update_throttle_ms: 100,
+        usage_throttle_ms: 250,
+        announced: false,
+        settled: false,
+        abort_requested: false,
+        last_stop_reason: .Stop,
+        last_error: .None,
+        usage_input: 0,
+        usage_output: 0,
+        usage_cost: .None,
+        msg_input: 0,
+        msg_output: 0,
+        msg_cost: .None,
+        prev_input: 0,
+        prev_output: 0,
+        prev_cost: .None,
+        emitted_input: 0,
+        emitted_output: 0,
+        emitted_cost: .None,
+        last_usage_at: .None,
+        block_counter: 0,
+        blocks_by_index: Map.new(),
+        tools: Map.new(),
+        ui_counter: 0,
+        pi_ids: Map.new(),
+    }
+}
+
+pub fn TurnMapper.pi_request_id(m: TurnMapper, prefaix_id: str) -> Option<str> {
+    if m.pi_ids.get_view(prefaix_id) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+priv fn ensure_started(mut m: TurnMapper, mut out: Vec<prefaix.core.AgentEvent>) {
+    if !m.announced {
+        m.announced = true
+        out.push(.TurnStart)
+    }
+}
+
+priv fn block_for(mut m: TurnMapper, content_index: u64) -> u64 {
+    if m.blocks_by_index.get_view(content_index) is .Some(b) {
+        return b
+    }
+    let id = m.block_counter
+    m.block_counter += 1
+    m.blocks_by_index.insert(content_index, id)
+    id
+}
+
+priv fn to_stop_reason(reason: str) -> prefaix.core.StopReason {
+    match reason {
+        "aborted" => .Aborted
+        "error" => .Error
+        "length" => .Length
+        _ => .Stop
+    }
+}
+
+priv fn read_cost(uc: std.json.Cursor) -> Option<f64> {
+    if json_opt_f64(uc, "cost") is .Some(direct) {
+        if direct >= 0.0 { return .Some(direct) }
+    }
+    let .Some(cc) = json_opt_field(uc, "cost") else { return .None }
+    if json_opt_f64(cc, "total") is .Some(tot) {
+        if tot >= 0.0 { return .Some(tot) }
+    }
+    let sum: f64 = 0.0
+    let any = false
+    let keys: Vec<str> = ["input", "output", "cacheRead", "cacheWrite"]
+    for k in keys {
+        if json_opt_f64(cc, k) is .Some(v) {
+            if v >= 0.0 {
+                sum += v
+                any = true
+            }
+        }
+    }
+    if any { .Some(sum) } else { .None }
+}
+
+priv fn maybe_usage_event(
+    mut m: TurnMapper,
+    uc: std.json.Cursor,
+    now_ms: u64,
+    is_final: bool,
+) -> Option<prefaix.core.AgentEvent> {
+    let inp = json_opt_u64(uc, "input") ?? 0
+    let outp = json_opt_u64(uc, "output") ?? 0
+    if inp > m.msg_input { m.msg_input = inp }
+    if outp > m.msg_output { m.msg_output = outp }
+    if read_cost(uc) is .Some(c) {
+        let cur = m.msg_cost ?? 0.0
+        m.msg_cost = .Some(if c > cur { c } else { cur })
+    }
+    let next_in = m.prev_input + m.msg_input
+    let next_out = m.prev_output + m.msg_output
+    let next_cost: Option<f64> = if m.prev_cost is .None && m.msg_cost is .None {
+        .None
+    } else {
+        .Some((m.prev_cost ?? 0.0) + (m.msg_cost ?? 0.0))
+    }
+    let changed = next_in != m.emitted_input || next_out != m.emitted_output || next_cost != m.emitted_cost
+    m.usage_input = next_in
+    m.usage_output = next_out
+    m.usage_cost = next_cost
+    if !changed { return .None }
+    if !is_final {
+        if m.last_usage_at is .Some(prev_at) {
+            if now_ms >= prev_at && now_ms - prev_at < m.usage_throttle_ms {
+                return .None
+            }
+        }
+    }
+    m.last_usage_at = .Some(now_ms)
+    m.emitted_input = next_in
+    m.emitted_output = next_out
+    m.emitted_cost = next_cost
+    .Some(.Usage { input: next_in, output: next_out, cost_usd: next_cost })
+}
+
+priv fn decode_opt_str_list(c: std.json.Cursor, key: str) -> Option<Vec<str>> {
+    let .Some(ac) = json_opt_field(c, key) else { return .None }
+    let out: Vec<str> = []
+    let cur = ac
+    while (try cur.next_elem()).ok() is .Some(e_opt) {
+        let .Some(elem) = e_opt else { break }
+        if (try elem.as_str()).ok() is .Some(s) {
+            out.push(s)
+        }
+    }
+    .Some(out)
+}
+
+/// Maps one pi RPC JSON record line into zero or more normalized AgentEvents.
+pub fn TurnMapper.map_line(mut m: TurnMapper, line: str, now_ms: u64) -> Vec<prefaix.core.AgentEvent> {
+    let out: Vec<prefaix.core.AgentEvent> = []
+    if m.settled || line.trim().is_empty() { return out }
+    let c = std.json.Cursor.new(line)
+    let .Some(kind) = json_opt_str(c, "type") else { return out }
+
+    match kind {
+        "agent_start" => {
+            ensure_started(mut m, mut out)
+        }
+        "message_start" => {
+            m.blocks_by_index = Map.new()
+            let role: Option<str> = match json_opt_field(c, "message") {
+                .Some(mc) => json_opt_str(mc, "role")
+                .None => .None
+            }
+            if role is .None || role == .Some("assistant") {
+                m.prev_input = m.usage_input
+                m.prev_output = m.usage_output
+                m.prev_cost = m.usage_cost
+                m.msg_input = 0
+                m.msg_output = 0
+                m.msg_cost = .None
+            }
+        }
+        "message_update" => {
+            ensure_started(mut m, mut out)
+            if json_opt_field(c, "usage") is .Some(uc) {
+                if maybe_usage_event(mut m, uc, now_ms, false) is .Some(ev) {
+                    out.push(ev)
+                }
+            }
+            if json_opt_field(c, "assistantMessageEvent") is .Some(inner) {
+                let cidx = json_opt_u64(inner, "contentIndex") ?? 0
+                let blk = block_for(mut m, cidx)
+                let itype = json_opt_str(inner, "type") ?? ""
+                match itype {
+                    "text_delta" => {
+                        let txt = json_opt_str(inner, "delta") ?? ""
+                        if !txt.is_empty() {
+                            out.push(.TextDelta { block: blk, text: txt })
+                        }
+                    }
+                    "text_end" => {
+                        out.push(.TextEnd { block: blk })
+                    }
+                    "thinking_delta" => {
+                        let txt = json_opt_str(inner, "delta") ?? ""
+                        if !txt.is_empty() {
+                            out.push(.ThinkingDelta { text: txt })
+                        }
+                    }
+                    "error" => {
+                        let err_msg = match json_opt_field(inner, "error") {
+                            .Some(ec) => match json_opt_str(ec, "message") {
+                                .Some(msg) => msg
+                                .None => (try ec.as_str()).ok() ?? ""
+                            }
+                            .None => ""
+                        }
+                        if !err_msg.is_empty() {
+                            m.last_error = .Some(err_msg)
+                            m.last_stop_reason = .Error
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        "message_end" => {
+            if json_opt_field(c, "message") is .Some(mc) {
+                if json_opt_str(mc, "stopReason") is .Some(sr) {
+                    m.last_stop_reason = to_stop_reason(sr)
+                }
+                let err_txt = json_opt_str(mc, "errorMessage") ?? ""
+                if !err_txt.is_empty() {
+                    m.last_error = .Some(err_txt)
+                    if json_opt_str(mc, "stopReason") is .None {
+                        m.last_stop_reason = .Error
+                    }
+                }
+                if json_opt_field(mc, "usage") is .Some(uc) {
+                    if maybe_usage_event(mut m, uc, now_ms, true) is .Some(ev) {
+                        out.push(ev)
+                    }
+                }
+            }
+        }
+        "tool_execution_start" => {
+            ensure_started(mut m, mut out)
+            let id = json_opt_str(c, "toolCallId") ?? ""
+            let name = json_opt_str(c, "toolName") ?? ""
+            let args_c = json_opt_field(c, "args")
+            m.tools.insert(id.clone(), ToolState { name: name.clone(), started_at: now_ms, has_update: false, last_update_at: now_ms })
+            out.push(.ToolStart { id, name: name.clone(), summary: tool_summary(name, args_c) })
+        }
+        "tool_execution_update" => {
+            let id = json_opt_str(c, "toolCallId") ?? ""
+            if m.tools.get_view(id) is .Some(t) {
+                let should_skip = t.has_update && now_ms >= t.last_update_at && now_ms - t.last_update_at < m.tool_update_throttle_ms
+                if !should_skip {
+                    let updated = ToolState { name: t.name.clone(), started_at: t.started_at, has_update: true, last_update_at: now_ms }
+                    m.tools.insert(id.clone(), move updated)
+                    let partial_c = json_opt_field(c, "partialResult")
+                    if tool_preview(partial_c) is .Some(prev) {
+                        out.push(.ToolUpdate { id, preview: .Some(prev) })
+                    }
+                }
+            }
+        }
+        "tool_execution_end" => {
+            let id = json_opt_str(c, "toolCallId") ?? ""
+            let tool_opt = m.tools.remove(id)
+            let res_c = json_opt_field(c, "result")
+            let summary = tool_end_summary(res_c)
+            let is_err = json_opt_bool(c, "isError") ?? false
+            let ms: Option<u64> = match tool_opt {
+                .Some(ref_t) => .Some(if now_ms >= ref_t.started_at { now_ms - ref_t.started_at } else { 0 })
+                .None => .None
+            }
+            out.push(.ToolEnd { id: id.clone(), ok: !is_err, summary, ms })
+            if m.command_proposals && !is_err && !id.contains("/") {
+                let expected_tool = if m.commit_proposals { PROPOSE_COMMIT_TOOL } else { PROPOSE_COMMAND_TOOL }
+                let tool_matched = match tool_opt {
+                    .Some(t) => t.name == expected_tool
+                    .None => false
+                }
+                if tool_matched {
+                    if res_c is .Some(rc) {
+                        if json_opt_field(rc, "details") is .Some(dc) {
+                            let cmd_s = json_opt_str(dc, "command") ?? ""
+                            let exp_s = json_opt_str(dc, "explanation") ?? ""
+                            if prefaix.core.validate_command_proposal(cmd_s, exp_s) is .Some(prop) {
+                                out.push(.SetBuffer { text: prop.command })
+                                let clean = sanitize_text(prop.explanation).trim()
+                                if !clean.is_empty() {
+                                    out.push(.Notice { level: .Info, text: clean })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "auto_retry_start" => {
+            ensure_started(mut m, mut out)
+            let attempt = json_opt_u64(c, "attempt") ?? 1
+            let max = json_opt_u64(c, "maxAttempts") ?? 1
+            let delay_ms = json_opt_u64(c, "delayMs") ?? 0
+            let reason = json_opt_str(c, "errorMessage") ?? "pi reported a retryable failure"
+            out.push(.Retry { attempt, max, delay_ms, reason })
+        }
+        "auto_retry_end" => {
+            let ok = json_opt_bool(c, "success") ?? false
+            if !ok {
+                let msg = json_opt_str(c, "finalError") ?? "pi gave up after retries"
+                if m.abort_requested || msg == "Retry cancelled" {
+                    m.last_stop_reason = .Aborted
+                } else {
+                    m.last_stop_reason = .Error
+                    m.last_error = .Some(msg.clone())
+                    out.push(.Notice { level: .Error, text: msg })
+                }
+            }
+        }
+        "compaction_start" | "auto_compaction_start" => {
+            ensure_started(mut m, mut out)
+            let reason = json_opt_str(c, "reason") ?? "manual"
+            out.push(.Compaction { phase: .Start, reason })
+        }
+        "compaction_end" | "auto_compaction_end" => {
+            let reason = json_opt_str(c, "reason") ?? "manual"
+            let aborted = json_opt_bool(c, "aborted") ?? false
+            let has_err = json_opt_str(c, "errorMessage") is .Some(_)
+            out.push(.Compaction { phase: .End, reason, ok: .Some(!aborted && !has_err) })
+        }
+        "extension_ui_request" => {
+            ensure_started(mut m, mut out)
+            let method = json_opt_str(c, "method") ?? ""
+            m.ui_counter += 1
+            let uid = "u${m.ui_counter}"
+            let pi_id = json_opt_str(c, "id") ?? ""
+            m.pi_ids.insert(uid.clone(), pi_id)
+            let title = json_opt_str(c, "title") ?? ""
+            match method {
+                "select" | "confirm" | "input" | "editor" => {
+                    let ui_kind = prefaix.core.ui_request_kind_from_str(method) ?? .Input
+                    let msg = json_opt_str(c, "message")
+                    let opts: Option<Vec<str>> = if method == "select" { decode_opt_str_list(c, "options") } else { .None }
+                    let prefill: Option<str> = match json_opt_str(c, "prefill") {
+                        .Some(p) => .Some(p)
+                        .None => json_opt_str(c, "placeholder")
+                    }
+                    let timeout_ms = json_opt_u64(c, "timeout")
+                    out.push(.UiRequest {
+                        id: uid,
+                        kind: ui_kind,
+                        title: if title.is_empty() { method } else { title },
+                        message: msg,
+                        options: opts,
+                        prefill,
+                        timeout_ms,
+                    })
+                }
+                "notify" => {
+                    let lvl_str = json_opt_str(c, "notifyType") ?? "info"
+                    let level: prefaix.core.NoticeLevel = match lvl_str {
+                        "error" => .Error
+                        "warning" => .Warn
+                        _ => .Info
+                    }
+                    let txt = json_opt_str(c, "message") ?? "pi sent a notification"
+                    out.push(.Notice { level, text: txt, source: .Some("pi") })
+                }
+                "setStatus" => {
+                    let key = json_opt_str(c, "statusKey") ?? "pi"
+                    let txt = json_opt_str(c, "statusText")
+                    out.push(.Status { key, text: txt })
+                }
+                "set_editor_text" => {
+                    if !m.command_proposals {
+                        let txt = json_opt_str(c, "text") ?? ""
+                        out.push(.SetBuffer { text: txt })
+                    }
+                }
+                "setWidget" | "setTitle" => ()
+                _ => {
+                    let shown = if method.is_empty() { "something" } else { method }
+                    out.push(.Notice {
+                        level: .Warn,
+                        text: "pi asked for $shown, which this prefaix cannot show",
+                        source: .Some("pi"),
+                    })
+                }
+            }
+        }
+        "extension_error" => {
+            let txt = json_opt_str(c, "message") ?? "a pi extension failed"
+            out.push(.Notice { level: .Warn, text: txt })
+        }
+        "thinking_level_changed" => {
+            let lvl = json_opt_str(c, "level") ?? ""
+            out.push(.Status { key: "thinking", text: .Some(lvl) })
+        }
+        "agent_settled" => {
+            out.push(m.settle(.None))
+        }
+        _ => ()
+    }
+    out
+}
+
+pub fn TurnMapper.mark_aborted(mut m: TurnMapper) {
+    m.abort_requested = true
+}
+
+pub fn TurnMapper.settle(mut m: TurnMapper, reason: Option<prefaix.core.StopReason>) -> prefaix.core.AgentEvent {
+    m.settled = true
+    let sr: prefaix.core.StopReason = match reason {
+        .Some(r) => r
+        .None => if m.abort_requested { .Aborted } else { m.last_stop_reason }
+    }
+    let err: Option<str> = if sr == .Error { m.last_error.clone() } else { .None }
+    .Settled { stop_reason: sr, error: err }
+}
+
+pub fn TurnMapper.settle_with_error(mut m: TurnMapper, message: str) -> prefaix.core.AgentEvent {
+    m.settled = true
+    .Settled { stop_reason: .Error, error: .Some(message.clone()) }
+}

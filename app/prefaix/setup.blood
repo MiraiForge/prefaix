@@ -1,0 +1,363 @@
+namespace prefaix
+
+pub const SETUP_START: str = "# >>> prefaix init >>>"
+pub const SETUP_END: str = "# <<< prefaix init <<<"
+const SETUP_JOINED: str = "# prefaix: original file had no final newline"
+
+pub fn path_basename(p: str) -> str {
+    let bytes = std.bytes.of_str(p)
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == 47u8 { end -= 1 }
+    if end == 0 { return "" }
+    let start = end
+    while start > 0 && bytes[start - 1] != 47u8 { start -= 1 }
+    let v: view str = p[start..end]
+    v.to_owned()
+}
+
+pub fn detect_shell(env: Map<str, str>) -> Option<prefaix.core.ShellKind> {
+    let cand = match env.get_view("PREFAIX_SHELL") {
+        .Some(v) => {
+            let s = v.to_owned()
+            if !s.is_empty() {
+                s
+            } else {
+                let sh = match env.get_view("SHELL") { .Some(sv) => sv.to_owned(), .None => "" }
+                path_basename(sh)
+            }
+        }
+        .None => {
+            let sh = match env.get_view("SHELL") { .Some(sv) => sv.to_owned(), .None => "" }
+            path_basename(sh)
+        }
+    }
+    prefaix.core.shell_kind_from_str(cand)
+}
+
+pub fn shell_rc_file(shell: prefaix.core.ShellKind, home: str, env: Map<str, str>) -> str fails { prefaix.core.PrefaixError } {
+    if !home.starts_with("/") {
+        fail prefaix.core.PrefaixError.new(.Usage, "HOME must be an absolute directory.")
+    }
+    match shell {
+        .Zsh => {
+            let dir = match env.get_view("ZDOTDIR") {
+                .Some(v) => {
+                    let s = v.to_owned()
+                    if s.starts_with("/") { s } else { home.clone() }
+                }
+                .None => home.clone()
+            }
+            std.path.join(dir, ".zshrc")
+        }
+        .Fish => {
+            let dir = match env.get_view("XDG_CONFIG_HOME") {
+                .Some(v) => {
+                    let s = v.to_owned()
+                    if s.starts_with("/") { s } else { std.path.join(home, ".config") }
+                }
+                .None => std.path.join(home, ".config")
+            }
+            std.path.join(dir, "fish/config.fish")
+        }
+        .Bash => std.path.join(home, ".bashrc")
+    }
+}
+
+pub fn setup_block(shell: prefaix.core.ShellKind, joined: bool) -> str {
+    let init_line = match shell {
+        .Fish => "prefaix init fish | source"
+        .Zsh => r#"eval "$(prefaix init zsh)""#
+        .Bash => r#"eval "$(prefaix init bash)""#
+    }
+    let j = if joined { "$SETUP_JOINED\n" } else { "" }
+    "$SETUP_START\n$j$init_line\n$SETUP_END\n"
+}
+
+priv fn count_occurrences(text: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos + needle.len() <= text.len() {
+        let rest: view str = text[pos..]
+        match try rest.to_owned().find(needle) {
+            .Ok(off) => {
+                count += 1
+                pos = pos + off + needle.len()
+            }
+            .Err(_) => break
+        }
+    }
+    count
+}
+
+pub fn remove_setup_block(text: str, shell: prefaix.core.ShellKind) -> str fails { prefaix.core.PrefaixError } {
+    let starts = count_occurrences(text, SETUP_START)
+    let ends = count_occurrences(text, SETUP_END)
+    if starts == 0 && ends == 0 { return text.clone() }
+    if starts != 1 || ends != 1 {
+        fail prefaix.core.PrefaixError.new(.Usage, "The prefaix rc markers are incomplete or duplicated. Repair the marked block manually first.")
+    }
+    let opts: Vec<bool> = [false, true]
+    for joined in opts {
+        let block = setup_block(shell, joined)
+        if (try text.find(block)).ok() is .Some(idx) {
+            if idx == 0 || text.byte(idx - 1) == '\n' {
+                let suffix = {
+                    let v: view str = text[(idx + block.len())..]
+                    v.to_owned()
+                }
+                let start = if joined && idx > 0 && suffix.is_empty() { idx - 1 } else { idx }
+                let prefix = {
+                    let v: view str = text[0..start]
+                    v.to_owned()
+                }
+                return "$prefix$suffix"
+            }
+        }
+    }
+    fail prefaix.core.PrefaixError.new(.Usage, "The prefaix rc block has user edits. Remove it manually to preserve those edits.")
+}
+
+priv fn out_str(text: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_out_no_sigpipe(text)).ok()
+}
+
+priv fn err_str(text: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(text)).ok()
+}
+
+priv fn read_stdin_yes() -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let _ = (try std.sys.Stdio.read_in_max(mut buf, 128)).ok()
+    let s = std.text.ascii_lower_str((try buf.to_str()).ok() ?? "").trim()
+    s == "y" || s == "yes"
+}
+
+pub fn run_setup_or_uninstall(
+    argv: Vec<str>,
+    env: Map<str, str>,
+    uninstall: bool,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let action = if uninstall { "uninstall" } else { "setup" }
+    let shell_arg: Option<str> = .None
+    let yes = false
+    let dry_run = false
+    let positionals: Vec<str> = []
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let tok = argv[i]
+        if tok == "--yes" || tok == "-y" {
+            yes = true
+            i += 1
+        } else if tok == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else if tok == "--shell" {
+            if i + 1 >= argv.len() {
+                err_str("prefaix $action: Invalid arguments. Use --shell zsh|fish|bash and --yes or --dry-run.\n")
+                return prefaix.core.EXIT_USAGE
+            }
+            shell_arg = .Some(argv[i + 1].clone())
+            i += 2
+        } else if tok.starts_with("--shell=") {
+            let v: view str = tok[8..]
+            shell_arg = .Some(v.to_owned())
+            i += 1
+        } else if tok.starts_with("-") {
+            err_str("prefaix $action: Invalid arguments. Use --shell zsh|fish|bash and --yes or --dry-run.\n")
+            return prefaix.core.EXIT_USAGE
+        } else {
+            positionals.push(tok.clone())
+            i += 1
+        }
+    }
+
+    if positionals.len() > 1 || (positionals.len() == 1 && shell_arg is .Some(_)) {
+        err_str("prefaix $action: Specify one shell using --shell zsh|fish|bash.\n")
+        return prefaix.core.EXIT_USAGE
+    }
+
+    let shell_opt: Option<prefaix.core.ShellKind> = match shell_arg {
+        .Some(s) => prefaix.core.shell_kind_from_str(s)
+        .None => if positionals.len() == 1 {
+            prefaix.core.shell_kind_from_str(positionals[0])
+        } else {
+            detect_shell(env)
+        }
+    }
+    let .Some(shell) = shell_opt else {
+        err_str("prefaix $action: Cannot detect a supported shell. Use --shell zsh|fish|bash.\n")
+        return prefaix.core.EXIT_USAGE
+    }
+
+    let home = match env.get_view("HOME") { .Some(v) => v.to_owned(), .None => "" }
+    let file_res = try shell_rc_file(shell, home, env)
+    let .Ok(file) = file_res else {
+        err_str("prefaix $action: HOME must be an absolute directory.\n")
+        return prefaix.core.EXIT_USAGE
+    }
+
+    // Check symlink / regular file safety.
+    let exists = (try std.sys.Fs.exists(file)).ok() ?? false
+    let target = file.clone()
+    let before_mode: u16 = 0u16
+    if exists {
+        let lstat_res = try std.sys.Fs.lstat(file)
+        if lstat_res is .Ok(lst) {
+            if lst.kind == .Symlink {
+                match try std.sys.Fs.resolve(file) {
+                    .Ok(real) => { target = real }
+                    .Err(_) => {
+                        err_str("prefaix $action: Could not read or update the rc file. Check its permissions and command arguments.\n")
+                        return prefaix.core.EXIT_AGENT_ERROR
+                    }
+                }
+            }
+        }
+        let st_res = try std.sys.Fs.stat(target)
+        let .Ok(st) = st_res else {
+            err_str("prefaix $action: Could not read or update the rc file. Check its permissions and command arguments.\n")
+            return prefaix.core.EXIT_AGENT_ERROR
+        }
+        if st.kind != .File {
+            err_str("prefaix $action: Could not read or update the rc file. Check its permissions and command arguments.\n")
+            return prefaix.core.EXIT_AGENT_ERROR
+        }
+        before_mode = st.mode
+    } else {
+        // Refuse dangling symlink.
+        if (try std.sys.Fs.lstat(file)).ok() is .Some(lst) {
+            if lst.kind == .Symlink {
+                err_str("prefaix $action: Could not read or update the rc file. Check its permissions and command arguments.\n")
+                return prefaix.core.EXIT_AGENT_ERROR
+            }
+        }
+    }
+
+    let before_text = if exists {
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(target)
+        let .Some(t) = txt_opt else {
+            err_str("prefaix $action: Could not read or update the rc file. Check its permissions and command arguments.\n")
+            return prefaix.core.EXIT_AGENT_ERROR
+        }
+        t
+    } else { "" }
+
+    let rem_res = try remove_setup_block(before_text, shell)
+    let .Ok(removed) = rem_res else {
+        match rem_res {
+            .Err(e) => err_str("prefaix $action: ${e.message}\n")
+            .Ok(_) => ()
+        }
+        return prefaix.core.EXIT_USAGE
+    }
+
+    if shell == .Bash && !uninstall {
+        out_str(r#"Bash login shells also need the active login profile to source ~/.bashrc.
+Add this line to the first existing file among ~/.bash_profile, ~/.bash_login, and ~/.profile (or create ~/.bash_profile):
+[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+"#)
+    }
+
+    if (uninstall && removed == before_text) || (!uninstall && removed != before_text) {
+        out_str(if uninstall { "prefaix is not installed in this rc file.\n" } else { "prefaix is already installed in this rc file.\n" })
+        return prefaix.core.EXIT_OK
+    }
+
+    let needs_sep = !before_text.is_empty() && !before_text.ends_with("\n")
+    let sep = if needs_sep { "\n" } else { "" }
+    let block = setup_block(shell, needs_sep)
+    let after_text = if uninstall { removed.clone() } else { "$before_text$sep$block" }
+
+    let changed_block = if uninstall {
+        let s_idx = (try before_text.find(SETUP_START)).ok() ?? 0
+        let e_idx = ((try before_text.find(SETUP_END)).ok() ?? before_text.len()) + SETUP_END.len()
+        let end_clamped = if e_idx <= before_text.len() { e_idx } else { before_text.len() }
+        let v: view str = before_text[s_idx..end_clamped]
+        v.to_owned()
+    } else {
+        block.trim()
+    }
+
+    out_str("--- \"$file\"\n+++ \"$file\"\n@@ prefaix $action @@\n")
+    let prefix = if uninstall { "-" } else { "+" }
+    for line in changed_block.lines() {
+        out_str("$prefix$line\n")
+    }
+
+    if dry_run { return prefaix.core.EXIT_OK }
+
+    if !yes {
+        if !std.sys.Stdio.is_tty(0i32) {
+            err_str("No files changed. Review the diff, then rerun with --yes, or use an interactive terminal.\n")
+            return prefaix.core.EXIT_USAGE
+        }
+        out_str("Apply prefaix $action? [y/N] ")
+        if !read_stdin_yes() {
+            out_str("No files changed.\n")
+            return prefaix.core.EXIT_OK
+        }
+        // Revalidate rc file state so concurrent edits made during confirmation are never overwritten.
+        let exists_now = (try std.sys.Fs.exists(file)).ok() ?? false
+        if exists_now != exists {
+            err_str("prefaix $action: The rc file changed while waiting for confirmation; no files were modified.\n")
+            return prefaix.core.EXIT_AGENT_ERROR
+        }
+        if exists_now {
+            let target_now = file.clone()
+            if (try std.sys.Fs.lstat(file)).ok() is .Some(lst_now) {
+                if lst_now.kind == .Symlink {
+                    match try std.sys.Fs.resolve(file) {
+                        .Ok(real) => { target_now = real }
+                        .Err(_) => {
+                            err_str("prefaix $action: The rc file changed while waiting for confirmation; no files were modified.\n")
+                            return prefaix.core.EXIT_AGENT_ERROR
+                        }
+                    }
+                }
+            }
+            let st_now_opt = (try std.sys.Fs.stat(target_now)).ok()
+            let cur_txt_opt: Option<str> = try std.sys.Fs.read_text(target_now)
+            let unchanged = match (st_now_opt, cur_txt_opt) {
+                (.Some(stn), .Some(cur_txt)) => target_now == target && stn.kind == .File && stn.mode == before_mode && cur_txt == before_text
+                _ => false
+            }
+            if !unchanged {
+                err_str("prefaix $action: The rc file changed while waiting for confirmation; no files were modified.\n")
+                return prefaix.core.EXIT_AGENT_ERROR
+            }
+        } else if (try std.sys.Fs.lstat(file)).ok() is .Some(lst_now) {
+            if lst_now.kind == .Symlink {
+                err_str("prefaix $action: The rc file changed while waiting for confirmation; no files were modified.\n")
+                return prefaix.core.EXIT_AGENT_ERROR
+            }
+        }
+    }
+
+    if (try std.path.parent(target)).ok() is .Some(parent) {
+        if !parent.is_empty() {
+            let _ = (try std.sys.Fs.make_dir_all(parent)).ok()
+        }
+    }
+    if exists {
+        let stamp = std.sys.Clock.now()
+        let pid = std.sys.Process.pid()
+        let backup = "$file.prefaix-backup-$pid-$stamp"
+        if (try std.sys.Fs.write_atomic(backup, before_text)).is_err() {
+            err_str("prefaix $action: Could not read or update the rc file. Check its permissions and command arguments.\n")
+            return prefaix.core.EXIT_AGENT_ERROR
+        }
+        out_str("Backup: \"$backup\"\n")
+    }
+    if (try std.sys.Fs.write_atomic(target, after_text)).is_err() {
+        err_str("prefaix $action: Could not read or update the rc file. Check its permissions and command arguments.\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+    out_str(if uninstall {
+        "Removed prefaix initialization. Restart your shell to unload it.\n"
+    } else {
+        "Installed prefaix initialization. Restart your shell to activate it.\n"
+    })
+    prefaix.core.EXIT_OK
+}

@@ -1,0 +1,64 @@
+namespace prefaix.context
+
+test "env filtering and volatile-excluded fingerprinting" {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", "/usr/bin")
+    env.insert("PREFAIX_DEBUG", "1")
+    env.insert("PWD", "/tmp/a")
+    env.insert("COLUMNS", "80")
+
+    let cfg = prefaix.core.default_config()
+    let filtered = filter_env(env, cfg.env)
+    assert filtered.contains("PATH")
+    assert !filtered.contains("PREFAIX_DEBUG")
+    assert !filtered.contains("PWD")
+
+    let env2: Map<str, str> = Map.new()
+    env2.insert("PATH", "/usr/bin")
+    env2.insert("COLUMNS", "120")
+    assert env_fingerprint(filtered) == env_fingerprint(filter_env(env2, cfg.env))
+
+    env2.insert("VIRTUAL_ENV", "/venv")
+    assert env_fingerprint(filtered) != env_fingerprint(filter_env(env2, cfg.env))
+}
+
+test "redactor hides tokens, URL creds, named secrets, flags, and keeps _FILE paths" {
+    let s1 = redact("curl https://alice:s3cr3t@api.example.com/v1", true, [])
+    assert s1 == "curl https://alice:‹redacted›@api.example.com/v1"
+
+    let s2 = redact("OPENAI_API_KEY=sk-1234567890abcdef1234 echo ok", true, [])
+    assert s2.contains("OPENAI_API_KEY=‹redacted›")
+    assert !s2.contains("sk-1234567890abcdef1234")
+
+    let s3 = redact("POSTGRES_PASSWORD_FILE=/run/secrets/pg_pass psql", true, [])
+    assert s3 == "POSTGRES_PASSWORD_FILE=/run/secrets/pg_pass psql"
+
+    let s4 = redact("tool --token mysecret123 --ok", true, [])
+    assert s4 == "tool --token ‹redacted› --ok"
+
+    let s5 = redact("pip install sk-learn", true, [])
+    assert s5 == "pip install sk-learn"
+}
+
+test "terminal probe and shell context building" {
+    let env: Map<str, str> = Map.new()
+    env.insert("TERM", "xterm-256color")
+    env.insert("COLORTERM", "truecolor")
+    env.insert("COLUMNS", "120")
+    env.insert("LINES", "40")
+    let t = read_terminal(env)
+    assert t.is_tty
+    assert t.colors == 16_777_216
+    assert t.cols == 120
+    assert t.rows == 40
+}
+
+test "write_shell_status writes atomically under MemFs" {
+    provide { std.sys.MemFs } {
+        let paths = prefaix.core.resolve_paths(Map.new(), "/home/alice", 1000, .Linux)?
+        write_shell_status(paths, "123-1700000000-abc", "pfx·running")?
+        let files = prefaix.core.shell_runtime_files(paths, "123-1700000000-abc")?
+        let text = std.sys.Fs.read_text(files.status)?
+        assert text == "pfx·running\n"
+    }
+}

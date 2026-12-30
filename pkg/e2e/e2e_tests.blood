@@ -1,0 +1,461 @@
+namespace prefaix.e2e
+
+priv fn all_shells() -> Vec<prefaix.core.ShellKind> {
+    [.Zsh, .Fish, .Bash]
+}
+
+priv fn run_git(dir: str, args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "git",
+        args: args.clone(),
+        cwd: dir.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 5_000_000_000,
+    }
+    let _out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}
+
+priv fn git_init_staged(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    run_git(dir, ["init", "-q"])
+    run_git(dir, ["config", "user.name", "Prefaix Test"])
+    run_git(dir, ["config", "user.email", "test@prefaix.local"])
+    let _ = (try std.sys.write_text(std.path.join(dir, "hello.txt"), "hello\n")).ok()
+    run_git(dir, ["add", "hello.txt"])
+}
+
+priv fn git_last_subject(dir: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "git",
+        args: ["log", "-1", "--format=%s"],
+        cwd: dir.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 5_000_000_000,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out_opt {
+        .Some(o) => o.stdout.trim()
+        .None => ""
+    }
+}
+
+test "e2e: zsh, fish, bash multi-turn conversation and shell passthrough" {
+    provide {
+        pty.PtySys
+        std.os.Libc
+        std.sys.Clock.Live
+        std.sys.SystemEnv
+        std.sys.SystemFs
+        std.sys.SystemProcess
+        std.sys.Random.Live
+        std.sys.SystemStdio
+    } {
+        for sh in all_shells() {
+            if !shell_available(sh) { continue }
+            let s = ShellSession.spawn(sh, "hello", [])?
+            errdefer s.close()
+
+            s.send_line(": hello world")?
+            let screen = s.wait_for_turn("Hello from the fake backend.", 15_000)?
+            assert screen.contains("Hello from the fake backend.")
+            let conv1 = s.run_cmd("printf '%s' \"$$PREFAIX_CONVERSATION_ID\"")?
+            assert conv1.starts_with("c_")
+
+            let off = s.mark()
+            s.send_line(": second turn")?
+            let _ = s.wait_for_turn_after("Hello from the fake backend.", off, 15_000)?
+            let conv2 = s.run_cmd("printf '%s' \"$$PREFAIX_CONVERSATION_ID\"")?
+            assert conv2 == conv1
+
+            // Shell passthrough (`:; echo pass-ok-42` or `: >file` / bare `:`) bypasses prefaix.
+            let off2 = s.mark()
+            s.send_line(": ; echo pass-ok-42")?
+            let _ = s.wait_for_turn_after("pass-ok-42", off2, 10_000)?
+            let conv3 = s.run_cmd("printf '%s' \"$$PREFAIX_CONVERSATION_ID\"")?
+            assert conv3 == conv1
+
+            s.close()
+        }
+    }
+}
+
+test "e2e: zsh, fish, bash Esc abort restores tty" {
+    provide {
+        pty.PtySys
+        std.os.Libc
+        std.sys.Clock.Live
+        std.sys.SystemEnv
+        std.sys.SystemFs
+        std.sys.SystemProcess
+        std.sys.Random.Live
+        std.sys.SystemStdio
+    } {
+        for sh in all_shells() {
+            if !shell_available(sh) { continue }
+            let s = ShellSession.spawn(sh, "long", [("PREFAIX_FAKE_PACING_MS", "40")])?
+            errdefer s.close()
+
+            s.send_line(": wait slowly")?
+            let _ = s.wait_for("line 1 of 120", 15_000)?
+            // Press Esc to abort the turn.
+            s.send("\x1b")?
+            let _ = s.wait_for_turn("aborted", 10_000)?
+            let alive = s.run_cmd("echo tty-restored")?
+            assert alive.contains("tty-restored")
+
+            s.close()
+        }
+    }
+}
+
+test "e2e: zsh, fish, bash :suggest stays editable and never auto-executes" {
+    provide {
+        pty.PtySys
+        std.os.Libc
+        std.sys.Clock.Live
+        std.sys.SystemEnv
+        std.sys.SystemFs
+        std.sys.SystemProcess
+        std.sys.Random.Live
+        std.sys.SystemStdio
+    } {
+        for sh in all_shells() {
+            if !shell_available(sh) { continue }
+            let sentinel = "/tmp/pfx-suggest-sentinel-${rand_hex()}"
+            errdefer { let _ = (try std.sys.Fs.remove_tree(sentinel)).ok() }
+            let proposal = "touch $sentinel"
+            let s = ShellSession.spawn(sh, "hello", [("PREFAIX_FAKE_PROPOSAL", proposal.clone())])?
+            errdefer s.close()
+
+            s.send_line(":s create sentinel")?
+            let _ = s.wait_for("__pfx touch $sentinel", 15_000)?
+            // Sentinel must NOT exist before the user presses Enter.
+            assert !((try std.sys.Fs.exists(sentinel)).ok() ?? false)
+            // Cancel the suggested buffer with Ctrl+C and verify the shell recovers cleanly.
+            s.cancel_line()?
+            let ok = s.run_cmd("echo cancelled-cleanly")?
+            assert ok.contains("cancelled-cleanly")
+            assert !((try std.sys.Fs.exists(sentinel)).ok() ?? false)
+
+            s.close()
+        }
+    }
+}
+
+test "e2e: zsh, fish, bash :commit draft and :commit --run in real git repo" {
+    provide {
+        pty.PtySys
+        std.os.Libc
+        std.sys.Clock.Live
+        std.sys.SystemEnv
+        std.sys.SystemFs
+        std.sys.SystemProcess
+        std.sys.Random.Live
+        std.sys.SystemStdio
+    } {
+        for sh in all_shells() {
+            if !shell_available(sh) { continue }
+            let s = ShellSession.spawn(sh, "hello", [])?
+            errdefer s.close()
+
+            let repo = std.path.join(s.home, "repo")
+            let _ = (try std.sys.Fs.make_dir_all(repo)).ok()
+            git_init_staged(repo)
+            let _ = s.run_cmd("cd '$repo'")?
+
+            // Draft mode: populates buffer with `git commit -m ...` without committing.
+            s.send_line(":commit add greeting")?
+            let _ = s.wait_for("__pfx git commit -m", 15_000)?
+            s.cancel_line()?
+            let _ = s.run_cmd("echo draft-cancelled")?
+            assert git_last_subject(repo).is_empty()
+
+            // Direct --run commits immediately and clears the index.
+            let off = s.mark()
+            s.send_line(":commit --run add greeting")?
+            let _ = s.wait_for_turn_after("file changed", off, 15_000)?
+            assert git_last_subject(repo) == "feat: draft staged changes"
+
+            // Subsequent :commit reports no staged changes.
+            let off2 = s.mark()
+            s.send_line(":commit")?
+            let _ = s.wait_for_turn_after("no staged changes", off2, 15_000)?
+
+            s.close()
+        }
+    }
+}
+
+test "e2e: zsh, fish, bash Ctrl+Z detach, shell work, and :abort" {
+    provide {
+        pty.PtySys
+        std.os.Libc
+        std.sys.Clock.Live
+        std.sys.SystemEnv
+        std.sys.SystemFs
+        std.sys.SystemProcess
+        std.sys.Random.Live
+        std.sys.SystemStdio
+    } {
+        for sh in all_shells() {
+            if !shell_available(sh) { continue }
+            let s = ShellSession.spawn(sh, "long", [("PREFAIX_FAKE_PACING_MS", "40")])?
+            errdefer s.close()
+
+            s.send_line(": long running task")?
+            let _ = s.wait_for("line 1 of 120", 15_000)?
+            // Press Ctrl+Z to detach.
+            s.send("\x1a")?
+            let _ = s.wait_for_turn("detached", 10_000)?
+
+            // Shell is immediately usable for normal commands.
+            let free = s.run_cmd("echo free-while-detached")?
+            assert free.contains("free-while-detached")
+
+            // Abort the detached turn cleanly from the shell.
+            let off = s.mark()
+            s.send_line(":abort")?
+            let _ = s.wait_for_turn_after("abort requested", off, 10_000)?
+            let alive = s.run_cmd("echo after-abort")?
+            assert alive.contains("after-abort")
+
+            s.close()
+        }
+    }
+}
+
+test "e2e: zsh commands (:new, :c -, :think, :i, :plan, :go, :help)" {
+    provide {
+        pty.PtySys
+        std.os.Libc
+        std.sys.Clock.Live
+        std.sys.SystemEnv
+        std.sys.SystemFs
+        std.sys.SystemProcess
+        std.sys.Random.Live
+        std.sys.SystemStdio
+    } {
+        if !shell_available(.Zsh) { return () }
+        let s = ShellSession.spawn(.Zsh, "hello", [])?
+        errdefer s.close()
+
+        // Run offline :help before the first daemon start to verify runtime_dir is created 0700.
+        s.send_line(":help")?
+        let _ = s.wait_for_turn("prefaix line grammar:", 10_000)?
+
+        s.send_line(": first prompt")?
+        let _ = s.wait_for_turn("Hello from the fake backend.", 15_000)?
+        let c1 = s.run_cmd("printf '%s' \"$$PREFAIX_CONVERSATION_ID\"")?
+        assert c1.starts_with("c_")
+
+        s.send_line(":new")?
+        let _ = s.wait_for_turn("new conversation", 10_000)?
+        let c2 = s.run_cmd("printf '%s' \"$$PREFAIX_CONVERSATION_ID\"")?
+        assert c2.starts_with("c_") && c2 != c1
+
+        let off_c = s.mark()
+        s.send_line(":c -")?
+        let _ = s.wait_for_turn_after("conversation: first prompt", off_c, 10_000)?
+        let c_back = s.run_cmd("printf '%s' \"$$PREFAIX_CONVERSATION_ID\"")?
+        assert c_back == c1
+
+        s.send_line(":think high")?
+        let _ = s.wait_for_turn("thinking: high", 10_000)?
+
+        let off_i = s.mark()
+        s.send_line(":i")?
+        let _ = s.wait_for_turn_after("thinking: high", off_i, 10_000)?
+
+        let off_p = s.mark()
+        s.send_line(":plan write a checklist")?
+        let _ = s.wait_for_turn_after("Hello from the fake backend.", off_p, 15_000)?
+
+        let off_g = s.mark()
+        s.send_line(":go")?
+        let _ = s.wait_for_turn_after("Hello from the fake backend.", off_g, 15_000)?
+
+        s.close()
+    }
+}
+
+test "e2e: zsh, fish, bash invalid config safety keeps buffer unexecuted" {
+    provide {
+        pty.PtySys
+        std.os.Libc
+        std.sys.Clock.Live
+        std.sys.SystemEnv
+        std.sys.SystemFs
+        std.sys.SystemProcess
+        std.sys.Random.Live
+        std.sys.SystemStdio
+    } {
+        for sh in all_shells() {
+            if !shell_available(sh) { continue }
+            let s = ShellSession.spawn(sh, "hello", [("PREFAIX_GRAMMAR_PASSTHROUGH", "^:skip$")])?
+            errdefer s.close()
+
+            let set_cmd = match sh {
+                .Fish => "set -gx PREFAIX_GRAMMAR_PASSTHROUGH '['"
+                _ => "export PREFAIX_GRAMMAR_PASSTHROUGH='['"
+            }
+            let _ = s.run_cmd(set_cmd)?
+            let sentinel = std.path.join(s.home, "must-not-run")
+            let off = s.mark()
+            s.send_line(":; touch $sentinel")?
+            let _ = s.wait_for_turn_after("not a valid", off, 10_000)?
+            let _ = s.wait_for_prompt_line("__pfx :; touch $sentinel", 5_000)?
+            assert !((try std.sys.Fs.exists(sentinel)).ok() ?? false)
+            s.cancel_line()?
+            let ok = s.run_cmd("echo safe-recovery")?
+            assert ok.contains("safe-recovery")
+            assert !((try std.sys.Fs.exists(sentinel)).ok() ?? false)
+
+            s.close()
+        }
+    }
+}
+
+test "e2e: zsh, fish, bash setup and uninstall round-trip" {
+    provide {
+        std.sys.SystemEnv
+        std.sys.SystemFs
+        std.sys.SystemProcess
+        std.sys.Random.Live
+    } {
+        let bin = find_prefaix_bin()?
+        for sh in all_shells() {
+            let tag = rand_hex()
+            let pid = std.sys.Process.pid()
+            let tmp = "/tmp/pfx-setup-e2e-$pid-$tag"
+            let _ = (try std.sys.Fs.make_dir_all(tmp)).ok()
+            errdefer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+
+            let env_entries: Vec<str> = [
+                "HOME=$tmp",
+                "XDG_CONFIG_HOME=${std.path.join(tmp, ".config")}",
+                "ZDOTDIR=$tmp",
+            ]
+            let rc_path = match sh {
+                .Zsh => std.path.join(tmp, ".zshrc")
+                .Fish => std.path.join(tmp, ".config/fish/config.fish")
+                .Bash => std.path.join(tmp, ".bashrc")
+            }
+            let _ = (try std.sys.Fs.make_dir_all(std.path.join(tmp, ".config/fish"))).ok()
+            let _ = (try std.sys.write_text(rc_path, "# user header\n")).ok()
+
+            // Install with --yes
+            let setup_cmd = std.sys.Command {
+                program: bin.clone(),
+                args: ["setup", "--shell", sh.as_str(), "--yes"],
+                cwd: tmp.clone(),
+                env: .Some(env_entries.clone()),
+                stdout: std.sys.Stream.Capture,
+                stderr: std.sys.Stream.Capture,
+                timeout_ns: 5_000_000_000,
+            }
+            let r1 = std.sys.Process.run(setup_cmd)?
+            assert r1.status == .Code { code: 0u8 }
+            let after_setup = (try std.sys.Fs.read_text(rc_path)).ok() ?? ""
+            assert after_setup.contains("# >>> prefaix init >>>")
+            assert after_setup.contains("# user header")
+
+            // Uninstall with --yes preserves user header and removes managed block
+            let un_cmd = std.sys.Command {
+                program: bin.clone(),
+                args: ["uninstall", "--shell", sh.as_str(), "--yes"],
+                cwd: tmp.clone(),
+                env: .Some(env_entries),
+                stdout: std.sys.Stream.Capture,
+                stderr: std.sys.Stream.Capture,
+                timeout_ns: 5_000_000_000,
+            }
+            let r2 = std.sys.Process.run(un_cmd)?
+            assert r2.status == .Code { code: 0u8 }
+            let after_un = (try std.sys.Fs.read_text(rc_path)).ok() ?? ""
+            assert !after_un.contains("# >>> prefaix init >>>")
+            assert after_un.contains("# user header")
+
+            let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        }
+    }
+}
+
+test "e2e: daemon cleans up socket and lock on SIGTERM" {
+    provide {
+        std.sys.Clock.Live
+        std.sys.Poll.Live
+        std.sys.SystemEnv
+        std.sys.SystemFs
+        std.sys.SystemProcess
+        std.sys.Random.Live
+    } {
+        let bin = find_prefaix_bin()?
+        let tag = rand_hex()
+        let pid = std.sys.Process.pid()
+        let tmp = "/tmp/pfx-sigterm-e2e-$pid-$tag"
+        let rt = std.path.join(tmp, "run")
+        let _ = (try std.sys.Fs.make_dir_all(rt)).ok()
+        let ch_cmd = std.sys.Command {
+            program: "chmod",
+            args: ["700", rt.clone()],
+            cwd: "",
+            env: .None,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 3_000_000_000,
+        }
+        let _co: Option<std.sys.Output> = try std.sys.Process.run(ch_cmd)
+        errdefer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+
+        let env_entries: Vec<str> = [
+            "HOME=$tmp",
+            "XDG_RUNTIME_DIR=$rt",
+            "XDG_CONFIG_HOME=${std.path.join(tmp, "cfg")}",
+            "XDG_STATE_HOME=${std.path.join(tmp, "state")}",
+            "XDG_CACHE_HOME=${std.path.join(tmp, "cache")}",
+            "PREFAIX_BACKEND=fake",
+            "PREFAIX_FAKE_SCENARIO=hello",
+        ]
+        // Trigger daemon autospawn via a single run turn.
+        let run_cmd = std.sys.Command {
+            program: bin.clone(),
+            args: [
+                "run", "--shell", "zsh", "--shell-version", "5.9",
+                "--shell-id", "12345-1700000000-99",
+                "--nonce", "n_sig",
+                "--directives", std.path.join(tmp, "dir"),
+                "--cwd", tmp.clone(),
+                "--", ": hello world",
+            ],
+            cwd: tmp.clone(),
+            env: .Some(env_entries.clone()),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 10_000_000_000,
+        }
+        let r1 = std.sys.Process.run(run_cmd)?
+        assert r1.status == .Code { code: 0u8 }
+
+        let sock_path = std.path.join(rt, "prefaix/daemon.sock")
+        let lock_path = std.path.join(rt, "prefaix/daemon.lock")
+        assert (try std.sys.Fs.exists(sock_path)).ok() ?? false
+        assert (try std.sys.Fs.exists(lock_path)).ok() ?? false
+
+        let lock_txt = (try std.sys.Fs.read_text(lock_path)).ok() ?? ""
+        let dpid_opt: Option<u64> = try std.num.parse_u64(lock_txt.trim())
+        let .Some(dpid) = dpid_opt else {
+            fail prefaix.core.PrefaixError.new(.Internal, "invalid daemon lock pid: $lock_txt")
+        }
+        assert dpid > 0
+
+        // Send SIGTERM (15) directly and verify graceful socket + lock cleanup.
+        let _ = (try std.sys.Process.kill(dpid, 15i32)).ok()
+        assert wait_files_gone(sock_path, lock_path, 3_000)
+
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+    }
+}
+

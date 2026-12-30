@@ -1,0 +1,477 @@
+namespace prefaix.daemon
+
+const TITLE_LIMIT: u64 = 60
+
+@derive(Copy, Eq, Show)
+pub struct ConversationStats {
+    pub turns: u64 = 0
+    pub cost_usd: Option<f64> = .None
+    pub last_context_pct: Option<f64> = .None
+}
+
+@derive(Eq, Show)
+pub struct ConversationRecord {
+    pub id: str
+    pub backend: str
+    pub native: prefaix.core.NativeRef
+    pub title: str
+    pub root: str
+    pub created_at: str
+    pub updated_at: str
+    pub model: Option<prefaix.core.ModelRef> = .None
+    pub thinking: Option<str> = .None
+    pub persona: Option<str> = .None
+    pub plan_ready: bool = false
+    pub last_assistant_text: Option<str> = .None
+    pub usage: Option<prefaix.core.Usage> = .None
+    pub stats: ConversationStats = ConversationStats {}
+    pub created_by: prefaix.core.CreatedBy
+}
+
+pub fn json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match try c.opt_str(key) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+pub fn json_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    match try c.opt_u64(key) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+pub fn json_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    match try c.opt_f64(key) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+pub fn json_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    match try c.opt_bool(key) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+pub fn json_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    match try c.opt_field(key) {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+/// Derives a concise single-line title from a user prompt.
+pub fn title_from(prompt: str) -> str {
+    let first_line = match try prompt.find("\n") {
+        .Ok(idx) => {
+            let s: view str = prompt[0..idx]
+            s.to_owned()
+        }
+        .Err(_) => prompt.clone()
+    }
+    let stripped = if first_line.starts_with(": ") || first_line.starts_with(":\t") {
+        let s: view str = first_line[2..]
+        s.to_owned()
+    } else if first_line.starts_with(":") {
+        let s: view str = first_line[1..]
+        s.to_owned()
+    } else {
+        first_line
+    }
+    let trimmed = stripped.trim()
+    // Collapse ASCII whitespace runs into single spaces.
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_ws = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        if is_ws {
+            if !prev_ws {
+                out.push_byte(' ')
+                prev_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_ws = false
+        }
+    }
+    let flat = out.to_str() ?? trimmed
+    if flat.len() <= TITLE_LIMIT {
+        return flat
+    }
+    let boundary = flat.floor_char_boundary(TITLE_LIMIT - 1)
+    let prefix: view str = flat[0..boundary]
+    let p = prefix.to_owned()
+    "$p…"
+}
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn new_record(
+    id: str,
+    backend: str,
+    root: str,
+    prompt: Option<str>,
+    title: Option<str>,
+    shell: prefaix.core.ShellKind,
+    host: str,
+    timestamp_iso: str,
+) -> ConversationRecord {
+    let resolved_title = match title {
+        .Some(t) if !t.is_empty() => t.clone()
+        _ => match prompt {
+            .Some(p) if !p.is_empty() => title_from(p)
+            _ => "new conversation"
+        }
+    }
+    ConversationRecord {
+        id: id.clone(),
+        backend: backend.clone(),
+        native: prefaix.core.NativeRef {},
+        title: resolved_title,
+        root: root.clone(),
+        created_at: timestamp_iso.clone(),
+        updated_at: timestamp_iso.clone(),
+        created_by: prefaix.core.CreatedBy { shell, host: host.clone() },
+    }
+}
+
+pub fn summarize(rec: ConversationRecord) -> prefaix.core.ConversationSummary {
+    prefaix.core.ConversationSummary {
+        id: rec.id.clone(),
+        title: rec.title.clone(),
+        root: rec.root.clone(),
+        backend: rec.backend.clone(),
+        created_at: rec.created_at.clone(),
+        updated_at: rec.updated_at.clone(),
+        turns: rec.stats.turns,
+        cost_usd: rec.stats.cost_usd,
+        last_context_pct: rec.stats.last_context_pct,
+        model: rec.model.clone(),
+        thinking: rec.thinking.clone(),
+        persona: rec.persona.clone(),
+        created_by: rec.created_by.clone(),
+    }
+}
+
+pub fn encode_record(rec: ConversationRecord) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", rec.id)
+    w.field_str("backend", rec.backend)
+    w.field_object("native") { mut w =>
+        if rec.native.session_file is .Some(sf) { w.field_str("sessionFile", sf) }
+        if rec.native.session_id is .Some(sid) { w.field_str("sessionId", sid) }
+    }
+    w.field_str("title", rec.title)
+    w.field_str("root", rec.root)
+    w.field_str("createdAt", rec.created_at)
+    w.field_str("updatedAt", rec.updated_at)
+    if rec.model is .Some(m) {
+        w.field_object("model") { mut w =>
+            w.field_str("provider", m.provider)
+            w.field_str("id", m.id)
+        }
+    }
+    if rec.thinking is .Some(th) { w.field_str("thinking", th) }
+    if rec.persona is .Some(p) { w.field_str("persona", p) }
+    if rec.plan_ready { w.field_bool("planReady", true) }
+    if rec.last_assistant_text is .Some(txt) { w.field_str("lastAssistantText", txt) }
+    if rec.usage is .Some(u) {
+        w.field_object("usage") { mut w =>
+            w.field_u64("input", u.input)
+            w.field_u64("output", u.output)
+            if u.cost_usd is .Some(c) { w.field_f64("costUsd", c) }
+        }
+    }
+    w.field_object("stats") { mut w =>
+        w.field_u64("turns", rec.stats.turns)
+        if rec.stats.cost_usd is .Some(c) { w.field_f64("costUsd", c) }
+        if rec.stats.last_context_pct is .Some(p) { w.field_f64("lastContextPct", p) }
+    }
+    w.field_object("createdBy") { mut w =>
+        w.field_str("shell", rec.created_by.shell.as_str())
+        w.field_str("host", rec.created_by.host)
+    }
+    w.end_object()
+    let line = w.finish()
+    "$line\n"
+}
+
+pub fn decode_record(text: str) -> Option<ConversationRecord> {
+    let c = std.json.Cursor.new(text)
+    let .Some(id) = json_opt_str(c, "id") else { return .None }
+    let .Some(backend) = json_opt_str(c, "backend") else { return .None }
+    let .Some(title) = json_opt_str(c, "title") else { return .None }
+    let .Some(root) = json_opt_str(c, "root") else { return .None }
+    let .Some(created_at) = json_opt_str(c, "createdAt") else { return .None }
+    let .Some(updated_at) = json_opt_str(c, "updatedAt") else { return .None }
+    let .Some(sc) = json_opt_field(c, "stats") else { return .None }
+
+    let native = match json_opt_field(c, "native") {
+        .Some(nc) => prefaix.core.NativeRef {
+            session_file: json_opt_str(nc, "sessionFile"),
+            session_id: json_opt_str(nc, "sessionId"),
+        }
+        .None => prefaix.core.NativeRef {}
+    }
+    let model: Option<prefaix.core.ModelRef> = match json_opt_field(c, "model") {
+        .Some(mc) => {
+            let prov = json_opt_str(mc, "provider") ?? ""
+            let mid = json_opt_str(mc, "id") ?? ""
+            if !prov.is_empty() && !mid.is_empty() {
+                .Some(prefaix.core.ModelRef { provider: prov, id: mid })
+            } else { .None }
+        }
+        .None => .None
+    }
+    let usage: Option<prefaix.core.Usage> = match json_opt_field(c, "usage") {
+        .Some(uc) => {
+            let inp = json_opt_u64(uc, "input") ?? 0
+            let outp = json_opt_u64(uc, "output") ?? 0
+            let cost = json_opt_f64(uc, "costUsd")
+            .Some(prefaix.core.Usage { input: inp, output: outp, cost_usd: cost })
+        }
+        .None => .None
+    }
+    let stats = ConversationStats {
+        turns: json_opt_u64(sc, "turns") ?? 0,
+        cost_usd: json_opt_f64(sc, "costUsd"),
+        last_context_pct: json_opt_f64(sc, "lastContextPct"),
+    }
+    let created_by = match json_opt_field(c, "createdBy") {
+        .Some(cbc) => {
+            let sh = prefaix.core.shell_kind_from_str(json_opt_str(cbc, "shell") ?? "zsh") ?? .Zsh
+            let host = json_opt_str(cbc, "host") ?? "localhost"
+            prefaix.core.CreatedBy { shell: sh, host }
+        }
+        .None => prefaix.core.CreatedBy { shell: .Zsh, host: "localhost" }
+    }
+    .Some(ConversationRecord {
+        id,
+        backend,
+        native,
+        title,
+        root,
+        created_at,
+        updated_at,
+        model,
+        thinking: json_opt_str(c, "thinking"),
+        persona: json_opt_str(c, "persona"),
+        plan_ready: json_opt_bool(c, "planReady") ?? false,
+        last_assistant_text: json_opt_str(c, "lastAssistantText"),
+        usage,
+        stats,
+        created_by,
+    })
+}
+
+pub fn write_summary_json(mut w: std.json.Writer, s: prefaix.core.ConversationSummary) {
+    w.begin_object()
+    w.field_str("id", s.id)
+    w.field_str("title", s.title)
+    w.field_str("root", s.root)
+    w.field_str("backend", s.backend)
+    w.field_str("createdAt", s.created_at)
+    w.field_str("updatedAt", s.updated_at)
+    w.field_u64("turns", s.turns)
+    if s.cost_usd is .Some(c) { w.field_f64("costUsd", c) }
+    if s.last_context_pct is .Some(p) { w.field_f64("lastContextPct", p) }
+    if s.model is .Some(m) {
+        w.field_object("model") { mut w =>
+            w.field_str("provider", m.provider)
+            w.field_str("id", m.id)
+        }
+    }
+    if s.thinking is .Some(th) { w.field_str("thinking", th) }
+    if s.persona is .Some(p) { w.field_str("persona", p) }
+    w.field_object("createdBy") { mut w =>
+        w.field_str("shell", s.created_by.shell.as_str())
+        w.field_str("host", s.created_by.host)
+    }
+    w.end_object()
+}
+
+pub fn encode_summary_json(s: prefaix.core.ConversationSummary) -> str {
+    let w = std.json.Writer.new()
+    write_summary_json(mut w, s)
+    w.finish()
+}
+
+pub struct ConversationStore {
+    pub paths: prefaix.core.PrefaixPaths
+}
+
+pub fn ConversationStore.new(paths: prefaix.core.PrefaixPaths) -> ConversationStore {
+    ConversationStore { paths: paths.clone() }
+}
+
+pub fn ConversationStore.save(store: ConversationStore, record: ConversationRecord) needs { std.sys.Fs } fails { prefaix.core.PrefaixError } {
+    let mk_res = try std.sys.Fs.make_dir_all(store.paths.conversations_dir)
+    if mk_res is .Err(e) {
+        fail prefaix.core.PrefaixError.new(.Internal, "could not create conversations dir: ${e.kind.message()}")
+    }
+    let target = prefaix.core.conversation_file(store.paths, record.id)?
+    let json = encode_record(record)
+    let w_res = try std.sys.Fs.write_atomic(target, json)
+    if w_res is .Err(e) {
+        fail prefaix.core.PrefaixError.new(.Internal, "could not save conversation ${record.id}: ${e.kind.message()}")
+    }
+}
+
+priv fn quarantine(store: ConversationStore, id: str) needs { std.sys.Fs } {
+    let dir = std.path.join(store.paths.conversations_dir, ".corrupt")
+    let .Ok(from) = try prefaix.core.conversation_file(store.paths, id) else { return }
+    let to = std.path.join(dir, "$id.json")
+    let _ = (try std.sys.Fs.make_dir_all(dir)).ok()
+    let _ = (try std.sys.Fs.rename(from, to)).ok()
+}
+
+pub fn ConversationStore.get(store: ConversationStore, id: str) -> Option<ConversationRecord> needs { std.sys.Fs } {
+    let .Ok(file) = try prefaix.core.conversation_file(store.paths, id) else { return .None }
+    let exists = (try std.sys.Fs.exists(file)).ok() ?? false
+    if !exists { return .None }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(text) = text_opt else {
+        quarantine(store, id)
+        return .None
+    }
+    match decode_record(text) {
+        .Some(rec) => .Some(rec)
+        .None => {
+            quarantine(store, id)
+            .None
+        }
+    }
+}
+
+pub fn ConversationStore.list(store: ConversationStore) -> Vec<ConversationRecord> needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(store.paths.conversations_dir)
+    let .Some(entries) = entries_opt else { return [] }
+    let out: Vec<ConversationRecord> = []
+    for entry in entries {
+        if entry.name.starts_with(".") || !entry.name.ends_with(".json") { continue }
+        let id_len = entry.name.len() - 5
+        let id_v: view str = entry.name[0..id_len]
+        if store.get(id_v.to_owned()) is .Some(rec) {
+            out.push(rec)
+        }
+    }
+    // Sort newest updated_at first (descending ISO-8601 string order).
+    out.sort_by { a, b =>
+        if b.updated_at < a.updated_at { .Less }
+        else if b.updated_at > a.updated_at { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+pub fn ConversationStore.search(store: ConversationStore, query: str, limit: u64) -> Vec<ConversationRecord> needs { std.sys.Fs } {
+    let needle = std.text.ascii_lower_str(query.trim())
+    let all = store.list()
+    let max_n = if limit < 1 { 1 } else { limit }
+    let out: Vec<ConversationRecord> = []
+    for rec in all {
+        if out.len() >= max_n { break }
+        if needle.is_empty()
+            || std.text.ascii_lower_str(rec.id).contains(needle)
+            || std.text.ascii_lower_str(rec.title).contains(needle)
+            || std.text.ascii_lower_str(rec.root).contains(needle)
+        {
+            out.push(rec.clone())
+        }
+    }
+    out
+}
+
+pub fn ConversationStore.last_in_root(store: ConversationStore, root: str) -> Option<ConversationRecord> needs { std.sys.Fs } {
+    let all = store.list()
+    for rec in all {
+        if rec.root == root { return .Some(rec.clone()) }
+    }
+    .None
+}
+
+pub fn ConversationStore.remove(store: ConversationStore, id: str) -> bool needs { std.sys.Fs } {
+    let .Ok(file) = try prefaix.core.conversation_file(store.paths, id) else { return false }
+    match try std.sys.Fs.remove(file) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+pub struct ShellHints {
+    pub pid: u64 = 0
+    pub current: Option<str> = .None
+    pub previous: Option<str> = .None
+    pub roots: Map<str, str> = Map.new()
+}
+
+pub fn read_shell_hints(paths: prefaix.core.PrefaixPaths, shell_id: str) -> ShellHints needs { std.sys.Fs } {
+    let .Ok(file) = try prefaix.core.shell_hints_file(paths, shell_id) else { return ShellHints {} }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(text) = text_opt else { return ShellHints {} }
+    let c = std.json.Cursor.new(text)
+    let roots: Map<str, str> = Map.new()
+    if json_opt_field(c, "roots") is .Some(rc) {
+        let cur = rc
+        while (try cur.next_field()).ok() is .Some(f_opt) {
+            let .Some(f) = f_opt else { break }
+            if (try f.value.as_str()).ok() is .Some(val) {
+                let k = std.text.from_utf8_lossy(f.key_raw)
+                roots.insert(k, val)
+            }
+        }
+    }
+    ShellHints {
+        pid: json_opt_u64(c, "pid") ?? 0,
+        current: json_opt_str(c, "current"),
+        previous: json_opt_str(c, "previous"),
+        roots,
+    }
+}
+
+pub fn write_shell_hints(paths: prefaix.core.PrefaixPaths, shell_id: str, hints: ShellHints) needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let mk_res = try std.sys.Fs.make_dir_all(paths.shell_hints_dir)
+    if mk_res is .Err(e) {
+        fail prefaix.core.PrefaixError.new(.Internal, "could not create shell-hints dir: ${e.kind.message()}")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("pid", hints.pid)
+    if hints.current is .Some(cur) { w.field_str("current", cur) }
+    if hints.previous is .Some(prev) { w.field_str("previous", prev) }
+    w.field_object("roots") { mut w =>
+        hints.roots.for_each { k, v =>
+            w.field_str(k, v)
+        }
+    }
+    w.end_object()
+    let file = prefaix.core.shell_hints_file(paths, shell_id)?
+    let w_res = try std.sys.Fs.write_atomic(file, w.finish())
+    if w_res is .Err(e) {
+        fail prefaix.core.PrefaixError.new(.Internal, "could not save shell hints: ${e.kind.message()}")
+    }
+    // Prune dead shell hint files opportunistically.
+    let self_name = "$shell_id.json"
+    if (try std.sys.Fs.list(paths.shell_hints_dir)).ok() is .Some(entries) {
+        for entry in entries {
+            if !entry.name.ends_with(".json") || entry.name == self_name { continue }
+            let other_path = std.path.join(paths.shell_hints_dir, entry.name)
+            let other_txt: Option<str> = try std.sys.Fs.read_text(other_path)
+            if other_txt is .Some(txt) {
+                let oc = std.json.Cursor.new(txt)
+                if json_opt_u64(oc, "pid") is .Some(opid) {
+                    if opid > 0 && opid <= 4_294_967_295 && !process_is_alive(opid.to_u32()) {
+                        let _ = (try std.sys.Fs.remove(other_path)).ok()
+                    }
+                }
+            }
+        }
+    }
+}

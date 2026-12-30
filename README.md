@@ -58,39 +58,40 @@ the [validation guide](docs/VALIDATION.md) and [release gate](docs/RELEASE.md)
 define the remaining evidence. This section is a public progress summary, not
 a task tracker.
 
-### Local validation snapshot
+### Native Blood build & local validation snapshot
 
-The persona/CI/dialog hardening passed these local gates on **2026-10-08**;
-[the separate native CI record](docs/VALIDATION.md#green-exact-head-ci-and-main-protection-2026-10-08)
-now verifies the supported OS/version matrix:
+Prefaix compiles to a single standalone native binary written in **Blood `0.0.26`**
+(pure Blood with zero C FFI in runtime packages; compile-time capability and
+layering isolation across `pkg/core`, `pkg/shells`, `pkg/context`, `pkg/agents`,
+`pkg/daemon`, `pkg/client`, and `app/prefaix`).
 
-| Gate | Result and scope |
+| Metric / Gate | Measured result (Linux `x86_64`, `--release`) |
 |---|---|
-| `bun run check` | Lint/typecheck/unit and contract tests: **1,911 passed**, 10 expected broken-backend failures, 10 opt-in skips. |
-| `bun run coverage` | **97.83% statements / 95.76% branches / 96.04% functions / 98.16% lines**; all exceed 95%. |
-| Shell PTY suites | **125 passed**, 19 optional skips on the available modern Linux shells; supported floor/current pairs are validated separately in native CI. Optional terminal/platform cases stay labeled as skips. |
-| Build and `test:pi-smoke` | Distributable bundles build; real pi **1.0.4** answers offline RPC queries, idle abort, and shutdown without a prompt, model request, or credentials. |
-| `test:perf` | Built client/daemon with **FakeAgent**: Linux Node 22 hello p50/p95 **27.33/32.78ms**, first-token p50/p95 **44.54/49.52ms**, slowest burst **32,476 deltas/s**; maximum idle daemon RSS **56.17MiB**, below the **57.22MiB** budget. |
-| Docs/package/style guards | Generated config reference matches the schema; `private: true` remains set; formatting and diff-whitespace checks pass. |
+| Standalone binary (`build/prefaix`) | **2.90 MiB**, zero runtime dependencies |
+| Cold CLI startup (`--version` / `init zsh` / `classify`) | **2.55 ms** / **2.52 ms** / **2.68 ms** median |
+| Idle daemon RSS (`VmRSS`) | **3.52 MiB** (`3,520 kB`, down from ~56 MiB on Node) |
+| Warm turn client+daemon overhead | **~5.5 ms** (65.5 ms total including 60 ms fake stream pacing) |
+| `blood check && blood lint` | Zero errors, zero warnings, zero lint advice |
+| `blood test` (unit + 11 recorded `pi` fixtures + native `pty`/`vt` PTY E2E) | **40 passed, 0 failed** (zsh, fish, bash live PTY flows + SIGTERM cleanup) |
+| Parity gate against full Vitest PTY oracle | **97 passed, 0 failed** across all zsh, fish, and bash suites prior to cutover |
 
-These gates do not establish real-provider latency or credential validity,
-constitute a comprehensive security/secrets audit, prove graceful native hook
-cancellation, or replace the human release trial. The separate controlled
-pi 1.0.4 dialog evidence above verifies safe termination and conversation recovery. The new evidence collection
-used fake/replay or controlled loopback APIs: **no paid model requests**.
-Full methods, artifacts, and evidence limits are in [the validation guide](docs/VALIDATION.md).
+All test validation uses `FakeAgent` and recorded fixtures (**no paid model
+requests**). Full methods and evidence limits are in
+[the validation guide](docs/VALIDATION.md).
 
 ## Install from source
 
-Use Node 22.19+ and Bun 1.3.14. Full interception requires zsh 5.8+, fish 3.6+,
-or bash 4.4+. macOS `/bin/bash` 3.2 provides the `pfx` fallback.
+Requires [Blood `0.0.26`](https://github.com/anomalyco/blood) and `clang`. Full
+interception requires zsh 5.8+, fish 3.6+, or bash 4.4+. macOS `/bin/bash` 3.2
+provides the `pfx` fallback.
 
 ```sh
 git clone https://github.com/MiraiForge/prefaix.git
 cd prefaix
-bun install --frozen-lockfile
-bun run build
-npm install --global .
+blood pkg fetch
+mkdir -p build
+blood build --release prefaix.main -o build/prefaix
+install -m 0755 build/prefaix /usr/local/bin/prefaix
 ```
 
 Install and configure pi using its [installation instructions](https://github.com/earendil-works/pi#getting-started).

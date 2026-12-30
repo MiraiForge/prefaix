@@ -1,0 +1,122 @@
+namespace prefaix.shells
+
+@derive(Copy, Eq, Show)
+pub enum BufferAction {
+    Run
+    Edit
+}
+
+@derive(Eq, Show)
+pub struct Directives {
+    pub nonce: str
+    pub conversation: Option<str> = .None
+    pub status: Option<str> = .None
+    pub buffer: Option<str> = .None
+    pub cursor: Option<u64> = .None
+}
+
+pub fn is_directive_key(key: str) -> bool {
+    match key {
+        "nonce" | "conversation" | "status" | "buffer" | "cursor" => true
+        _ => false
+    }
+}
+
+priv fn contains_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+priv fn push_pair(mut out: std.bytes.Bytes, key: str, value: str) fails { prefaix.core.PrefaixError } {
+    if contains_nul(value) {
+        fail prefaix.core.PrefaixError.new(.Internal, "directive $key contains a NUL byte")
+    }
+    out.push_str(key)
+    out.push_byte(0)
+    out.push_str(value)
+    out.push_byte(0)
+}
+
+/// Encodes directives as `key\0value\0` pairs in default whitelist order.
+pub fn encode_directives(d: Directives) -> std.bytes.Bytes fails { prefaix.core.PrefaixError } {
+    let out = std.bytes.Bytes.new()
+    push_pair(mut out, "nonce", d.nonce)?
+    if d.conversation is .Some(v) {
+        push_pair(mut out, "conversation", v)?
+    }
+    if d.status is .Some(v) {
+        push_pair(mut out, "status", v)?
+    }
+    if d.buffer is .Some(v) {
+        push_pair(mut out, "buffer", v)?
+    }
+    if d.cursor is .Some(c) {
+        push_pair(mut out, "cursor", "$c")?
+    }
+    out
+}
+
+pub fn decode_directives(bytes: [u8]) -> Option<Directives> {
+    let n = bytes.len()
+    if n == 0 || bytes[n - 1] != 0 {
+        return .None
+    }
+    let fields: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..n {
+        if bytes[i] == 0 {
+            let .Ok(s) = try std.text.from_utf8_slice(bytes[start..i]) else { return .None }
+            fields.push(s)
+            start = i + 1
+        }
+    }
+    if fields.len() % 2 != 0 {
+        return .None
+    }
+
+    let nonce: Option<str> = .None
+    let conversation: Option<str> = .None
+    let status: Option<str> = .None
+    let buffer: Option<str> = .None
+    let cursor: Option<u64> = .None
+
+    let idx: u64 = 0
+    while idx < fields.len() {
+        let key = fields[idx]
+        let val = fields[idx + 1]
+        match key {
+            "nonce" => { nonce = .Some(val.clone()) }
+            "conversation" => { conversation = .Some(val.clone()) }
+            "status" => { status = .Some(val.clone()) }
+            "buffer" => { buffer = .Some(val.clone()) }
+            "cursor" => {
+                let parsed: Option<u64> = try std.num.parse_u64(val)
+                cursor = parsed
+            }
+            _ => () // Unknown keys are ignored per whitelist contract.
+        }
+        idx += 2
+    }
+
+    let .Some(non) = nonce else { return .None }
+    .Some(Directives { nonce: non, conversation, status, buffer, cursor })
+}
+
+pub fn nonce_matches(d: Option<Directives>, expected: str) -> bool {
+    if d is .Some(v) {
+        v.nonce == expected
+    } else {
+        false
+    }
+}
+
+pub fn buffer_action(d: Option<Directives>) -> BufferAction {
+    if d is .Some(v) {
+        if v.buffer is .Some(b) {
+            if !b.is_empty() { return .Edit }
+        }
+    }
+    .Run
+}

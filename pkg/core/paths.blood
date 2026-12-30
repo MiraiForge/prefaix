@@ -1,0 +1,146 @@
+namespace prefaix.core
+
+const SOCKET_NAME: str = "daemon.sock"
+const SUN_PATH_MACOS: u64 = 104
+const SUN_PATH_LINUX: u64 = 108
+
+@derive(Copy, Eq, Show)
+pub enum PlatformKind {
+    Linux
+    MacOs
+    Other
+}
+
+pub fn fits_sun_path(path: str, platform: PlatformKind) -> bool {
+    let limit: u64 = match platform {
+        .Linux => SUN_PATH_LINUX
+        .MacOs | .Other => SUN_PATH_MACOS
+    }
+    path.len() < limit
+}
+
+@derive(Eq, Show)
+pub struct PrefaixPaths {
+    pub config_dir: str
+    pub config_file: str
+    pub state_dir: str
+    pub conversations_dir: str
+    pub shell_hints_dir: str
+    pub logs_dir: str
+    pub daemon_log: str
+    pub runtime_dir: str
+    pub runtime_fallback: bool
+    pub socket: str
+    pub lock: str
+    pub shells_dir: str
+    pub turns_dir: str
+    pub cache_dir: str
+}
+
+@derive(Eq, Show)
+pub struct ShellRuntimeFiles {
+    pub dir: str
+    pub directives: str
+    pub status: str
+}
+
+priv fn is_abs(p: str) -> bool {
+    p.starts_with("/")
+}
+
+priv fn xdg_subdir(env: Map<str, str>, name: str) -> Option<str> {
+    if env.get_view(name) is .Some(v) {
+        let s = v.to_owned()
+        if is_abs(s) {
+            return .Some(std.path.join(s, "prefaix"))
+        }
+    }
+    .None
+}
+
+priv fn from_home(home: str, rel: str) -> str fails { PrefaixError } {
+    if !is_abs(home) {
+        fail PrefaixError.with_hint(
+            .Usage,
+            "Home directory is not an absolute path: \"$home\"",
+            "Set HOME or the XDG_*_HOME variables to absolute paths.",
+        )
+    }
+    std.path.join(home, rel)
+}
+
+pub fn resolve_paths(
+    env: Map<str, str>,
+    home: str,
+    uid: i64,
+    platform: PlatformKind,
+) -> PrefaixPaths fails { PrefaixError } {
+    let config_dir = match xdg_subdir(env, "XDG_CONFIG_HOME") {
+        .Some(p) => p
+        .None => from_home(home, ".config/prefaix")?
+    }
+    let state_dir = match xdg_subdir(env, "XDG_STATE_HOME") {
+        .Some(p) => p
+        .None => from_home(home, ".local/state/prefaix")?
+    }
+    let cache_dir = match xdg_subdir(env, "XDG_CACHE_HOME") {
+        .Some(p) => p
+        .None => from_home(home, ".cache/prefaix")?
+    }
+    let preferred_runtime = match xdg_subdir(env, "XDG_RUNTIME_DIR") {
+        .Some(p) => p
+        .None => std.path.join(state_dir, "run")
+    }
+
+    let preferred_sock = std.path.join(preferred_runtime, SOCKET_NAME)
+    let runtime_fallback = !fits_sun_path(preferred_sock, platform)
+    let runtime_dir = if runtime_fallback {
+        "/tmp/prefaix-$uid"
+    } else {
+        preferred_runtime
+    }
+
+    let logs_dir = std.path.join(state_dir, "logs")
+    PrefaixPaths {
+        config_file: std.path.join(config_dir, "config.toml"),
+        config_dir,
+        conversations_dir: std.path.join(state_dir, "conversations"),
+        shell_hints_dir: std.path.join(state_dir, "shells"),
+        daemon_log: std.path.join(logs_dir, "daemon.log"),
+        logs_dir,
+        state_dir,
+        socket: std.path.join(runtime_dir, SOCKET_NAME),
+        lock: std.path.join(runtime_dir, "daemon.lock"),
+        shells_dir: std.path.join(runtime_dir, "shells"),
+        turns_dir: std.path.join(runtime_dir, "turns"),
+        runtime_dir,
+        runtime_fallback,
+        cache_dir,
+    }
+}
+
+pub fn conversation_file(paths: PrefaixPaths, id: str) -> str fails { PrefaixError } {
+    if !is_conversation_id(id) {
+        fail PrefaixError.new(.Usage, "Invalid conversation id: \"$id\"")
+    }
+    std.path.join(paths.conversations_dir, "$id.json")
+}
+
+pub fn shell_hints_file(paths: PrefaixPaths, shell_id: str) -> str fails { PrefaixError } {
+    if !is_shell_id(shell_id) {
+        fail PrefaixError.new(.Usage, "Invalid shell id: \"$shell_id\"")
+    }
+    std.path.join(paths.shell_hints_dir, "$shell_id.json")
+}
+
+pub fn shell_runtime_files(paths: PrefaixPaths, shell_id: str) -> ShellRuntimeFiles fails { PrefaixError } {
+    if !is_shell_id(shell_id) {
+        fail PrefaixError.new(.Usage, "Invalid shell id: \"$shell_id\"")
+    }
+    let dir = std.path.join(paths.shells_dir, shell_id)
+    ShellRuntimeFiles {
+        directives: std.path.join(dir, "directives"),
+        status: std.path.join(dir, "status"),
+        dir,
+    }
+}

@@ -1,0 +1,1391 @@
+namespace prefaix.client
+
+pub struct RunArgs {
+    pub shell: prefaix.core.ShellKind
+    pub shell_id: str
+    pub shell_version: str
+    pub shell_pid: u64
+    pub conversation_id: str
+    pub previous_conversation_id: str
+    pub nonce: str
+    pub directives: str
+    pub cwd: str
+    pub recent: Vec<prefaix.core.RecentCommand>
+    pub line: str
+}
+
+priv fn c_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match try c.opt_str(key) { .Ok(v) => v, .Err(_) => .None }
+}
+
+priv fn c_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    match try c.opt_u64(key) { .Ok(v) => v, .Err(_) => .None }
+}
+
+priv fn c_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    match try c.opt_f64(key) { .Ok(v) => v, .Err(_) => .None }
+}
+
+priv fn c_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    match try c.opt_bool(key) { .Ok(v) => v, .Err(_) => .None }
+}
+
+priv fn c_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    match try c.opt_field(key) { .Ok(v) => v, .Err(_) => .None }
+}
+
+/// Parses `prefaix run [flags] -- <raw line>` arguments.
+pub fn parse_run_args(argv: Vec<str>, fallback_cwd: str, fallback_pid: u64) -> RunArgs fails { prefaix.core.PrefaixError } {
+    let flags: Map<str, str> = Map.new()
+    let recent: Vec<prefaix.core.RecentCommand> = []
+    let line = ""
+    let seen_sep = false
+    let i: u64 = 0
+    while i < argv.len() {
+        let tok = argv[i]
+        if tok == "--" {
+            let rest: Vec<str> = []
+            for j in (i + 1)..argv.len() { rest.push(argv[j].clone()) }
+            line = std.text.join(rest, " ")
+            seen_sep = true
+            break
+        }
+        if !tok.starts_with("--") {
+            fail prefaix.core.PrefaixError.new(.Usage, "unexpected argument \"$tok\"; the buffer goes after --")
+        }
+        let name_v: view str = tok[2..]
+        let name = name_v.to_owned()
+        let val = if i + 1 < argv.len() { argv[i + 1].clone() } else { "" }
+        i += 2
+        if name == "recent" {
+            match try val.find(":") {
+                .Ok(sep) => {
+                    let ex_s = {
+                        let v: view str = val[0..sep]
+                        v.to_owned()
+                    }
+                    let cmd_s = {
+                        let v: view str = val[(sep + 1)..]
+                        v.to_owned()
+                    }
+                    let exit_opt: Option<i64> = try std.num.parse_i64(ex_s)
+                    recent.push(prefaix.core.RecentCommand { cmd: cmd_s, exit: exit_opt })
+                }
+                .Err(_) => {
+                    recent.push(prefaix.core.RecentCommand { cmd: val, exit: .None })
+                }
+            }
+        } else {
+            flags.insert(name, val)
+        }
+    }
+    if !seen_sep {
+        fail prefaix.core.PrefaixError.new(.Usage, "the buffer is required: prefaix run [flags] -- '<raw line>'")
+    }
+    let sh_str = match flags.get_view("shell") { .Some(v) => v.to_owned(), .None => "" }
+    let .Some(shell) = prefaix.core.shell_kind_from_str(sh_str) else {
+        fail prefaix.core.PrefaixError.new(.Usage, "--shell must be one of: zsh, fish, bash")
+    }
+    let req_names: Vec<str> = ["shell-id", "nonce", "directives"]
+    for rn in req_names {
+        let ok = match flags.get_view(rn) { .Some(v) => !v.to_owned().is_empty(), .None => false }
+        if !ok {
+            fail prefaix.core.PrefaixError.new(.Usage, "--$rn is required")
+        }
+    }
+    let pid_str = match flags.get_view("shell-pid") { .Some(v) => v.to_owned(), .None => "" }
+    let pid_opt: Option<u64> = try std.num.parse_u64(pid_str)
+    let shell_pid = match pid_opt { .Some(p) if p > 0 => p, _ => fallback_pid }
+    RunArgs {
+        shell,
+        shell_id: match flags.get_view("shell-id") { .Some(v) => v.to_owned(), .None => "" },
+        shell_version: match flags.get_view("shell-version") { .Some(v) => v.to_owned(), .None => "unknown" },
+        shell_pid,
+        conversation_id: match flags.get_view("conversation") { .Some(v) => v.to_owned(), .None => "" },
+        previous_conversation_id: match flags.get_view("previous-conversation") { .Some(v) => v.to_owned(), .None => "" },
+        nonce: match flags.get_view("nonce") { .Some(v) => v.to_owned(), .None => "" },
+        directives: match flags.get_view("directives") { .Some(v) => v.to_owned(), .None => "" },
+        cwd: match flags.get_view("cwd") { .Some(v) => v.to_owned(), .None => fallback_cwd.clone() },
+        recent,
+        line,
+    }
+}
+
+priv fn make_private_dir_all(dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() || dir == "/" || dir == "." { return }
+    if (try std.sys.Fs.exists(dir)).ok() ?? false { return }
+    if (try std.path.parent(dir)).ok() is .Some(parent) {
+        if !parent.is_empty() && parent != dir {
+            make_private_dir_all(parent)
+        }
+    }
+    let _ = (try std.sys.Fs.create_dir_mode(dir, 0o700u32)).ok()
+}
+
+pub fn write_directives(target: str, d: prefaix.shells.Directives) needs { std.sys.Fs } {
+    if target.is_empty() || d.nonce.is_empty() { return }
+    if (try std.path.parent(target)).ok() is .Some(parent) {
+        if !parent.is_empty() {
+            make_private_dir_all(parent)
+        }
+    }
+    if (try prefaix.shells.encode_directives(d)).ok() is .Some(encoded) {
+        let _ = (try std.sys.Fs.write_atomic(target, encoded.view_of())).ok()
+    }
+}
+
+pub fn command_alias(cmd: prefaix.core.AgentCommand) -> str {
+    if cmd.kind == .Skill && !cmd.name.starts_with("skill:") {
+        cmd.name.clone()
+    } else if cmd.name.starts_with("skill:") {
+        let v: view str = cmd.name[6..]
+        v.to_owned()
+    } else {
+        cmd.name.clone()
+    }
+}
+
+pub fn command_prompt(cmd: prefaix.core.AgentCommand, args_str: str) -> str {
+    let trimmed = args_str.trim()
+    let prefix = if cmd.kind == .Skill && !cmd.name.starts_with("skill:") {
+        "/skill:${cmd.name}"
+    } else {
+        "/${cmd.name}"
+    }
+    if trimmed.is_empty() { prefix } else { "$prefix $trimmed" }
+}
+
+priv fn commands_cache_path(paths: prefaix.core.PrefaixPaths, conv_id: str) -> Option<str> {
+    if !prefaix.core.is_conversation_id(conv_id) { return .None }
+    .Some(std.path.join(std.path.join(paths.cache_dir, "commands"), "$conv_id.json"))
+}
+
+pub fn read_cached_commands(paths: prefaix.core.PrefaixPaths, conv_id: str) -> Vec<prefaix.core.AgentCommand> needs { std.sys.Fs } {
+    let .Some(p) = commands_cache_path(paths, conv_id) else { return [] }
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(p)
+    let .Some(txt) = txt_opt else { return [] }
+    decode_commands_json(txt)
+}
+
+pub fn write_cached_commands(paths: prefaix.core.PrefaixPaths, conv_id: str, cmds: Vec<prefaix.core.AgentCommand>) needs { std.sys.Fs } {
+    let .Some(p) = commands_cache_path(paths, conv_id) else { return }
+    let _ = (try std.sys.Fs.make_dir_all(std.path.join(paths.cache_dir, "commands"))).ok()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_array("commands") { mut w =>
+        for cmd in cmds {
+            w.begin_object()
+            w.field_str("name", cmd.name)
+            w.field_str("kind", cmd.kind.as_str())
+            if cmd.description is .Some(d) { w.field_str("description", d) }
+            w.end_object()
+        }
+    }
+    w.end_object()
+    let _ = (try std.sys.Fs.write_atomic(p, w.finish())).ok()
+}
+
+priv fn decode_commands_json(json_str: str) -> Vec<prefaix.core.AgentCommand> {
+    let out: Vec<prefaix.core.AgentCommand> = []
+    let c = std.json.Cursor.new(json_str)
+    let .Some(arr) = c_opt_field(c, "commands") else { return out }
+    let cur = arr
+    while (try cur.next_elem()).ok() is .Some(e_opt) {
+        let .Some(el) = e_opt else { break }
+        let name = c_opt_str(el, "name") ?? ""
+        let kind_s = c_opt_str(el, "kind") ?? "extension"
+        let kind = prefaix.core.agent_command_kind_from_str(kind_s) ?? .Extension
+        if !name.is_empty() {
+            out.push(prefaix.core.AgentCommand { name, kind, description: c_opt_str(el, "description") })
+        }
+    }
+    out
+}
+
+pub fn status_label(model_id: Option<str>, context_pct: Option<f64>, state: str) -> str {
+    let m = model_id ?? "default"
+    let ctx = match context_pct {
+        .Some(p) => {
+            let pct: u64 = if p <= 0.0 { 0 } else { (p + 0.5).to_u64() }
+            " · ${pct}%"
+        }
+        .None => ""
+    }
+    let raw = plain_text("prefaix · $m$ctx · $state")
+    if raw.len() <= 160 { raw } else {
+        let b = raw.floor_char_boundary(160)
+        let v: view str = raw[0..b]
+        v.to_owned()
+    }
+}
+
+priv fn help_text() -> str {
+    r#"prefaix line grammar:
+  : <text>            prompt the active conversation
+  :<command> [args]   a prefaix command
+  :/<name> [args]     an agent command
+  :                   pass through the shell no-op
+  \: <text>           pass through to the shell
+
+commands:
+  :new [text]         start a new conversation
+  :conversation [q]   switch conversation (:c - for the last one)
+  :model [q]          pick or set the model
+  :think <level>      set the thinking level
+  :info               what this conversation is doing
+  :copy               copy the last answer
+  :suggest <want>     suggest a command (:s); editable, never auto-runs; Enter to execute
+  :commit [hint]      draft staged changes into the buffer; --run commits directly
+  :attach             replay and follow the active conversation's detached turn
+  :abort              stop the active conversation's detached turn
+  :ask <text>         use read-only tools to answer
+  :plan <task>        plan with read-only tools
+  :go                 execute the completed plan with normal tools
+  :<persona> <text>   use a configured [personas.<name>] persona
+  :help               this text
+  :doctor             check the backend, shell, socket, and config
+
+esc or ctrl+c aborts a turn; ctrl+z detaches run turns; typeahead returns here.
+"#
+}
+
+priv fn write_shell_info_json(mut w: std.json.Writer, args: RunArgs) {
+    w.field_object("shell") { mut w =>
+        w.field_str("kind", args.shell.as_str())
+        w.field_str("version", args.shell_version)
+        w.field_str("shellId", args.shell_id)
+        w.field_u64("pid", args.shell_pid)
+    }
+}
+
+priv fn write_env_json(mut w: std.json.Writer, env: Map<str, str>) {
+    w.field_object("env") { mut w =>
+        env.for_each { k, v => w.field_str(k, v) }
+    }
+}
+
+priv fn exit_for_status(sr: prefaix.core.StopReason) -> u8 {
+    match sr {
+        .Stop | .Length => prefaix.core.EXIT_OK
+        .Aborted => prefaix.core.EXIT_ABORTED
+        .Error => prefaix.core.EXIT_AGENT_ERROR
+    }
+}
+
+priv struct TurnOutcome {
+    exit: u8
+    conversation_id: str
+    buffer: Option<str>
+    staged_diff_hash: Option<str>
+    detached: bool
+}
+
+priv fn run_inline_dialog(
+    kind: prefaix.core.UiRequestKind,
+    title: str,
+    message: Option<str>,
+    options: Option<Vec<str>>,
+    prefill: Option<str>,
+    caps: TermCaps,
+    raw_mode: bool,
+) -> prefaix.core.UiResponse needs { std.sys.Poll, std.sys.Stdio } {
+    if !raw_mode {
+        return .Cancelled
+    }
+    match kind {
+        .Editor => .Cancelled
+        .Select => {
+            let opts = options ?? []
+            if opts.is_empty() || opts.len() > 20 { return .Cancelled }
+            let sel: u64 = 0
+            let rendered = render_select_dialog(title, message, opts, sel, caps)
+            let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(crlf_if_raw("$rendered\n", true))).ok()
+            let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
+            let resp = prefaix.core.UiResponse.Cancelled
+            let poller_opt = (try std.sys.Poll.open()).ok()
+            let polled = false
+            if poller_opt is .Some(poller) {
+                let reg = try std.sys.Poll.register_fd(mut poller, stdin_fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+                polled = reg is .Ok(_)
+                let events: Vec<std.sys.PollEvent> = []
+                let done = false
+                while !done {
+                    if polled {
+                        events.clear()
+                        let _ = (try std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000))).ok()
+                        if events.is_empty() { continue }
+                    }
+                    let raw = read_stdin_chunk()
+                    if raw.is_empty() { break }
+                    for key in decode_keys(raw.view_of()) {
+                        match key {
+                            .Esc | .CtrlC | .CtrlD => { resp = .Cancelled; done = true; break }
+                            .Enter => { resp = .Value { value: opts[sel].clone() }; done = true; break }
+                            .Up => { sel = if sel == 0 { opts.len() - 1 } else { sel - 1 } }
+                            .Down => { sel = (sel + 1) % opts.len() }
+                            _ => ()
+                        }
+                    }
+                    if !done {
+                        let r2 = render_select_dialog(title, message, opts, sel, caps)
+                        let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(crlf_if_raw("\r\n$r2\n", true))).ok()
+                    }
+                }
+                let _ = (try std.sys.Poll.close(mut poller)).ok()
+            }
+            let _ = std.os.into_raw(move stdin_fd)
+            resp
+        }
+        .Confirm => {
+            let prompt = match message {
+                .Some(m) if !m.is_empty() => "$title — $m [y/N] "
+                _ => "$title [y/N] "
+            }
+            let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(crlf_if_raw(prompt, true))).ok()
+            let ans = read_raw_line()
+            let low = std.text.ascii_lower_str(ans.trim())
+            .Confirmed { confirmed: low == "y" || low == "yes" }
+        }
+        .Input => {
+            let prompt = match prefill {
+                .Some(pf) => "$title [$pf] "
+                .None => "$title "
+            }
+            let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(crlf_if_raw(prompt, true))).ok()
+            let ans = read_raw_line()
+            if ans.trim().is_empty() {
+                match prefill {
+                    .Some(pf) => .Value { value: pf.clone() }
+                    .None => .Value { value: "" }
+                }
+            } else {
+                .Value { value: ans }
+            }
+        }
+    }
+}
+
+priv fn read_raw_line() -> str needs { std.sys.Poll, std.sys.Stdio } {
+    let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
+    let line = ""
+    if (try std.sys.Poll.open()).ok() is .Some(poller) {
+        let reg = try std.sys.Poll.register_fd(mut poller, stdin_fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+        let polled = reg is .Ok(_)
+        let events: Vec<std.sys.PollEvent> = []
+        let done = false
+        while !done {
+            if polled {
+                events.clear()
+                let _ = (try std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000))).ok()
+                if events.is_empty() { continue }
+            }
+            let raw = read_stdin_chunk()
+            if raw.is_empty() { break }
+            for key in decode_keys(raw.view_of()) {
+                match key {
+                    .Enter => {
+                        let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe("\r\n")).ok()
+                        done = true
+                        break
+                    }
+                    .Esc | .CtrlC | .CtrlD => {
+                        let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe("\r\n")).ok()
+                        line = ""
+                        done = true
+                        break
+                    }
+                    .Backspace => {
+                        if !line.is_empty() {
+                            let b = line.floor_char_boundary(line.len() - 1)
+                            let v: view str = line[0..b]
+                            line = v.to_owned()
+                            let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe("\x08 \x08")).ok()
+                        }
+                    }
+                    .Char { text } => {
+                        line = "$line$text"
+                        let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(text)).ok()
+                    }
+                    _ => ()
+                }
+            }
+        }
+        let _ = (try std.sys.Poll.close(mut poller)).ok()
+    }
+    let _ = std.os.into_raw(move stdin_fd)
+    line
+}
+
+priv fn send_ui_response(mut client: Conn, turn_id: str, req_id: str, resp: prefaix.core.UiResponse) needs { std.sys.Net } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("turnId", turn_id)
+    w.field_str("requestId", req_id)
+    w.field_object("response") { mut w =>
+        match resp {
+            .Value { value } => w.field_str("value", value)
+            .Confirmed { confirmed } => w.field_bool("confirmed", confirmed)
+            .Cancelled => w.field_bool("cancelled", true)
+        }
+    }
+    w.end_object()
+    let _ = (try client.send_request("ui.respond", w.finish())).ok()
+}
+
+priv fn stream_turn(
+    mut client: Conn,
+    mut renderer: Renderer,
+    mut tty: TtySession,
+    config: prefaix.core.PrefaixConfig,
+    args: RunArgs,
+    env: Map<str, str>,
+    text: str,
+    persona: Option<str>,
+    execute_plan: bool,
+    edit: Option<prefaix.core.EditKind>,
+    attach: bool,
+) -> TurnOutcome needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { prefaix.core.PrefaixError } {
+    let conv_id = args.conversation_id.clone()
+    let start_req_id = if attach {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("conversationId", conv_id)
+        w.field_u64("fromSeq", 1)
+        w.field_bool("follow", true)
+        write_shell_info_json(mut w, args)
+        w.end_object()
+        client.send_request("turn.attach", w.finish())?
+    } else {
+        let built = prefaix.context.build_context(
+            env,
+            prefaix.core.ShellInfo {
+                kind: args.shell,
+                version: args.shell_version.clone(),
+                shell_id: args.shell_id.clone(),
+                pid: args.shell_pid,
+            },
+            args.cwd,
+            args.recent,
+            config.context,
+            config.env,
+        )
+        let op = match edit {
+            .Some(.Suggest) => "turn.suggest"
+            .Some(.Commit) => "turn.commit"
+            .None => "turn.start"
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        if !conv_id.is_empty() { w.field_str("conversationId", conv_id) }
+        write_shell_info_json(mut w, args)
+        w.field_str("cwd", built.context.cwd)
+        write_env_json(mut w, built.agent_env)
+        w.field_str("text", text)
+        if edit is .Some(ek) { w.field_str("edit", ek.as_str()) }
+        if persona is .Some(p) { w.field_str("persona", p) }
+        if execute_plan { w.field_bool("executePlan", true) }
+        w.field_object("context") { mut w =>
+            w.field_array("recent") { mut w =>
+                for rc in built.context.recent {
+                    w.begin_object()
+                    w.field_str("cmd", rc.cmd)
+                    if rc.exit is .Some(ex) { w.field_i64("exit", ex) }
+                    w.end_object()
+                }
+            }
+            w.field_str("os", built.context.os)
+            w.field_object("term") { mut w =>
+                w.field_u64("cols", built.context.term.cols)
+                w.field_u64("rows", built.context.term.rows)
+                w.field_u64("colors", built.context.term.colors)
+                if built.context.term.program is .Some(pr) { w.field_str("program", pr) }
+            }
+        }
+        w.end_object()
+        client.send_request(op, w.finish())?
+    }
+
+    let turn_id: Option<str> = .None
+    let last_seq: u64 = 0
+    let aborted = false
+    let abort_sent = false
+    let detach_req_id: Option<str> = .None
+
+    let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
+    let poller_res = try std.sys.Poll.open()
+    let .Ok(poller) = move poller_res else {
+        let _ = std.os.into_raw(move stdin_fd)
+        fail prefaix.core.PrefaixError.new(.Internal, "failed to open client poller")
+    }
+    let _ = (try std.sys.Poll.register_fd(mut poller, client.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).ok()
+    let stdin_polled = false
+    let stdin_nonblock = false
+    if tty.raw {
+        let reg = try std.sys.Poll.register_fd(mut poller, stdin_fd.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))
+        if reg is .Ok(_) {
+            stdin_polled = true
+        } else {
+            // macOS kqueue rejects TTY/PTY slave fds with EINVAL; probe O_NONBLOCK support
+            // and immediately restore blocking mode so stdout/stderr never see WouldBlock.
+            let nb = try std.sys.Net.set_nonblocking(stdin_fd, true)
+            if nb is .Ok(_) {
+                let _ = (try std.sys.Net.set_nonblocking(stdin_fd, false)).ok()
+                stdin_nonblock = true
+            }
+        }
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let outcome: Option<TurnOutcome> = .None
+    let fail_err: Option<prefaix.core.PrefaixError> = .None
+
+    while outcome is .None && fail_err is .None {
+        events.clear()
+        let wait_ns: u64 = if stdin_nonblock { 10_000_000 } else { 25_000_000 }
+        let _ = (try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))).ok()
+
+        // Process terminal keys if stdin is readable (or non-blocking fallback on macOS).
+        if tty.raw {
+            let stdin_ready = stdin_nonblock
+            if stdin_polled {
+                for ev in events {
+                    if ev.token.raw == 2 { stdin_ready = true }
+                }
+            }
+            if stdin_ready {
+                let raw = if stdin_nonblock {
+                    let _ = (try std.sys.Net.set_nonblocking(stdin_fd, true)).ok()
+                    let chunk = read_stdin_chunk()
+                    let _ = (try std.sys.Net.set_nonblocking(stdin_fd, false)).ok()
+                    chunk
+                } else {
+                    read_stdin_chunk()
+                }
+                for key in decode_keys(raw.view_of()) {
+                    match key {
+                        .CtrlZ => {
+                            if edit is .Some(_) {
+                                renderer.notice("edit turns cannot detach; review or cancel the proposal here", .Info)
+                            } else if detach_req_id is .None {
+                                if turn_id is .Some(tid) {
+                                    let dw = std.json.Writer.new()
+                                    dw.begin_object()
+                                    dw.field_str("turnId", tid)
+                                    dw.end_object()
+                                    if (try client.send_request("turn.detach", dw.finish())).ok() is .Some(did) {
+                                        detach_req_id = .Some(did)
+                                    }
+                                }
+                            }
+                        }
+                        .Esc | .CtrlC | .CtrlD => {
+                            if !aborted {
+                                aborted = true
+                                renderer.notice("aborting…", .Info)
+                            }
+                            if !abort_sent {
+                                let aw = std.json.Writer.new()
+                                aw.begin_object()
+                                if turn_id is .Some(tid) {
+                                    aw.field_str("turnId", tid)
+                                    abort_sent = true
+                                } else if attach && !conv_id.is_empty() {
+                                    aw.field_str("conversationId", conv_id)
+                                    abort_sent = true
+                                }
+                                aw.end_object()
+                                if abort_sent {
+                                    let _ = (try client.send_request("turn.abort", aw.finish())).ok()
+                                }
+                            }
+                            if attach {
+                                outcome = .Some(TurnOutcome {
+                                    exit: prefaix.core.EXIT_ABORTED,
+                                    conversation_id: conv_id.clone(),
+                                    buffer: .None,
+                                    staged_diff_hash: .None,
+                                    detached: false,
+                                })
+                                break
+                            }
+                        }
+                        .Char { text: ch_s } => {
+                            tty.capture(ch_s)
+                        }
+                        .Enter => {
+                            tty.capture("\n")
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+        if outcome is .Some(_) { break }
+
+        // Drain socket messages.
+        let msgs = std.mem.take(mut client.queued)
+        let fresh = client.read_available()
+        for m in fresh { msgs.push(m.clone()) }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+
+        for msg in msgs {
+            match msg {
+                .ResOk { id, data_json } => {
+                    if id == start_req_id {
+                        let c = std.json.Cursor.new(data_json)
+                        if attach && c_opt_bool(c, "following") != .Some(true) {
+                            fail_err = .Some(prefaix.core.PrefaixError.new(
+                                .Unsupported,
+                                "this daemon cannot follow an attached turn; restart it after upgrading",
+                            ))
+                            break
+                        }
+                        if c_opt_str(c, "turnId") is .Some(tid) { turn_id = .Some(tid) }
+                        if c_opt_str(c, "conversationId") is .Some(cid) {
+                            if !cid.is_empty() { conv_id = cid }
+                        }
+                        if aborted && !abort_sent {
+                            if turn_id is .Some(tid) {
+                                abort_sent = true
+                                let aw = std.json.Writer.new()
+                                aw.begin_object()
+                                aw.field_str("turnId", tid)
+                                aw.end_object()
+                                let _ = (try client.send_request("turn.abort", aw.finish())).ok()
+                            }
+                        }
+                    } else if detach_req_id == .Some(id.clone()) {
+                        renderer.notice(
+                            if aborted { "detached turn abort requested" } else { "turn detached; use :attach to watch it or :abort to stop it" },
+                            .Info,
+                        )
+                        outcome = .Some(TurnOutcome {
+                            exit: if aborted { prefaix.core.EXIT_ABORTED } else { prefaix.core.EXIT_OK },
+                            conversation_id: conv_id.clone(),
+                            buffer: .None,
+                            staged_diff_hash: .None,
+                            detached: true,
+                        })
+                        break
+                    }
+                }
+                .ResErr { id, error } => {
+                    if id == start_req_id {
+                        fail_err = .Some(prefaix.core.PrefaixError {
+                            code: error.code,
+                            message: error.message.clone(),
+                            hint: error.hint.clone(),
+                        })
+                        break
+                    } else if detach_req_id == .Some(id.clone()) {
+                        detach_req_id = .None
+                        if attach && error.code == .ConversationNotFound {
+                            renderer.notice("replay stopped", .Info)
+                            outcome = .Some(TurnOutcome {
+                                exit: prefaix.core.EXIT_OK,
+                                conversation_id: conv_id.clone(),
+                                buffer: .None,
+                                staged_diff_hash: .None,
+                                detached: false,
+                            })
+                            break
+                        } else {
+                            renderer.notice("cannot detach: ${error.message}", .Warn)
+                        }
+                    }
+                }
+                .Evt { turn_id: ev_tid, seq, event } => {
+                    if turn_id is .None { turn_id = .Some(ev_tid.clone()) }
+                    if seq <= last_seq { continue }
+                    if attach && seq > last_seq + 1 {
+                        renderer.notice("earlier turn output is no longer available; replay continues from the retained ring", .Warn)
+                    }
+                    last_seq = seq
+                    if event is .UiRequest { id: uid, kind, title, message, options, prefill, .. } {
+                        let resp = run_inline_dialog(kind, title, message, options, prefill, renderer.caps, tty.raw)
+                        send_ui_response(mut client, ev_tid, uid, resp)
+                    } else if (edit is .None && !attach) || !(event is .SetBuffer { .. }) {
+                        renderer.handle(event, now_ms)
+                    }
+                }
+                .TurnEnd { summary, .. } => {
+                    let out_buf: Option<str> = if (edit is .Some(_) || attach) && summary.status == .Stop {
+                        summary.buffer.clone()
+                    } else { .None }
+                    let out_hash: Option<str> = if out_buf is .Some(_) { summary.staged_diff_hash.clone() } else { .None }
+                    outcome = .Some(TurnOutcome {
+                        exit: exit_for_status(summary.status),
+                        conversation_id: conv_id.clone(),
+                        buffer: out_buf,
+                        staged_diff_hash: out_hash,
+                        detached: false,
+                    })
+                    break
+                }
+                .Hello { .. } => ()
+            }
+        }
+        if client.closed && outcome is .None && fail_err is .None {
+            fail_err = .Some(prefaix.core.PrefaixError.with_hint(
+                .DaemonUnavailable,
+                "the prefaix daemon closed the connection",
+                "The next `:` starts a new daemon.",
+            ))
+        }
+    }
+
+    let _ = (try std.sys.Poll.close(mut poller)).ok()
+    let _ = std.os.into_raw(move stdin_fd)
+
+    if fail_err is .Some(e) {
+        fail e
+    }
+    match outcome {
+        .Some(o) => o
+        .None => TurnOutcome {
+            exit: prefaix.core.EXIT_AGENT_ERROR,
+            conversation_id: conv_id,
+            buffer: .None,
+            staged_diff_hash: .None,
+            detached: false,
+        }
+    }
+}
+
+priv fn write_err_line(text: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe("$text\n")).ok()
+}
+
+priv fn write_out_text(text: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_out_no_sigpipe(text)).ok()
+}
+
+pub enum RunOutcome {
+    Exit { code: u8 }
+    RunDoctor { shell: prefaix.core.ShellKind, shell_version: str, directives: str, nonce: str }
+}
+
+/// Runs `prefaix run [flags] -- <raw line>` end-to-end and returns the shell exit code or a doctor handoff.
+pub fn run_client(
+    argv: Vec<str>,
+    version: str,
+    env: Map<str, str>,
+    paths: prefaix.core.PrefaixPaths,
+    fallback_cwd: str,
+) -> RunOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Unix } {
+    let args_res = try parse_run_args(argv, fallback_cwd, std.sys.Process.pid().to_u64())
+    let args = match move args_res {
+        .Ok(a) => move a
+        .Err(e) => {
+            write_err_line(e.message)
+            return .Exit { code: prefaix.core.EXIT_USAGE }
+        }
+    }
+
+    // Fast offline checks before loading config or touching the daemon.
+    let local = prefaix.shells.parse_line(args.line, prefaix.shells.GrammarOptions {})
+    if local is .Command { name, args: cargs, .. } {
+        if !cargs.trim().is_empty() && !prefaix.shells.command_takes_args(name) {
+            write_err_line("prefaix: :$name does not take arguments. Use ': <text>' to send a prompt.")
+            write_directives(args.directives, prefaix.shells.Directives { nonce: args.nonce })
+            return .Exit { code: prefaix.core.EXIT_USAGE }
+        }
+        if name == "help" || name == "?" {
+            write_out_text(help_text())
+            let cached = read_cached_commands(paths, args.conversation_id)
+            if !cached.is_empty() {
+                write_out_text("\nagent commands (cached for this conversation):\n")
+                for cmd in cached {
+                    let al = command_alias(cmd)
+                    match cmd.description {
+                        .Some(d) => write_out_text("  :$al — ${plain_text(d)}\n")
+                        .None => write_out_text("  :$al\n")
+                    }
+                }
+            } else {
+                write_out_text("\nAgent commands: use :/<name> [args]; run a turn to cache this conversation's available commands.\n")
+            }
+            write_directives(args.directives, prefaix.shells.Directives { nonce: args.nonce })
+            return .Exit { code: prefaix.core.EXIT_OK }
+        }
+        if name == "doctor" {
+            return .RunDoctor {
+                shell: args.shell,
+                shell_version: args.shell_version,
+                directives: args.directives,
+                nonce: args.nonce,
+            }
+        }
+    }
+
+    let cfg_opt: Option<str> = try std.sys.Fs.read_text(paths.config_file)
+    let cfg_text = cfg_opt ?? ""
+    let home = match env.get_view("HOME") { .Some(v) => v.to_owned(), .None => "/" }
+    let resolved = prefaix.core.resolve_config(cfg_text, env, home)
+    if !resolved.diagnostics.is_empty() {
+        write_err_line("Invalid config: ${resolved.diagnostics[0].path}: ${resolved.diagnostics[0].message}")
+        return .Exit { code: prefaix.core.EXIT_USAGE }
+    }
+    let config = resolved.config
+
+    let persona_names: Vec<str> = []
+    config.personas.for_each { k, _ => persona_names.push(k.clone()) }
+    let parsed = prefaix.shells.parse_line(
+        args.line,
+        prefaix.shells.GrammarOptions {
+            passthrough: .Some(config.grammar.passthrough.clone()),
+            personas: persona_names.clone(),
+        },
+    )
+    if parsed is .Pass {
+        write_err_line("prefaix: \"${args.line}\" is not a prefaix line")
+        return .Exit { code: prefaix.core.EXIT_OK }
+    }
+
+    let is_tty = std.sys.Stdio.is_tty(1i32)
+    let (cols, rows) = term_size(env)
+    let caps = detect_caps(env, is_tty, cols, rows)
+    let renderer = Renderer.new(caps, config.ui.footer, std.sys.Clock.now() / 1_000_000, false)
+
+    let conn_res = try connect_daemon(paths, version, env, true)
+    let client = match move conn_res {
+        .Ok(c) => move c
+        .Err(e) => {
+            write_err_line(e.message)
+            if e.hint is .Some(h) { write_err_line(h) }
+            let d = prefaix.shells.Directives { nonce: args.nonce, status: .Some("prefaix · error") }
+            let _ = (try prefaix.context.write_shell_status(paths, args.shell_id, "prefaix · error")).ok()
+            write_directives(args.directives, d)
+            return .Exit { code: e.exit_code() }
+        }
+    }
+
+    let conv_id = args.conversation_id.clone()
+    let prompt_text: Option<str> = .None
+    let persona: Option<str> = .None
+    let execute_plan = false
+    let edit: Option<prefaix.core.EditKind> = .None
+    let direct_commit = false
+    let attach = false
+    let preserve_bg = false
+    let exit_code = prefaix.core.EXIT_OK
+    let edit_buffer: Option<str> = .None
+    let staged_diff_hash: Option<str> = .None
+    let captured_typeahead = ""
+    let dir_status: Option<str> = .None
+    let filtered_env = prefaix.context.filter_env(env, config.env)
+
+    let exec_res: Result<(), prefaix.core.PrefaixError> = try {
+        match parsed {
+            .Pass => ()
+            .Agent { name, args: a_args } => {
+                let t = "/$name $a_args".trim()
+                prompt_text = .Some(t)
+            }
+            .Prompt { text, persona: p_opt } => {
+                if p_opt is .Some(pn) {
+                    if prefaix.core.persona_spec(config, pn) is .None {
+                        let joined = std.text.join(persona_names, ", ")
+                        fail prefaix.core.PrefaixError.with_hint(.Usage, "unknown persona \"$pn\"", "Known personas: $joined")
+                    }
+                    persona = .Some(pn)
+                }
+                prompt_text = .Some(text)
+            }
+            .Command { name, args: cargs, known, milestone, summary } => {
+                if summary == "Run a persona." {
+                    fail prefaix.core.PrefaixError.with_hint(.Usage, ":$name requires a prompt", "Use ':$name <text>' to run this persona.")
+                }
+                if summary == "unknown command" {
+                    // Check dynamic agent commands before reporting unknown.
+                    let cw = std.json.Writer.new()
+                    cw.begin_object()
+                    if !conv_id.is_empty() { cw.field_str("conversationId", conv_id) }
+                    cw.field_str("cwd", args.cwd)
+                    write_env_json(mut cw, filtered_env)
+                    cw.end_object()
+                    let cmds = match try client.call("commands.list", cw.finish()) {
+                        .Ok(json) => decode_commands_json(json)
+                        .Err(_) => []
+                    }
+                    let matched_cmd: Option<prefaix.core.AgentCommand> = .None
+                    for cmd in cmds {
+                        if command_alias(cmd) == name {
+                            matched_cmd = .Some(cmd.clone())
+                            break
+                        }
+                    }
+                    if matched_cmd is .Some(mc) {
+                        prompt_text = .Some(command_prompt(mc, cargs))
+                    } else {
+                        let all_names = prefaix.shells.command_names()
+                        for pn in persona_names { all_names.push(pn.clone()) }
+                        for cmd in cmds { all_names.push(command_alias(cmd)) }
+                        let sug = prefaix.shells.suggestions(name, all_names)
+                        if sug.is_empty() {
+                            write_err_line("prefaix: :$name is not a command. Use :help to see commands, or ': <text>' to send a prompt.")
+                        } else {
+                            let pref: Vec<str> = []
+                            for s in sug { pref.push(":$s") }
+                            let joined = std.text.join(pref, ", ")
+                            write_err_line("prefaix: :$name is not a command. Did you mean $joined?")
+                        }
+                        let pj = std.text.join(persona_names, ", ")
+                        write_err_line("Known personas: $pj. Use :<persona> <text>.")
+                        exit_code = prefaix.core.EXIT_USAGE
+                    }
+                } else if !known {
+                    write_err_line("prefaix: :$name arrives in the $milestone milestone, not this one.")
+                    exit_code = prefaix.core.EXIT_USAGE
+                } else {
+                    match name {
+                        "suggest" | "s" => {
+                            if cargs.trim().is_empty() {
+                                fail prefaix.core.PrefaixError.with_hint(.Usage, ":suggest requires a request", "Use :suggest <what the command should do>.")
+                            }
+                            prompt_text = .Some(cargs)
+                            edit = .Some(.Suggest)
+                        }
+                        "commit" => {
+                            let parsed_c = prefaix.core.parse_commit_args(cargs)
+                            prompt_text = .Some(parsed_c.hint)
+                            edit = .Some(.Commit)
+                            direct_commit = parsed_c.run
+                        }
+                        "attach" => {
+                            if conv_id.is_empty() {
+                                fail prefaix.core.PrefaixError.new(.Usage, "no active conversation to attach; run : first")
+                            }
+                            prompt_text = .Some("")
+                            attach = true
+                        }
+                        "abort" => {
+                            if conv_id.is_empty() {
+                                fail prefaix.core.PrefaixError.new(.Usage, "no active conversation to abort")
+                            }
+                            let aw = std.json.Writer.new()
+                            aw.begin_object()
+                            aw.field_str("conversationId", conv_id)
+                            aw.end_object()
+                            let _ = client.call("turn.abort", aw.finish())?
+                            renderer.notice("abort requested for the detached turn", .Info)
+                            preserve_bg = true
+                        }
+                        "go" => {
+                            if conv_id.is_empty() {
+                                fail prefaix.core.PrefaixError.new(.Usage, "no active plan; use :plan <task> first")
+                            }
+                            prompt_text = .Some(prefaix.core.PLAN_EXECUTION_PROMPT)
+                            execute_plan = true
+                        }
+                        "new" | "n" => {
+                            let nw = std.json.Writer.new()
+                            nw.begin_object()
+                            write_shell_info_json(mut nw, args)
+                            nw.field_str("cwd", args.cwd)
+                            write_env_json(mut nw, filtered_env)
+                            nw.end_object()
+                            let resp = client.call("conv.new", nw.finish())?
+                            let rc = std.json.Cursor.new(resp)
+                            let new_id = c_opt_str(rc, "id") ?? ""
+                            let new_title = c_opt_str(rc, "title") ?? "new conversation"
+                            renderer.notice("new conversation: $new_title", .Info)
+                            conv_id = new_id
+                            if !cargs.is_empty() { prompt_text = .Some(cargs) }
+                        }
+                        "conversation" | "c" => {
+                            if cargs == "-" {
+                                let pw = std.json.Writer.new()
+                                pw.begin_object()
+                                pw.field_str("shellId", args.shell_id)
+                                pw.field_str("fallback", args.previous_conversation_id)
+                                pw.end_object()
+                                let resp = client.call("conv.previous", pw.finish())?
+                                let rc = std.json.Cursor.new(resp)
+                                conv_id = c_opt_str(rc, "id") ?? conv_id
+                                let title = c_opt_str(rc, "title") ?? ""
+                                renderer.notice("conversation: $title", .Info)
+                            } else {
+                                let lw = std.json.Writer.new()
+                                lw.begin_object()
+                                lw.field_str("query", cargs)
+                                lw.field_u64("limit", 100)
+                                lw.end_object()
+                                let resp = client.call("conv.list", lw.finish())?
+                                let rc = std.json.Cursor.new(resp)
+                                let items: Vec<PickItem> = []
+                                let exact_id: Option<str> = .None
+                                if c_opt_field(rc, "conversations") is .Some(arr) {
+                                    let cur = arr
+                                    while (try cur.next_elem()).ok() is .Some(e_opt) {
+                                        let .Some(el) = e_opt else { break }
+                                        let cid = c_opt_str(el, "id") ?? ""
+                                        let title = c_opt_str(el, "title") ?? ""
+                                        let root = c_opt_str(el, "root") ?? ""
+                                        if cid == cargs { exact_id = .Some(cid.clone()) }
+                                        if !cid.is_empty() {
+                                            items.push(PickItem {
+                                                id: cid.clone(),
+                                                label: "$title · $root · $cid",
+                                                preview: .Some("Title: ${plain_text(title)}\nRoot: ${plain_text(root)}"),
+                                            })
+                                        }
+                                    }
+                                }
+                                if items.is_empty() {
+                                    renderer.notice("no conversations found", .Info)
+                                } else {
+                                    let chosen: Option<str> = match exact_id {
+                                        .Some(eid) => .Some(eid)
+                                        .None => pick(items, "Conversations", config.ui.picker, env, rows, cols)?
+                                    }
+                                    if chosen is .Some(cid) {
+                                        let gw = std.json.Writer.new()
+                                        gw.begin_object()
+                                        gw.field_str("conversationId", cid)
+                                        gw.end_object()
+                                        let gresp = client.call("conv.get", gw.finish())?
+                                        let gc = std.json.Cursor.new(gresp)
+                                        conv_id = c_opt_str(gc, "id") ?? cid
+                                        let title = c_opt_str(gc, "title") ?? ""
+                                        renderer.notice("conversation: $title", .Info)
+                                    }
+                                }
+                            }
+                        }
+                        "model" | "m" => {
+                            if conv_id.is_empty() {
+                                fail prefaix.core.PrefaixError.new(.Usage, "no active conversation; use :new first")
+                            }
+                            let mw = std.json.Writer.new()
+                            mw.begin_object()
+                            mw.field_str("conversationId", conv_id)
+                            write_env_json(mut mw, filtered_env)
+                            mw.end_object()
+                            let resp = client.call("model.list", mw.finish())?
+                            let rc = std.json.Cursor.new(resp)
+                            let q = std.text.ascii_lower_str(cargs)
+                            let items: Vec<PickItem> = []
+                            let provs: Map<str, str> = Map.new()
+                            let mids: Map<str, str> = Map.new()
+                            let exact: Option<str> = .None
+                            if c_opt_field(rc, "models") is .Some(arr) {
+                                let cur = arr
+                                while (try cur.next_elem()).ok() is .Some(e_opt) {
+                                    let .Some(el) = e_opt else { break }
+                                    let prov = c_opt_str(el, "provider") ?? ""
+                                    let mid = c_opt_str(el, "id") ?? ""
+                                    let mname = c_opt_str(el, "name")
+                                    let full = "$prov/$mid"
+                                    provs.insert(full.clone(), prov.clone())
+                                    mids.insert(full.clone(), mid.clone())
+                                    let hay = std.text.ascii_lower_str("$full ${mname ?? ""}")
+                                    if hay.contains(q) {
+                                        if full == cargs || mid == cargs { exact = .Some(full.clone()) }
+                                        let label = match mname {
+                                            .Some(n) => "$full · $n"
+                                            .None => full.clone()
+                                        }
+                                        items.push(PickItem { id: full, label })
+                                    }
+                                }
+                            }
+                            let chosen: Option<str> = match exact {
+                                .Some(ex) => .Some(ex)
+                                .None => if items.is_empty() { .None } else { pick(items, "Models", config.ui.picker, env, rows, cols)? }
+                            }
+                            match chosen {
+                                .None => {
+                                    if items.is_empty() { renderer.notice("no matching models", .Info) }
+                                }
+                                .Some(full_id) => {
+                                    let .Some(p_v) = provs.get_view(full_id) else {
+                                        fail prefaix.core.PrefaixError.new(.Usage, "the selected model is unavailable")
+                                    }
+                                    let .Some(m_v) = mids.get_view(full_id) else {
+                                        fail prefaix.core.PrefaixError.new(.Usage, "the selected model is unavailable")
+                                    }
+                                    let sw = std.json.Writer.new()
+                                    sw.begin_object()
+                                    sw.field_str("conversationId", conv_id)
+                                    write_env_json(mut sw, filtered_env)
+                                    sw.field_object("ref") { mut w =>
+                                        w.field_str("provider", p_v.to_owned())
+                                        w.field_str("id", m_v.to_owned())
+                                    }
+                                    sw.end_object()
+                                    let _ = client.call("model.set", sw.finish())?
+                                    renderer.notice("model: $full_id", .Info)
+                                }
+                            }
+                        }
+                        "think" => {
+                            if conv_id.is_empty() {
+                                fail prefaix.core.PrefaixError.new(.Usage, "no active conversation; use :new first")
+                            }
+                            let tw = std.json.Writer.new()
+                            tw.begin_object()
+                            tw.field_str("conversationId", conv_id)
+                            write_env_json(mut tw, filtered_env)
+                            tw.end_object()
+                            let resp = client.call("thinking.list", tw.finish())?
+                            let rc = std.json.Cursor.new(resp)
+                            let levels: Vec<str> = []
+                            let items: Vec<PickItem> = []
+                            if c_opt_field(rc, "levels") is .Some(arr) {
+                                let cur = arr
+                                while (try cur.next_elem()).ok() is .Some(e_opt) {
+                                    let .Some(el) = e_opt else { break }
+                                    if (try el.as_str()).ok() is .Some(lv) {
+                                        levels.push(lv.clone())
+                                        items.push(PickItem { id: lv.clone(), label: lv })
+                                    }
+                                }
+                            }
+                            let chosen: Option<str> = if cargs.is_empty() {
+                                pick(items, "Thinking level", config.ui.picker, env, rows, cols)?
+                            } else {
+                                .Some(cargs)
+                            }
+                            if chosen is .Some(lv) {
+                                if !levels.contains(lv) {
+                                    let joined = std.text.join(levels, ", ")
+                                    fail prefaix.core.PrefaixError.new(.Usage, "unknown thinking level \"$lv\"; choose $joined")
+                                }
+                                let sw = std.json.Writer.new()
+                                sw.begin_object()
+                                sw.field_str("conversationId", conv_id)
+                                write_env_json(mut sw, filtered_env)
+                                sw.field_str("level", lv)
+                                sw.end_object()
+                                let _ = client.call("thinking.set", sw.finish())?
+                                renderer.notice("thinking: $lv", .Info)
+                            }
+                        }
+                        "copy" => {
+                            if conv_id.is_empty() {
+                                fail prefaix.core.PrefaixError.new(.Usage, "no active conversation; run : first")
+                            }
+                            let lw = std.json.Writer.new()
+                            lw.begin_object()
+                            lw.field_str("conversationId", conv_id)
+                            lw.end_object()
+                            let resp = client.call("conv.lastText", lw.finish())?
+                            let rc = std.json.Cursor.new(resp)
+                            match c_opt_str(rc, "text") {
+                                .Some(txt) if !txt.is_empty() => {
+                                    let _ = copy_text(txt, env, is_tty)?
+                                    renderer.notice("copied the last answer", .Info)
+                                }
+                                _ => renderer.notice("no assistant text to copy yet", .Info)
+                            }
+                        }
+                        "info" | "i" => {
+                            let sw = std.json.Writer.new()
+                            sw.begin_object()
+                            if !conv_id.is_empty() { sw.field_str("conversationId", conv_id) }
+                            sw.end_object()
+                            let resp = client.call("status.get", sw.finish())?
+                            let rc = std.json.Cursor.new(resp)
+                            match c_opt_field(rc, "conversation") {
+                                .Some(cc) => {
+                                    let t = c_opt_str(cc, "title") ?? ""
+                                    let cid = c_opt_str(cc, "id") ?? ""
+                                    let turns = c_opt_u64(cc, "turns") ?? 0
+                                    let root = c_opt_str(cc, "root") ?? ""
+                                    let pers = c_opt_str(cc, "persona") ?? "default"
+                                    renderer.line("conversation: $t ($cid) · $turns turns")
+                                    renderer.line("root: $root")
+                                    renderer.line("persona: $pers")
+                                }
+                                .None => renderer.line("conversation: none yet")
+                            }
+                            let backend = c_opt_str(rc, "backend") ?? "unknown"
+                            renderer.line("backend: $backend")
+                            if c_opt_field(rc, "usage") is .Some(uc) {
+                                let inp = c_opt_u64(uc, "input") ?? 0
+                                let outp = c_opt_u64(uc, "output") ?? 0
+                                renderer.line("tokens: $inp in · $outp out")
+                            }
+                            let m_label = match c_opt_field(rc, "model") {
+                                .Some(mc) => "${c_opt_str(mc, "provider") ?? ""}/${c_opt_str(mc, "id") ?? ""}"
+                                .None => "backend default"
+                            }
+                            renderer.line("model: $m_label")
+                            if c_opt_str(rc, "thinking") is .Some(th) {
+                                renderer.line("thinking: $th")
+                            }
+                            let cost_opt: Option<f64> = match c_opt_field(rc, "conversation") {
+                                .Some(cc) => match c_opt_f64(cc, "costUsd") {
+                                    .Some(c) => .Some(c)
+                                    .None => match c_opt_field(rc, "usage") { .Some(uc) => c_opt_f64(uc, "costUsd"), .None => .None }
+                                }
+                                .None => match c_opt_field(rc, "usage") { .Some(uc) => c_opt_f64(uc, "costUsd"), .None => .None }
+                            }
+                            if cost_opt is .Some(c) {
+                                let cs = format_f64_3(c)
+                                renderer.line("cost: $$$cs")
+                            }
+                            if c_opt_f64(rc, "contextPct") is .Some(p) {
+                                let pct: u64 = if p <= 0.0 { 0 } else { (p + 0.5).to_u64() }
+                                renderer.line("context: ${pct}%")
+                            }
+                            let dpid = c_opt_u64(rc, "pid") ?? 0
+                            let dver = c_opt_str(rc, "version") ?? version
+                            renderer.line("daemon: pid $dpid · prefaix $dver")
+                        }
+                        _ => {
+                            exit_code = prefaix.core.EXIT_USAGE
+                        }
+                    }
+                }
+            }
+        }
+
+        // Run streaming turn if requested.
+        if prompt_text is .Some(pt) {
+            let tty = TtySession.enter()
+            renderer.raw_mode = tty.raw
+            let turn_args = RunArgs {
+                shell: args.shell,
+                shell_id: args.shell_id.clone(),
+                shell_version: args.shell_version.clone(),
+                shell_pid: args.shell_pid,
+                conversation_id: conv_id.clone(),
+                previous_conversation_id: args.previous_conversation_id.clone(),
+                nonce: args.nonce.clone(),
+                directives: args.directives.clone(),
+                cwd: args.cwd.clone(),
+                recent: args.recent.clone(),
+                line: args.line.clone(),
+            }
+            let turn_res = try stream_turn(
+                mut client,
+                mut renderer,
+                mut tty,
+                config,
+                turn_args,
+                env,
+                pt,
+                persona,
+                execute_plan,
+                edit,
+                attach,
+            )
+            tty.restore()
+            renderer.raw_mode = false
+            captured_typeahead = tty.take_captured()
+            match turn_res {
+                .Ok(out) => {
+                    exit_code = out.exit
+                    conv_id = out.conversation_id
+                    edit_buffer = out.buffer
+                    staged_diff_hash = out.staged_diff_hash
+                    if out.detached {
+                        preserve_bg = true
+                        dir_status = .Some("⟳ running")
+                    }
+                }
+                .Err(e) => fail e
+            }
+        }
+
+        // Post-turn bookkeeping: select conversation, fetch status, cache commands.
+        if !conv_id.is_empty() {
+            let sw = std.json.Writer.new()
+            sw.begin_object()
+            sw.field_str("conversationId", conv_id)
+            write_shell_info_json(mut sw, args)
+            sw.field_str("previousConversationId", args.conversation_id)
+            sw.end_object()
+            let _ = client.call("conv.select", sw.finish())?
+
+            if !preserve_bg {
+                let stw = std.json.Writer.new()
+                stw.begin_object()
+                stw.field_str("conversationId", conv_id)
+                stw.end_object()
+                let sresp = client.call("status.get", stw.finish())?
+                let sc = std.json.Cursor.new(sresp)
+                let mid: Option<str> = match c_opt_field(sc, "model") {
+                    .Some(mc) => c_opt_str(mc, "id")
+                    .None => .None
+                }
+                let cpct = c_opt_f64(sc, "contextPct")
+                let st_str = if exit_code == prefaix.core.EXIT_ABORTED {
+                    "aborted"
+                } else if exit_code == prefaix.core.EXIT_AGENT_ERROR {
+                    "error"
+                } else {
+                    c_opt_str(sc, "state") ?? "idle"
+                }
+                dir_status = .Some(status_label(mid, cpct, st_str))
+
+                let cw = std.json.Writer.new()
+                cw.begin_object()
+                cw.field_str("conversationId", conv_id)
+                cw.end_object()
+                if (try client.call("commands.list", cw.finish())).ok() is .Some(cjson) {
+                    write_cached_commands(paths, conv_id, decode_commands_json(cjson))
+                }
+            }
+        }
+    }
+
+    if exec_res is .Err(e) {
+        exit_code = e.exit_code()
+        dir_status = .Some("prefaix · error")
+        write_err_line(e.message)
+        if e.hint is .Some(h) { write_err_line(h) }
+    }
+
+    // Apply edit buffer or run direct commit (--run) only on clean exit.
+    if exit_code == prefaix.core.EXIT_OK {
+        if edit_buffer is .Some(eb) {
+            if direct_commit {
+                let commit_res: Result<(), prefaix.core.PrefaixError> = try {
+                    let .Some(msg) = prefaix.core.commit_message(eb, args.shell) else {
+                        fail prefaix.core.PrefaixError.new(.AgentError, "the commit proposal has no valid message or index snapshot")
+                    }
+                    let .Some(h) = staged_diff_hash else {
+                        fail prefaix.core.PrefaixError.new(.AgentError, "the commit proposal has no valid message or index snapshot")
+                    }
+                    let output = prefaix.context.run_commit(args.cwd, filtered_env, msg, h)?
+                    if !output.is_empty() {
+                        let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(output)).ok()
+                    }
+                }
+                if commit_res is .Err(ce) {
+                    exit_code = ce.exit_code()
+                    dir_status = .Some("prefaix · error")
+                    write_err_line(ce.message)
+                }
+            } else {
+                renderer.handle(.SetBuffer { text: eb }, 0)
+            }
+        }
+    }
+
+    if !preserve_bg {
+        if dir_status is .Some(st) {
+            let _ = (try prefaix.context.write_shell_status(paths, args.shell_id, st)).ok()
+        }
+    }
+
+    let from_agent = renderer.take_buffer()
+    let combined_buf = if !from_agent.is_empty() && !captured_typeahead.is_empty() {
+        "$from_agent\n$captured_typeahead"
+    } else {
+        "$from_agent$captured_typeahead"
+    }
+    let dir_buf: Option<str> = if combined_buf.is_empty() { .None } else { .Some(combined_buf) }
+    let dir_conv: Option<str> = if conv_id.is_empty() { .None } else { .Some(conv_id) }
+
+    client.close()
+    write_directives(args.directives, prefaix.shells.Directives {
+        nonce: args.nonce,
+        conversation: dir_conv,
+        status: dir_status,
+        buffer: dir_buf,
+    })
+    .Exit { code: exit_code }
+}

@@ -1,0 +1,112 @@
+namespace prefaix.core
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_AGENT_ERROR: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_DAEMON_UNAVAILABLE: u8 = 3
+pub const EXIT_AGENT_UNAVAILABLE: u8 = 4
+pub const EXIT_ABORTED: u8 = 130
+
+@derive(Copy, Eq, Show)
+pub enum ErrorCode {
+    Usage
+    UnknownCommand
+    Unsupported
+    ConfigInvalid
+    DaemonUnavailable
+    ProtocolMismatch
+    AgentUnavailable
+    AgentError
+    ConversationBusy
+    ConversationNotFound
+    Aborted
+    Internal
+}
+
+pub fn ErrorCode.as_str(code: ErrorCode) -> str {
+    match code {
+        .Usage => "USAGE"
+        .UnknownCommand => "UNKNOWN_COMMAND"
+        .Unsupported => "UNSUPPORTED"
+        .ConfigInvalid => "CONFIG_INVALID"
+        .DaemonUnavailable => "DAEMON_UNAVAILABLE"
+        .ProtocolMismatch => "PROTOCOL_MISMATCH"
+        .AgentUnavailable => "AGENT_UNAVAILABLE"
+        .AgentError => "AGENT_ERROR"
+        .ConversationBusy => "CONVERSATION_BUSY"
+        .ConversationNotFound => "CONVERSATION_NOT_FOUND"
+        .Aborted => "ABORTED"
+        .Internal => "INTERNAL"
+    }
+}
+
+pub fn error_code_from_str(s: str) -> Option<ErrorCode> {
+    match s {
+        "USAGE" => .Some(.Usage)
+        "UNKNOWN_COMMAND" => .Some(.UnknownCommand)
+        "UNSUPPORTED" => .Some(.Unsupported)
+        "CONFIG_INVALID" => .Some(.ConfigInvalid)
+        "DAEMON_UNAVAILABLE" => .Some(.DaemonUnavailable)
+        "PROTOCOL_MISMATCH" => .Some(.ProtocolMismatch)
+        "AGENT_UNAVAILABLE" => .Some(.AgentUnavailable)
+        "AGENT_ERROR" => .Some(.AgentError)
+        "CONVERSATION_BUSY" => .Some(.ConversationBusy)
+        "CONVERSATION_NOT_FOUND" => .Some(.ConversationNotFound)
+        "ABORTED" => .Some(.Aborted)
+        "INTERNAL" => .Some(.Internal)
+        _ => .None
+    }
+}
+
+pub fn exit_code_for(code: ErrorCode) -> u8 {
+    match code {
+        .Usage | .UnknownCommand | .Unsupported | .ConfigInvalid => EXIT_USAGE
+        .DaemonUnavailable | .ProtocolMismatch => EXIT_DAEMON_UNAVAILABLE
+        .AgentUnavailable => EXIT_AGENT_UNAVAILABLE
+        .Aborted => EXIT_ABORTED
+        .AgentError | .ConversationBusy | .ConversationNotFound | .Internal => EXIT_AGENT_ERROR
+    }
+}
+
+@derive(Eq, Show)
+pub struct ErrorInfo {
+    pub code: ErrorCode
+    pub message: str
+    pub hint: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct PrefaixError {
+    pub code: ErrorCode
+    pub message: str
+    pub hint: Option<str> = .None
+}
+
+pub fn PrefaixError.new(code: ErrorCode, message: str) -> PrefaixError {
+    PrefaixError { code, message: message.clone(), hint: .None }
+}
+
+pub fn PrefaixError.with_hint(code: ErrorCode, message: str, hint: str) -> PrefaixError {
+    PrefaixError { code, message: message.clone(), hint: .Some(hint.clone()) }
+}
+
+pub fn PrefaixError.exit_code(err: PrefaixError) -> u8 {
+    exit_code_for(err.code)
+}
+
+pub fn PrefaixError.to_info(err: PrefaixError) -> ErrorInfo {
+    ErrorInfo {
+        code: err.code,
+        message: err.message.clone(),
+        hint: err.hint.clone(),
+    }
+}
+
+pub fn PrefaixError.from_wire(code_str: str, message: str, hint: Option<str>) -> PrefaixError {
+    let code = error_code_from_str(code_str) ?? .Internal
+    PrefaixError { code, message: message.clone(), hint: hint.clone() }
+}
+
+pub fn unsupported(backend: str, feature: str) -> PrefaixError {
+    PrefaixError.new(.Unsupported, "$feature isn't supported by $backend")
+}

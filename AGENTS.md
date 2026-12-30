@@ -11,14 +11,21 @@ established behavior.
 
 ### Layering and shell safety
 
-- `src/client/**` and `src/shells/**` must not import `src/agents/**`. Keep agent
-  contracts, normalized events, and capabilities in backend-independent `src/core/`.
-- `src/agents/registry.ts` is the composition point for concrete adapters. Keep
-  pi RPC details, bridge behavior, and tool-summary construction in `src/agents/pi/`;
-  the renderer must not learn pi event formats or tool schemas.
-- The daemon is headless and relays normalized events. The foreground client owns
-  the tty and rendering. Shell plugins handle interception and state restoration;
-  the authoritative command grammar lives in `src/shells/grammar.ts`.
+Prefaix is implemented as a multi-package **Blood** workspace (`workspace.blood`,
+toolchain `0.0.26`) compiling to a single native binary (`build/prefaix`). Package
+dependencies in each `package.blood` enforce the layering rules at compile time:
+
+- `pkg/client/` and `pkg/shells/` must not depend on `pkg/agents/`. Keep agent
+  contracts, normalized events, and capabilities in backend-independent `pkg/core/`.
+- `pkg/agents/registry.blood` is the composition point for concrete adapters
+  (`Registry.Layer` provides `prefaix.core.AgentDriver`). Keep pi RPC details,
+  embedded bridge behavior (`pkg/agents/pi_bridge.blood`), and tool-summary
+  construction in `pkg/agents/`; the renderer must not learn pi event formats or
+  tool schemas.
+- `pkg/daemon/` is headless (no `std.sys.Tty` capability) and relays normalized
+  events over a private Unix socket (`0600`). `pkg/client/` owns the tty and
+  rendering. `pkg/shells/` handles interception and state restoration; the
+  authoritative command grammar lives in `pkg/shells/grammar.blood`.
 - Missing backend capabilities produce a clear unsupported-feature message,
   never a crash. Follow the boundaries in DESIGN §4.4 when adding an adapter.
 - Return turn directives as NUL-delimited data with a matching nonce and the
@@ -28,19 +35,24 @@ established behavior.
 
 ### Build and validation
 
-Use Bun for package management and scripts, strict TypeScript with ESM, tsup for
-bundling, Vitest for tests, and ESLint with Prettier. For code changes, run
-`bun run check` (lint, typecheck, unit tests), plus relevant contract or shell PTY
-tests. If a required script is not implemented yet, report that limitation rather
-than claiming a passing check. Default to FakeAgent and recorded-fixture tests.
+Use Blood `0.0.26` (`blood check`, `blood lint`, `blood build`, `blood test`)
+with `clang` for native linking and locked dependencies in `package.lock`.
+All runtime packages (`app/prefaix`, `pkg/core`, `pkg/shells`, `pkg/context`,
+`pkg/agents`, `pkg/daemon`, `pkg/client`) are pure Blood with zero C FFI; only
+the test-only `pkg/e2e` package enables FFI for the `pty` harness.
 
-**Coverage target: 95% or better on statements, branches, functions, and lines.**
-`bun run coverage` enforces it through `coverage.thresholds` in
-`vitest.config.ts`, and CI runs it as its own step, so a change that is not tested
-fails the build rather than quietly lowering the bar. `bun run test` stays fast and
-measures nothing. Test scripts that throw are not a substitute: the contract suite
-in `test/contract/` is run through `it.fails` against a deliberately broken
-backend, so a passing contract is known to mean something.
+For code changes, run:
+
+```bash
+blood check
+blood lint
+blood build --release prefaix.main -o build/prefaix
+blood test
+```
+
+`blood test` runs unit tests across all packages plus the native zsh/fish/bash
+PTY end-to-end suite in `pkg/e2e` (which exercises `./build/prefaix`). Default
+to `FakeAgent` and recorded-fixture tests.
 
 ### Live-model cost guard
 
@@ -48,7 +60,7 @@ Never bill Anthropic or OpenAI models in development tests, spikes, or fixture
 recordings. Follow DESIGN §12.4 for every operation that sends a model request:
 
 - Require both `PREFAIX_LIVE_PROVIDER` and `PREFAIX_LIVE_MODEL`, and run
-  `scripts/live-guard.ts` before the request. If the guard is unavailable, use
+  `scripts/live-guard.sh` before the request. If the guard is unavailable, use
   fake/fixture tests or a no-model probe instead of bypassing it.
 - Refuse `anthropic*`, `openai*`, and `openai-codex*` providers, including OpenRouter
   model slugs under `anthropic/*` or `openai/*`.
@@ -66,12 +78,9 @@ sentence-style subject, such as `Document prefaix agent conventions.` Keep each
 commit focused; explain non-obvious rationale and validation in the body. Follow
 the Session Completion protocol below for commit and push authority.
 
-**Never publish without Allan's explicit approval.** Keep `package.json` set to
-`"private": true` until the M3 release gate is met and Allan authorizes the first
-`0.1.0` release. Flipping that flag, creating a publishing release tag, or triggering
-a publish workflow is part of the release action; implementation work alone does
-not authorize it. `npm publish --dry-run` does not enforce `private` and is not a
-substitute for the release gate.
+**Never publish without Allan's explicit approval.** Creating a release tag or
+triggering a publish workflow is part of the release action; implementation work
+alone does not authorize it.
 
 ## Non-Interactive Shell Commands
 
