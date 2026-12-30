@@ -518,11 +518,18 @@ priv fn dispatch_op(
         "conv.rm" => {
             let cid = json_opt_str(c, "conversationId") ?? ""
             let rec = require_conv(core, cid)?
-            if core.turns.running_turn_id(rec.id) is .Some(_) || has_pending_compact(core, rec.id) {
+            if core.turns.running_turn_id(rec.id) is .Some(_) {
                 fail prefaix.core.PrefaixError.with_hint(
                     .ConversationBusy,
-                    "this conversation has a turn or compaction running",
+                    "this conversation has a turn running",
                     "Abort it first, then remove the conversation.",
+                )
+            }
+            if has_pending_compact(core, rec.id) {
+                fail prefaix.core.PrefaixError.with_hint(
+                    .ConversationBusy,
+                    "this conversation is currently compacting",
+                    "Wait for compaction to finish, then remove the conversation.",
                 )
             }
             core.pool.release(rec.id)

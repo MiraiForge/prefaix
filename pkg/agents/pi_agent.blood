@@ -788,6 +788,22 @@ pub fn PiSession.poll_compact(mut s: PiSession, timeout_ms: u64 = 0) -> Option<p
     let .Some(req_id) = s.pending_compact_req_id.clone() else {
         return .None
     }
+    if !s.pending_lines.is_empty() {
+        let queued = std.mem.take(mut s.pending_lines)
+        let q_matched = match try extract_compact_response(queued, req_id, mut s.pending_lines) {
+            .Ok(m) => m
+            .Err(e) => {
+                s.pending_compact_req_id = .None
+                drop_pending_compaction_events(mut s.pending_lines)
+                fail e
+            }
+        }
+        if q_matched is .Some(resp_line) {
+            s.pending_compact_req_id = .None
+            drop_pending_compaction_events(mut s.pending_lines)
+            return .Some(parse_compact_response(resp_line))
+        }
+    }
     let lines = match try read_lines(mut s, timeout_ms) {
         .Ok(ls) => ls
         .Err(e) => {
