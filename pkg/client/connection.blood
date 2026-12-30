@@ -13,7 +13,7 @@ pub struct HelloInfo {
 
 pub struct Conn {
     pub fd: std.os.Fd
-    pub read_buf: str
+    pub read_buf: Vec<u8>
     pub next_id: u64
     pub closed: bool
     pub queued: Vec<prefaix.core.DaemonMessage>
@@ -51,8 +51,10 @@ pub fn Conn.read_available(mut c: Conn) -> Vec<prefaix.core.DaemonMessage> needs
                     c.closed = true
                     break
                 }
-                let text = std.text.from_utf8_lossy(chunk.view_of())
-                c.read_buf = "${c.read_buf}$text"
+                let view = chunk.view_of()
+                for i in 0..view.len() {
+                    c.read_buf.push(view[i])
+                }
             }
             .Err(e) => {
                 if e.kind != .WouldBlock {
@@ -62,7 +64,7 @@ pub fn Conn.read_available(mut c: Conn) -> Vec<prefaix.core.DaemonMessage> needs
             }
         }
     }
-    let split = prefaix.core.split_records(c.read_buf)
+    let split = prefaix.core.split_record_bytes(c.read_buf.view_of())
     c.read_buf = split.rest
     for line in split.lines {
         if prefaix.core.parse_daemon_record(line) is .Some(msg) {
@@ -128,10 +130,24 @@ priv fn open_and_hello(
     let .Ok(fd) = move conn_res else {
         fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "ENOENT/ECONNREFUSED connecting to $socket_path")
     }
+    if std.os.current_euid() is .Some(my_uid) {
+        let peer_ok = match try std.sys.Unix.peer(fd) {
+            .Ok(p) => p.uid() == my_uid
+            .Err(_) => false
+        }
+        if !peer_ok {
+            std.sys.Net.close_quiet(move fd)
+            fail prefaix.core.PrefaixError.with_hint(
+                .DaemonUnavailable,
+                "refusing to connect to a daemon socket owned by another user: $socket_path",
+                "Ensure your prefaix runtime directory is private (mode 0700) and owned by your user.",
+            )
+        }
+    }
     let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
     let client = Conn {
         fd: move fd,
-        read_buf: "",
+        read_buf: [],
         next_id: 0,
         closed: false,
         queued: [],
@@ -229,7 +245,7 @@ pub fn connect_daemon(
     match move first {
         .Ok(client) => return move client
         .Err(err) => {
-            if !autospawn || err.code == .ProtocolMismatch {
+            if !autospawn || err.code == .ProtocolMismatch || err.message.contains("owned by another user") {
                 fail err
             }
         }
@@ -245,7 +261,7 @@ pub fn connect_daemon(
         match move attempt {
             .Ok(client) => return move client
             .Err(err) => {
-                if err.code == .ProtocolMismatch { fail err }
+                if err.code == .ProtocolMismatch || err.message.contains("owned by another user") { fail err }
             }
         }
     }

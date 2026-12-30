@@ -337,3 +337,132 @@ test "TurnMapper replays all 11 recorded pi 1.0.4 JSONL fixtures faithfully" {
     }
 }
 
+test "assert_resume_root enforces matching session cwd and allows absent files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/repo-a")?
+        std.sys.Fs.make_dir_all("/work/repo-b")?
+        std.sys.Fs.write_atomic("/work/sess.jsonl", "{\"type\":\"session\",\"cwd\":\"/work/repo-a\"}\n")?
+
+        // Matching root succeeds.
+        assert_resume_root("/work/sess.jsonl", "/work/repo-a")?
+
+        // Absent session file is delegated to pi's native diagnostics.
+        assert_resume_root("/work/does-not-exist.jsonl", "/work/repo-b")?
+
+        // Mismatched root fails with .Unsupported and guidance hint.
+        let mismatch = try assert_resume_root("/work/sess.jsonl", "/work/repo-b")
+        assert mismatch is .Err(_)
+        if mismatch is .Err(e) {
+            assert e.code == .Unsupported
+            assert e.hint is .Some(_)
+        }
+
+        // Missing cwd header fails with .AgentError.
+        std.sys.Fs.write_atomic("/work/bad.jsonl", "{\"type\":\"session\"}\n")?
+        let bad = try assert_resume_root("/work/bad.jsonl", "/work/repo-a")
+        assert bad is .Err(_)
+        if bad is .Err(e) {
+            assert e.code == .AgentError
+        }
+    }
+}
+
+test "bridge context encoding and ready-file parsing round-trip" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/rt/bridge")?
+        std.sys.Fs.write_atomic(
+            bridge_ready_file("/rt/bridge", 4242u32),
+            "{\"version\":1,\"pid\":4242,\"commandProposals\":true,\"commitProposals\":true}\n",
+        )?
+        let ready = read_bridge_ready("/rt/bridge", 4242u32)
+        assert ready.loaded && ready.command_proposals && ready.commit_proposals
+
+        let input = prefaix.core.PromptInput {
+            text: "stage and commit",
+            context: prefaix.core.ShellContext {
+                shell: prefaix.core.ShellInfo { kind: .Zsh, version: "5.9", shell_id: "1-2-3", pid: 77 },
+                cwd: "/work/repo",
+                recent: [prefaix.core.RecentCommand { cmd: "git status", exit: .Some(0) }],
+                os: "linux",
+                term: prefaix.core.TerminalInfo { cols: 100, rows: 30, colors: 256 },
+            },
+            persona: .Some(prefaix.core.PersonaSpec {
+                name: "ask",
+                tools: .Some(["read", "grep"]),
+                guideline: .Some("Do not edit files."),
+            }),
+            command_proposal: true,
+            commit_style: .Some("conventional"),
+        }
+        let ctx_path = turn_context_file("/rt/bridge", 4242u32)
+        assert write_turn_context(ctx_path, input)
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(ctx_path)
+        let raw = raw_opt ?? ""
+        assert raw.contains("\"version\":1")
+        assert raw.contains("\"commandProposal\":true")
+        assert raw.contains("\"commitStyle\":\"conventional\"")
+        assert raw.contains("\"name\":\"ask\"")
+        assert raw.contains("\"git status\"")
+    }
+}
+
+test "extract_rpc_response retains interleaved and trailing turn events" {
+    let lines: Vec<str> = [
+        "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"hello\"}}",
+        "{\"type\":\"response\",\"id\":\"p2\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[]}}",
+        "{\"type\":\"agent_end\",\"messages\":[]}",
+    ]
+    let pending: Vec<str> = []
+    let matched = extract_rpc_response(lines, "p2", "get_available_models", mut pending)?
+    assert matched is .Some(_)
+    assert pending.len() == 2
+    assert pending[0].contains("text_delta")
+    assert pending[1].contains("agent_end")
+}
+
+test "process_pi_turn_line settles turn when pi rejects prompt RPC while preserving pre-ack UI events" {
+    let mapper = TurnMapper.new(.None)
+    let busy = true
+    let pending_id: Option<str> = .Some("p5")
+    let cur_text = ""
+    let last_text: Option<str> = .None
+    let usage = prefaix.core.Usage {}
+    let ctx_pct: Option<f64> = .None
+
+    // Pre-ack extension_ui_request still passes through without clearing pending_id.
+    let ui_evs = process_pi_turn_line(
+        mut mapper,
+        mut busy,
+        mut pending_id,
+        mut cur_text,
+        mut last_text,
+        mut usage,
+        mut ctx_pct,
+        "{\"type\":\"extension_ui_request\",\"id\":\"u1\",\"method\":\"confirm\",\"title\":\"Allow?\"}",
+        1000,
+    )
+    assert busy && pending_id == .Some("p5")
+    let saw_ui = false
+    for ev in ui_evs {
+        if ev is .UiRequest { .. } { saw_ui = true }
+    }
+    assert saw_ui
+
+    // Failed prompt response settles immediately with Error and clears busy.
+    let err_evs = process_pi_turn_line(
+        mut mapper,
+        mut busy,
+        mut pending_id,
+        mut cur_text,
+        mut last_text,
+        mut usage,
+        mut ctx_pct,
+        "{\"type\":\"response\",\"id\":\"p5\",\"command\":\"prompt\",\"success\":false,\"error\":\"provider quota exceeded\"}",
+        1010,
+    )
+    assert !busy && pending_id is .None
+    assert err_evs.len() == 1
+    assert err_evs[0] is .Settled { stop_reason: .Error, .. }
+}
+
+

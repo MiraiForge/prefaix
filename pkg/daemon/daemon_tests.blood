@@ -324,3 +324,52 @@ test "Core executes full turn.start, turn.suggest, conv.list, and status.get lif
         assert got_buf
     }
 }
+
+test "TurnManager.finish_state enforces retained_turns garbage collection" {
+    let tm = TurnManager.new(4096, 2)
+    let convs: Vec<str> = ["c1", "c2", "c3", "c4"]
+    for i in 0..convs.len() {
+        let cid = convs[i]
+        let tid = "t$i"
+        let t = TurnState {
+            id: tid.clone(),
+            conversation_id: cid.clone(),
+            shell_id: "s1",
+            shell_kind: .Zsh,
+            ring: EventRing.new(1024),
+            owner: .Attached,
+            owner_conn_id: .Some(1),
+            started_at_ms: 1000 + i * 100,
+            finished: false,
+            finishing: false,
+            aborted: false,
+            edit: .None,
+            status_shells: [],
+            buffer: .None,
+            proposals: 0,
+            staged_diff_hash: .None,
+            summary: .None,
+            on_disconnect: .Abort,
+            dialogs: [],
+            answered: [],
+            prompt_text: "hi",
+            root: "/tmp",
+            env: Map.new(),
+            session: prefaix.core.SessionHandle { id: i + 1 },
+            restore_model: .None,
+            restore_thinking: .None,
+            saw_settled: true,
+            last_status: .Stop,
+            last_error: .None,
+        }
+        tm.active_by_conv.insert(cid.clone(), tid.clone())
+        tm.finish_state(move t, prefaix.core.TurnSummary { turn_id: tid, status: .Stop })
+    }
+    assert tm.active_by_conv.is_empty()
+    assert tm.last_by_conv.len() == 2
+    assert tm.last_by_conv.get_view("c1") is .None
+    assert tm.last_by_conv.get_view("c2") is .None
+    assert tm.last_by_conv.get_view("c3") is .Some(_)
+    assert tm.last_by_conv.get_view("c4") is .Some(_)
+}
+

@@ -182,6 +182,20 @@ pub fn TurnManager.finish(mut tm: TurnManager, turn_id: str, summary: prefaix.co
     .Some(t)
 }
 
+pub fn TurnManager.finish_state(mut tm: TurnManager, move t: TurnState, summary: prefaix.core.TurnSummary) {
+    let tid = t.id.clone()
+    let cid = t.conversation_id.clone()
+    t.finished = true
+    t.summary = .Some(summary.clone())
+    if tm.active_by_conv.get_view(cid) is .Some(cur_tid) {
+        if cur_tid.to_owned() == tid {
+            let _ = tm.active_by_conv.remove(cid)
+        }
+    }
+    tm.last_by_conv.insert(cid, move t)
+    gc_last(mut tm)
+}
+
 priv fn gc_last(mut tm: TurnManager) {
     while tm.last_by_conv.len() > tm.retained_turns {
         let oldest_cid: Option<str> = .None

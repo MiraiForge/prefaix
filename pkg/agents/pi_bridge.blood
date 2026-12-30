@@ -334,10 +334,29 @@ export {
 };
 "####
 
-pub fn ensure_bridge_file(runtime_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(runtime_dir)?
-    let path = std.path.join(runtime_dir, "pi-bridge-v1.mjs")
-    if !std.sys.Fs.exists(path)? {
+pub fn ensure_bridge_file(bridge_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mk_res = try std.sys.Fs.create_dir_mode(bridge_dir, 0o700u32)
+    if mk_res is .Err(e) {
+        if e.kind != .Exists {
+            std.sys.Fs.make_dir_all(bridge_dir)?
+        }
+    }
+    let path = std.path.join(bridge_dir, "pi-bridge-v1.mjs")
+    let needs_write = match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if st.kind != .File {
+                true
+            } else {
+                let existing_opt: Option<str> = try std.sys.Fs.read_text(path)
+                match existing_opt {
+                    .Some(existing) => existing != PI_BRIDGE_MJS
+                    .None => true
+                }
+            }
+        }
+        .Err(_) => true
+    }
+    if needs_write {
         std.sys.Fs.write_atomic(path, PI_BRIDGE_MJS)?
     }
     path
@@ -345,4 +364,171 @@ pub fn ensure_bridge_file(runtime_dir: str) -> str needs { std.sys.Fs } fails { 
 
 pub fn bridge_source_len() -> u64 {
     PI_BRIDGE_MJS.len()
+}
+
+pub fn turn_context_file(dir: str, pid: u32) -> str {
+    std.path.join(dir, "$pid.json")
+}
+
+pub fn bridge_ready_file(dir: str, pid: u32) -> str {
+    std.path.join(dir, "$pid.ready")
+}
+
+@derive(Copy, Eq, Show)
+pub struct BridgeReady {
+    pub loaded: bool = false
+    pub command_proposals: bool = false
+    pub commit_proposals: bool = false
+}
+
+pub fn read_bridge_ready(dir: str, pid: u32) -> BridgeReady needs { std.sys.Fs } {
+    let path = bridge_ready_file(dir, pid)
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(txt) = txt_opt else {
+        return BridgeReady {}
+    }
+    let c = std.json.Cursor.new(txt.trim())
+    let ver = json_opt_u64(c, "version") ?? 0
+    if ver != BRIDGE_VERSION {
+        return BridgeReady {}
+    }
+    BridgeReady {
+        loaded: true,
+        command_proposals: json_opt_bool(c, "commandProposals") ?? false,
+        commit_proposals: json_opt_bool(c, "commitProposals") ?? false,
+    }
+}
+
+/// Encodes the per-turn bridge context file read by `pi-bridge-v1.mjs` in `before_agent_start`.
+pub fn encode_turn_context(input: prefaix.core.PromptInput) -> str {
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    w.begin_object()
+    w.field_u64("version", BRIDGE_VERSION)
+    w.key("context")
+    w.begin_object()
+    w.key("shell")
+    w.begin_object()
+    w.field_str("kind", input.context.shell.kind.as_str())
+    w.field_str("version", input.context.shell.version)
+    w.field_str("shellId", input.context.shell.shell_id)
+    w.field_u64("pid", input.context.shell.pid)
+    w.end_object()
+    w.field_str("cwd", input.context.cwd)
+    w.key("recent")
+    w.begin_array()
+    for entry in input.context.recent {
+        w.begin_object()
+        w.field_str("cmd", entry.cmd)
+        match entry.exit {
+            .Some(code) => w.field_i64("exit", code)
+            .None => w.field_null("exit")
+        }
+        if entry.at is .Some(at) {
+            w.field_u64("at", at)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("os", input.context.os)
+    w.key("term")
+    w.begin_object()
+    w.field_u64("cols", input.context.term.cols)
+    w.field_u64("rows", input.context.term.rows)
+    w.field_u64("colors", input.context.term.colors)
+    if input.context.term.program is .Some(prog) {
+        w.field_str("program", prog)
+    }
+    w.end_object()
+    w.end_object()
+    if input.persona is .Some(p) {
+        w.key("persona")
+        w.begin_object()
+        w.field_str("name", p.name)
+        if p.guideline is .Some(g) {
+            w.field_str("guideline", g)
+        }
+        if p.tools is .Some(ts) {
+            w.key("tools")
+            w.begin_array()
+            for t in ts {
+                w.str(t)
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    if input.command_proposal {
+        w.field_bool("commandProposal", true)
+    }
+    if input.commit_style is .Some(cs) {
+        w.field_str("commitStyle", cs)
+    }
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+/// Writes the per-turn bridge context atomically with private (`0600`) file permissions.
+pub fn write_turn_context(file: str, input: prefaix.core.PromptInput) -> bool needs { std.sys.Fs } {
+    let payload = encode_turn_context(input)
+    let raw = std.bytes.of_str(payload)
+    let bytes: Vec<u8> = []
+    for i in 0..raw.len() {
+        bytes.push(raw[i])
+    }
+    match try std.sys.Fs.write(file, bytes) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+pub fn remove_turn_context(file: str) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove(file)).ok()
+}
+
+pub fn render_shell_context(context: prefaix.core.ShellContext) -> str {
+    let recent_lines: Vec<str> = []
+    for i in 0..context.recent.len() {
+        let entry = context.recent[i]
+        let suffix = match entry.exit {
+            .Some(code) => " (exit $code)"
+            .None => ""
+        }
+        recent_lines.push("  [$i] ${entry.cmd}$suffix")
+    }
+    let recent_block = if recent_lines.is_empty() {
+        "Recent commands: (none)"
+    } else {
+        "Recent commands:\n${std.text.join(recent_lines, "\n")}"
+    }
+    let parts: Vec<str> = [
+        "You are being used from the user's interactive shell via prefaix.",
+        "Shell: ${context.shell.kind.as_str()} ${context.shell.version} on ${context.os} · cwd: ${context.cwd}",
+        recent_block,
+        "Output is rendered as streaming markdown in a terminal (${context.term.cols} cols). Keep answers concise; prefer showing commands over long prose.",
+    ]
+    std.text.join(parts, "\n")
+}
+
+pub fn render_persona_section(persona: Option<prefaix.core.PersonaSpec>) -> Option<str> {
+    let .Some(p) = persona else { return .None }
+    let parts: Vec<str> = ["You are answering as the \"${p.name}\" persona."]
+    if p.guideline is .Some(g) {
+        if !g.is_empty() {
+            parts.push(g.clone())
+        }
+    }
+    if p.tools is .Some(ts) {
+        if !ts.is_empty() {
+            parts.push("Only these tools are available: ${std.text.join(ts, ", ")}.")
+        }
+    }
+    .Some(std.text.join(parts, " "))
+}
+
+pub fn render_prepend_block(context: prefaix.core.ShellContext, persona: Option<prefaix.core.PersonaSpec>) -> str {
+    let parts: Vec<str> = ["<prefaix>\n${render_shell_context(context)}\n</prefaix>"]
+    if render_persona_section(persona) is .Some(ps) {
+        parts.push("<persona>\n$ps\n</persona>")
+    }
+    std.text.join(parts, "\n")
 }

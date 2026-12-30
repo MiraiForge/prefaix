@@ -50,7 +50,7 @@ priv fn take_pi_slot(mut r: Registry, id: u64) -> Option<PiSession> {
     std.mem.replace(mut r.pi_slots[idx], move none_val)
 }
 
-priv fn put_pi_slot(mut r: Registry, id: u64, move s: PiSession) needs { std.sys.Process } {
+priv fn put_pi_slot(mut r: Registry, id: u64, move s: PiSession) needs { std.sys.Fs, std.sys.Process } {
     if r.pi_handles.get_view(id) is .Some(idx) {
         let old = std.mem.replace(mut r.pi_slots[idx], .Some(move s))
         match move old {
@@ -62,7 +62,7 @@ priv fn put_pi_slot(mut r: Registry, id: u64, move s: PiSession) needs { std.sys
     s.dispose()
 }
 
-pub fn Registry.dispose(move r: Registry) needs { std.sys.Process } {
+pub fn Registry.dispose(move r: Registry) needs { std.sys.Fs, std.sys.Process } {
     r.pi_slots.drain_with { move opt =>
         match move opt {
             .Some(s) => s.dispose()
@@ -141,7 +141,7 @@ pub fn Registry.open(
     prefaix.core.SessionHandle { id }
 }
 
-pub fn Registry.is_alive(mut r: Registry, h: prefaix.core.SessionHandle) -> bool needs { std.sys.Process } {
+pub fn Registry.is_alive(mut r: Registry, h: prefaix.core.SessionHandle) -> bool needs { std.sys.Fs, std.sys.Process } {
     if r.fake_sessions.get_view(h.id) is .Some(s) {
         return !s.closed
     }
@@ -175,7 +175,7 @@ pub fn Registry.start_prompt(
     mut r: Registry,
     h: prefaix.core.SessionHandle,
     input: prefaix.core.PromptInput,
-) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+) needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
     if r.fake_sessions.remove(h.id) is .Some(s) {
         let res = try s.start_prompt(input)
         r.fake_sessions.insert(h.id, move s)
@@ -199,7 +199,7 @@ pub fn Registry.poll_events(
     h: prefaix.core.SessionHandle,
     timeout_ms: u64,
     now_ms: u64,
-) -> Vec<prefaix.core.AgentEvent> needs { std.sys.Process } {
+) -> Vec<prefaix.core.AgentEvent> needs { std.sys.Fs, std.sys.Process } {
     if r.fake_sessions.remove(h.id) is .Some(s) {
         let evs = s.poll_events()
         r.fake_sessions.insert(h.id, move s)
@@ -216,7 +216,7 @@ pub fn Registry.poll_events(
     []
 }
 
-pub fn Registry.abort(mut r: Registry, h: prefaix.core.SessionHandle) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+pub fn Registry.abort(mut r: Registry, h: prefaix.core.SessionHandle) needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
     if r.fake_sessions.remove(h.id) is .Some(s) {
         s.abort()
         r.fake_sessions.insert(h.id, move s)
@@ -237,7 +237,7 @@ pub fn Registry.respond_ui(
     h: prefaix.core.SessionHandle,
     request_id: str,
     resp: prefaix.core.UiResponse,
-) needs { std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Process } {
     if r.fake_sessions.remove(h.id) is .Some(s) {
         s.respond_ui(request_id, resp)
         r.fake_sessions.insert(h.id, move s)
@@ -267,7 +267,7 @@ pub fn Registry.state(r: Registry, h: prefaix.core.SessionHandle) -> prefaix.cor
     fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
 }
 
-pub fn Registry.list_models(mut r: Registry, h: prefaix.core.SessionHandle) -> Vec<prefaix.core.ModelInfo> needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+pub fn Registry.list_models(mut r: Registry, h: prefaix.core.SessionHandle) -> Vec<prefaix.core.ModelInfo> needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
     if r.fake_sessions.contains(h.id) {
         return fake_models()
     }
@@ -285,7 +285,7 @@ pub fn Registry.list_models(mut r: Registry, h: prefaix.core.SessionHandle) -> V
     fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
 }
 
-pub fn Registry.set_model(mut r: Registry, h: prefaix.core.SessionHandle, model: prefaix.core.ModelRef) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+pub fn Registry.set_model(mut r: Registry, h: prefaix.core.SessionHandle, model: prefaix.core.ModelRef) needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
     if r.fake_sessions.remove(h.id) is .Some(s) {
         let res = try s.set_model(model)
         r.fake_sessions.insert(h.id, move s)
@@ -311,7 +311,7 @@ pub fn Registry.list_thinking_levels(r: Registry, _h: prefaix.core.SessionHandle
     }
 }
 
-pub fn Registry.set_thinking(mut r: Registry, h: prefaix.core.SessionHandle, level: str) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+pub fn Registry.set_thinking(mut r: Registry, h: prefaix.core.SessionHandle, level: str) needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
     if r.fake_sessions.remove(h.id) is .Some(s) {
         let res = try s.set_thinking(level)
         r.fake_sessions.insert(h.id, move s)
@@ -330,7 +330,7 @@ pub fn Registry.set_thinking(mut r: Registry, h: prefaix.core.SessionHandle, lev
     fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
 }
 
-pub fn Registry.list_commands(mut r: Registry, h: prefaix.core.SessionHandle) -> Vec<prefaix.core.AgentCommand> needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+pub fn Registry.list_commands(mut r: Registry, h: prefaix.core.SessionHandle) -> Vec<prefaix.core.AgentCommand> needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
     if r.fake_sessions.contains(h.id) {
         return fake_commands()
     }
@@ -387,7 +387,7 @@ pub fn Registry.set_persona(mut r: Registry, h: prefaix.core.SessionHandle, pers
     fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
 }
 
-pub fn Registry.rename(mut r: Registry, h: prefaix.core.SessionHandle, title: str) needs { std.sys.Process } fails { prefaix.core.PrefaixError } {
+pub fn Registry.rename(mut r: Registry, h: prefaix.core.SessionHandle, title: str) needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
     if r.fake_sessions.remove(h.id) is .Some(s) {
         s.title = title.clone()
         r.fake_sessions.insert(h.id, move s)
@@ -405,7 +405,7 @@ pub fn Registry.rename(mut r: Registry, h: prefaix.core.SessionHandle, title: st
     fail prefaix.core.PrefaixError.new(.AgentUnavailable, "unknown session handle")
 }
 
-pub fn Registry.close(mut r: Registry, h: prefaix.core.SessionHandle) needs { std.sys.Process } {
+pub fn Registry.close(mut r: Registry, h: prefaix.core.SessionHandle) needs { std.sys.Fs, std.sys.Process } {
     if r.fake_sessions.remove(h.id) is .Some(s) {
         s.close()
         return
@@ -419,7 +419,7 @@ pub fn Registry.close(mut r: Registry, h: prefaix.core.SessionHandle) needs { st
     }
 }
 
-priv fn release_registry_store(move store: std.sync.Shared<std.sync.Mutex<Registry>>) needs { std.sys.Process } {
+priv fn release_registry_store(move store: std.sync.Shared<std.sync.Mutex<Registry>>) needs { std.sys.Fs, std.sys.Process } {
     std.sync.Shared.release_mutex_with(move store) { move reg => reg.dispose() }
 }
 

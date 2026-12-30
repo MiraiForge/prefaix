@@ -9,7 +9,7 @@ priv struct ClientConn {
     fd: std.os.Fd
     pid: u64
     hello_done: bool
-    read_buf: str
+    read_buf: Vec<u8>
     closed: bool
 }
 
@@ -25,18 +25,75 @@ priv fn send_message(fd: std.os.Fd, msg: prefaix.core.DaemonMessage) -> bool nee
     }
 }
 
-priv fn assert_runtime_dir(paths: prefaix.core.PrefaixPaths) needs { std.sys.Fs } fails { prefaix.core.PrefaixError } {
-    let mk_res = try std.sys.Fs.make_dir_all(paths.runtime_dir)
-    if mk_res is .Err(e) {
-        fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "could not create runtime directory: ${e.kind.message()}")
+priv fn path_owner_uid(path: str) -> Option<u32> needs { std.sys.Process } {
+    let args: Vec<str> = match std.os.target() {
+        .MacOs => ["-f", "%u", path.clone()]
+        _ => ["-c", "%u", path.clone()]
     }
-    if (try std.sys.Fs.stat(paths.runtime_dir)).ok() is .Some(st) {
-        if st.mode != 0u16 && (st.mode & 0o022u16) != 0u16 {
-            fail prefaix.core.PrefaixError.with_hint(
-                .DaemonUnavailable,
-                "the prefaix runtime directory is group- or world-writable: ${paths.runtime_dir}",
-                "chmod 700 ${paths.runtime_dir}",
-            )
+    let cmd = std.sys.Command {
+        program: "/usr/bin/stat",
+        args,
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 2_000_000_000,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else { return .None }
+    if out.status != (.Code { code: 0u8 }) { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(out.stdout.trim())
+    match parsed {
+        .Some(v) => .Some(v.to_u32())
+        .None => .None
+    }
+}
+
+priv fn assert_runtime_dir(paths: prefaix.core.PrefaixPaths) needs { std.sys.Fs, std.sys.Process } fails { prefaix.core.PrefaixError } {
+    let parent = (try std.path.parent(paths.runtime_dir)).ok() ?? ""
+    if !parent.is_empty() && parent != "." && parent != paths.runtime_dir {
+        let pm = try std.sys.Fs.make_dir_all(parent)
+        if pm is .Err(e) {
+            fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "could not create runtime parent directory: ${e.kind.message()}")
+        }
+    }
+    let mk_res = try std.sys.Fs.create_dir_mode(paths.runtime_dir, 0o700u32)
+    if mk_res is .Err(e) {
+        if e.kind != .Exists {
+            fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "could not create runtime directory: ${e.kind.message()}")
+        }
+    }
+    let st_res = try std.sys.Fs.lstat(paths.runtime_dir)
+    let .Ok(st) = st_res else {
+        fail prefaix.core.PrefaixError.new(.DaemonUnavailable, "could not inspect runtime directory: ${paths.runtime_dir}")
+    }
+    if st.kind != .Dir {
+        fail prefaix.core.PrefaixError.with_hint(
+            .DaemonUnavailable,
+            "the prefaix runtime directory must be a private directory, not a symlink or file: ${paths.runtime_dir}",
+            "Remove ${paths.runtime_dir} and let prefaix recreate it with mode 0700.",
+        )
+    }
+    if st.mode != 0u16 && (st.mode & 0o777u16) != 0o700u16 {
+        fail prefaix.core.PrefaixError.with_hint(
+            .DaemonUnavailable,
+            "the prefaix runtime directory must have mode 0700: ${paths.runtime_dir}",
+            "chmod 700 ${paths.runtime_dir}",
+        )
+    }
+    if st.mode != 0u16 {
+        if std.os.current_euid() is .Some(my_uid) {
+            let owner_ok = match path_owner_uid(paths.runtime_dir) {
+                .Some(owner) => owner == my_uid
+                .None => false
+            }
+            if !owner_ok {
+                fail prefaix.core.PrefaixError.with_hint(
+                    .DaemonUnavailable,
+                    "the prefaix runtime directory is not owned by the current user: ${paths.runtime_dir}",
+                    "Use a private directory owned by your user (mode 0700) via XDG_RUNTIME_DIR or PREFAIX_SOCKET.",
+                )
+            }
         }
     }
 }
@@ -198,10 +255,10 @@ pub fn run_daemon(
     prefaix.core.AgentDriver,
 } fails { prefaix.core.PrefaixError } {
     std.sys.Process.ignore_sigpipe()
-    let _ = (try std.sys.Fs.make_dir_all(paths.logs_dir)).ok()
-    let _ = (try std.sys.Fs.make_dir_all(paths.turns_dir)).ok()
-    rotate_log_if_large(paths)
     assert_runtime_dir(paths)?
+    let _ = (try std.sys.Fs.make_dir_all(paths.logs_dir)).ok()
+    let _ = (try std.sys.Fs.create_dir_mode(paths.turns_dir, 0o700u32)).ok()
+    rotate_log_if_large(paths)
 
     let lock = try_lock(paths.lock)?
     remove_stale_socket(paths)?
@@ -261,6 +318,17 @@ pub fn run_daemon(
                     let acc = try std.sys.Net.accept_nonblocking(listener)
                     match move acc {
                         .Ok(cfd) => {
+                            let peer_ok = match std.os.current_euid() {
+                                .Some(my_uid) => match try std.sys.Unix.peer(cfd) {
+                                    .Ok(p) => p.uid() == my_uid
+                                    .Err(_) => false
+                                }
+                                .None => true
+                            }
+                            if !peer_ok {
+                                std.sys.Net.close_quiet(move cfd)
+                                continue
+                            }
                             let _ = (try std.sys.Net.set_nonblocking(cfd, true)).ok()
                             let cid = next_conn_id
                             next_conn_id += 1
@@ -270,7 +338,7 @@ pub fn run_daemon(
                                 fd: move cfd,
                                 pid: 0,
                                 hello_done: false,
-                                read_buf: "",
+                                read_buf: [],
                                 closed: false,
                             }))
                         }
@@ -292,9 +360,11 @@ pub fn run_daemon(
                                     if n == 0 {
                                         should_close = true
                                     } else {
-                                        let txt = std.text.from_utf8_lossy(chunk.view_of())
-                                        c.read_buf = "${c.read_buf}$txt"
-                                        let split = prefaix.core.split_records(c.read_buf)
+                                        let view = chunk.view_of()
+                                        for i in 0..view.len() {
+                                            c.read_buf.push(view[i])
+                                        }
+                                        let split = prefaix.core.split_record_bytes(c.read_buf.view_of())
                                         c.read_buf = split.rest
                                         for line in split.lines {
                                             let (msgs, close_after) = handle_client_line(

@@ -72,7 +72,31 @@ priv fn version_at_least(actual: (u64, u64, u64), min_a: u64, min_b: u64, min_c:
     c >= min_c
 }
 
-priv fn check_private_path(label: str, path: str, is_dir: bool) -> DoctorCheck needs { std.sys.Fs } {
+priv fn doctor_path_owner_uid(path: str) -> Option<u32> needs { std.sys.Process } {
+    let args: Vec<str> = match std.os.target() {
+        .MacOs => ["-f", "%u", path.clone()]
+        _ => ["-c", "%u", path.clone()]
+    }
+    let cmd = std.sys.Command {
+        program: "/usr/bin/stat",
+        args,
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 2_000_000_000,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else { return .None }
+    if out.status != (.Code { code: 0u8 }) { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(out.stdout.trim())
+    match parsed {
+        .Some(v) => .Some(v.to_u32())
+        .None => .None
+    }
+}
+
+priv fn check_private_path(label: str, path: str, is_dir: bool) -> DoctorCheck needs { std.sys.Fs, std.sys.Process } {
     let exists = (try std.sys.Fs.exists(path)).ok() ?? false
     if !exists {
         return DoctorCheck {
@@ -90,7 +114,18 @@ priv fn check_private_path(label: str, path: str, is_dir: bool) -> DoctorCheck n
     let expected: u16 = if is_dir { 0o700u16 } else { 0o600u16 }
     let kind_ok = if is_dir { st.kind == .Dir } else { st.kind != .Symlink && st.kind != .Dir }
     let mode_ok = st.mode == 0u16 || (st.mode & 0o777u16) == expected
-    if !kind_ok || !mode_ok {
+    let owner_ok = if st.mode == 0u16 {
+        true
+    } else {
+        match std.os.current_euid() {
+            .Some(my_uid) => match doctor_path_owner_uid(path) {
+                .Some(owner) => owner == my_uid
+                .None => false
+            }
+            .None => true
+        }
+    }
+    if !kind_ok || !mode_ok || !owner_ok {
         let fix_str = if is_dir {
             "Stop the daemon; restore your ownership and mode 0700 on its runtime directory. Do not use a symlink."
         } else {

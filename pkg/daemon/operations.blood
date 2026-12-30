@@ -1295,7 +1295,20 @@ priv fn finalize_turn(mut core: Core, move t: TurnState, mut out: Vec<Outbound>)
             rec.last_assistant_text = .Some(lt)
         }
         rec.updated_at = now_iso()
-        let _ = (try core.store.save(rec)).ok()
+        let save_res = try core.store.save(rec)
+        if save_res is .Err(e) {
+            let err_msg = "could not persist the turn outcome: ${e.message}"
+            summary = prefaix.core.TurnSummary {
+                turn_id: t.id.clone(),
+                status: .Error,
+                error: .Some(err_msg.clone()),
+            }
+            push_event(mut t, .Notice {
+                level: .Error,
+                text: err_msg,
+                source: .Some(prefaix.core.AgentDriver.backend_id()),
+            }, mut out)
+        }
     }
 
     // Update shell status files and warm spare.
@@ -1323,15 +1336,7 @@ priv fn finalize_turn(mut core: Core, move t: TurnState, mut out: Vec<Outbound>)
 
     let owner_conn = t.owner_conn_id
     let tid = t.id.clone()
-    let cid = t.conversation_id.clone()
-    t.finished = true
-    t.summary = .Some(summary.clone())
-    if core.turns.active_by_conv.get_view(cid) is .Some(cur) {
-        if cur.to_owned() == tid {
-            let _ = core.turns.active_by_conv.remove(cid)
-        }
-    }
-    core.turns.last_by_conv.insert(cid, move t)
+    core.turns.finish_state(move t, summary.clone())
     if owner_conn is .Some(conn_id) {
         out.push(Outbound { conn_id, message: .TurnEnd { turn_id: tid, summary } })
     }

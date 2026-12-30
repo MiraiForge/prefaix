@@ -51,6 +51,7 @@ test "e2e: zsh, fish, bash multi-turn conversation and shell passthrough" {
         std.sys.SystemFs
         std.sys.SystemProcess
         std.sys.Random.Live
+        std.sys.SystemStdio
     } {
         for sh in all_shells() {
             if !shell_available(sh) { continue }
@@ -90,6 +91,7 @@ test "e2e: zsh, fish, bash Esc abort restores tty" {
         std.sys.SystemFs
         std.sys.SystemProcess
         std.sys.Random.Live
+        std.sys.SystemStdio
     } {
         for sh in all_shells() {
             if !shell_available(sh) { continue }
@@ -118,6 +120,7 @@ test "e2e: zsh, fish, bash :suggest stays editable and never auto-executes" {
         std.sys.SystemFs
         std.sys.SystemProcess
         std.sys.Random.Live
+        std.sys.SystemStdio
     } {
         for sh in all_shells() {
             if !shell_available(sh) { continue }
@@ -151,6 +154,7 @@ test "e2e: zsh, fish, bash :commit draft and :commit --run in real git repo" {
         std.sys.SystemFs
         std.sys.SystemProcess
         std.sys.Random.Live
+        std.sys.SystemStdio
     } {
         for sh in all_shells() {
             if !shell_available(sh) { continue }
@@ -194,6 +198,7 @@ test "e2e: zsh, fish, bash Ctrl+Z detach, shell work, and :abort" {
         std.sys.SystemFs
         std.sys.SystemProcess
         std.sys.Random.Live
+        std.sys.SystemStdio
     } {
         for sh in all_shells() {
             if !shell_available(sh) { continue }
@@ -231,6 +236,7 @@ test "e2e: zsh commands (:new, :c -, :think, :i, :plan, :go, :help)" {
         std.sys.SystemFs
         std.sys.SystemProcess
         std.sys.Random.Live
+        std.sys.SystemStdio
     } {
         if !shell_available(.Zsh) { return () }
         let s = ShellSession.spawn(.Zsh, "hello", [])?
@@ -283,6 +289,7 @@ test "e2e: zsh, fish, bash invalid config safety keeps buffer unexecuted" {
         std.sys.SystemFs
         std.sys.SystemProcess
         std.sys.Random.Live
+        std.sys.SystemStdio
     } {
         for sh in all_shells() {
             if !shell_available(sh) { continue }
@@ -298,7 +305,7 @@ test "e2e: zsh, fish, bash invalid config safety keeps buffer unexecuted" {
             let off = s.mark()
             s.send_line(":; touch $sentinel")?
             let _ = s.wait_for_turn_after("not a valid", off, 10_000)?
-            let _ = s.wait_for("__pfx :; touch $sentinel", 5_000)?
+            let _ = s.wait_for_prompt_line("__pfx :; touch $sentinel", 5_000)?
             assert !((try std.sys.Fs.exists(sentinel)).ok() ?? false)
             s.cancel_line()?
             let ok = s.run_cmd("echo safe-recovery")?

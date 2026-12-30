@@ -118,3 +118,22 @@ guideline = "Review carefully."
     assert bad.diagnostics.len() == 1
     assert bad.diagnostics[0].path == "env.allowlist"
 }
+
+test "split_record_bytes preserves multibyte UTF-8 split across reads" {
+    // "café\n" = [0x63, 0x61, 0x66, 0xC3, 0xA9, 0x0A]
+    let chunk1: Vec<u8> = [0x63, 0x61, 0x66, 0xC3]
+    let s1 = split_record_bytes(chunk1.view_of())
+    assert s1.lines.is_empty()
+    assert s1.rest.len() == 4
+
+    let buf = s1.rest
+    buf.push(0xA9)
+    buf.push(0x0A)
+    buf.push(0x6F)
+    buf.push(0x6B)
+    let s2 = split_record_bytes(buf.view_of())
+    assert s2.lines.len() == 1
+    assert s2.lines[0] == "café"
+    assert s2.rest.len() == 2
+}
+

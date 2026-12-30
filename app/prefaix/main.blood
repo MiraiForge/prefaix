@@ -47,13 +47,10 @@ priv fn current_platform() -> prefaix.core.PlatformKind {
     }
 }
 
-priv fn current_uid(env: Map<str, str>) -> i64 {
-    match env.get_view("UID") {
-        .Some(v) => {
-            let p: Option<i64> = try std.num.parse_i64(v.to_owned())
-            p ?? 1000
-        }
-        .None => 1000
+priv fn current_uid() -> i64 {
+    match std.os.current_euid() {
+        .Some(uid) => uid.to_i64()
+        .None => 0
     }
 }
 
@@ -88,7 +85,7 @@ pub fn main() needs {
     for i in 1..argv.len() { rest.push(argv[i].clone()) }
 
     let home = match env.get_view("HOME") { .Some(v) => v.to_owned(), .None => "/" }
-    let paths_res = try prefaix.core.resolve_paths(env, home, current_uid(env), current_platform())
+    let paths_res = try prefaix.core.resolve_paths(env, home, current_uid(), current_platform())
     let .Ok(paths) = paths_res else {
         match paths_res {
             .Err(e) => {

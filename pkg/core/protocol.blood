@@ -60,6 +60,39 @@ pub fn split_records(buf: str) -> SplitRecords {
     SplitRecords { lines, rest: tail.to_owned() }
 }
 
+@derive(Eq, Show)
+pub struct SplitByteRecords {
+    pub lines: Vec<str>
+    pub rest: Vec<u8>
+}
+
+/// Splits raw bytes into complete UTF-8 records on LF (`0x0A`), stripping a trailing
+/// CR (`0x0D`) while retaining any incomplete trailing record bytes verbatim so
+/// multi-byte UTF-8 characters split across socket/pipe reads are never corrupted.
+pub fn split_record_bytes(buf: [u8]) -> SplitByteRecords {
+    let lines: Vec<str> = []
+    let n = buf.len()
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if buf[i] == 10u8 {
+            let end = if i > from && buf[i - 1] == 13u8 { i - 1 } else { i }
+            let seg = std.bytes.Bytes.with_capacity(end - from)
+            for j in from..end {
+                seg.push_byte(buf[j])
+            }
+            lines.push(std.text.from_utf8_lossy(seg.view_of()))
+            from = i + 1
+        }
+        i += 1
+    }
+    let rest: Vec<u8> = []
+    for j in from..n {
+        rest.push(buf[j])
+    }
+    SplitByteRecords { lines, rest }
+}
+
 @derive(Copy, Eq, Show)
 pub enum EditKind {
     Suggest

@@ -32,9 +32,10 @@ pub fn find_prefaix_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { prefa
     fail prefaix.core.PrefaixError.new(.Usage, "build/prefaix not found; run `blood build prefaix.main -o build/prefaix` before running E2E tests")
 }
 
-pub fn shell_available(shell: prefaix.core.ShellKind) -> bool needs { std.sys.Process } {
+pub fn shell_available(shell: prefaix.core.ShellKind) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let sh_bin = resolve_shell_bin(shell)
     let cmd = std.sys.Command {
-        program: shell.as_str(),
+        program: sh_bin,
         args: ["--version"],
         cwd: "",
         env: .None,
@@ -47,6 +48,10 @@ pub fn shell_available(shell: prefaix.core.ShellKind) -> bool needs { std.sys.Pr
         .Some(o) => match o.status { .Code { code } => code == 0u8, _ => false }
         .None => false
     }
+}
+
+priv fn log_e2e_err(msg: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe("[e2e] $msg\n")).ok()
 }
 
 priv fn shell_quote_posix(s: str) -> str {
@@ -74,7 +79,18 @@ priv fn run_chmod(mode: str, path: str) needs { std.sys.Process } {
     let _o: Option<std.sys.Output> = try std.sys.Process.run(cmd)
 }
 
-priv fn resolve_shell_bin(shell: prefaix.core.ShellKind) -> str needs { std.sys.Process } {
+priv fn resolve_shell_bin(shell: prefaix.core.ShellKind) -> str needs { std.sys.Fs, std.sys.Process } {
+    // On macOS, /bin/bash is Bash 3.2 (lacks READLINE_LINE / bind -x); prefer Homebrew bash/fish.
+    let preferred: Vec<str> = match shell {
+        .Bash => ["/opt/homebrew/bin/bash", "/usr/local/bin/bash"]
+        .Fish => ["/opt/homebrew/bin/fish", "/usr/local/bin/fish"]
+        .Zsh => []
+    }
+    for cand in preferred {
+        if (try std.sys.Fs.exists(cand)).ok() ?? false {
+            return cand.clone()
+        }
+    }
     let cmd = std.sys.Command {
         program: "/bin/sh",
         args: ["-c", "command -v ${shell.as_str()}"],
@@ -106,6 +122,7 @@ pub fn ShellSession.spawn(
     std.sys.Fs,
     std.sys.Process,
     std.sys.Random,
+    std.sys.Stdio,
 } fails { prefaix.core.PrefaixError } {
     let bin = find_prefaix_bin()?
     let tag = rand_hex()
@@ -140,6 +157,7 @@ pub fn ShellSession.spawn(
         ("XDG_CONFIG_HOME", cfg_dir.clone()),
         ("XDG_STATE_HOME", state_dir.clone()),
         ("XDG_CACHE_HOME", cache_dir.clone()),
+        ("XDG_DATA_HOME", std.path.join(home, "data")),
         ("PREFAIX_BACKEND", "fake"),
         ("PREFAIX_FAKE_SCENARIO", scenario.clone()),
         ("NO_COLOR", "1"),
@@ -152,16 +170,20 @@ pub fn ShellSession.spawn(
     match shell {
         .Zsh => {
             env_set.push(("ZDOTDIR", home.clone()))
-            let zshrc = "setopt NO_BEEP\nPROMPT='__pfx '\nRPROMPT=''\neval \"$$(prefaix init zsh)\"\n"
+            let zshrc = "setopt NO_BEEP\nbindkey -e\nPROMPT='__pfx '\nRPROMPT=''\neval \"$$(prefaix init zsh)\"\n"
             let _ = (try std.sys.write_text(std.path.join(home, ".zshrc"), zshrc)).ok()
+            // -d skips system /etc/zsh/* rc files (which may invoke compinit/prompts on Linux).
+            args.push("-d")
             args.push("-i")
         }
         .Fish => {
-            let fish_cfg_dir = std.path.join(cfg_dir, "fish")
-            let _ = (try std.sys.Fs.make_dir_all(fish_cfg_dir)).ok()
-            let fish_rc = "set -g fish_greeting ''\nfunction fish_prompt; printf '__pfx '; end\nfunction fish_right_prompt; end\nprefaix init fish | source\n"
-            let _ = (try std.sys.write_text(std.path.join(fish_cfg_dir, "config.fish"), fish_rc)).ok()
-            args.push("-i")
+            let fish_rc_path = std.path.join(home, "config.fish")
+            let fish_rc = "set -g fish_greeting ''\nfunction fish_prompt; printf '__pfx '; end\nfunction fish_right_prompt; end\nfunction fish_mode_prompt; end\nset -gx PAGER cat\nset -e fish_private_mode\nset -g fish_history prefaix_test\nprefaix init fish | source\n"
+            let _ = (try std.sys.write_text(fish_rc_path, fish_rc)).ok()
+            args.push("--no-config")
+            args.push("--interactive")
+            args.push("--init-command")
+            args.push("source '$fish_rc_path'")
         }
         .Bash => {
             let bashrc = std.path.join(home, ".bashrc")
@@ -181,7 +203,11 @@ pub fn ShellSession.spawn(
     }
     let spawned = match try pty.Pty.spawn(sh_bin, args.view_of(), opts) {
         .Ok(p) => move p
-        .Err(e) => fail prefaix.core.PrefaixError.new(.AgentError, "failed to spawn $sh_bin: $e")
+        .Err(e) => {
+            let msg = "failed to spawn $sh_bin: $e"
+            log_e2e_err(msg)
+            fail prefaix.core.PrefaixError.new(.AgentError, msg)
+        }
     }
 
     let sess = ShellSession {
@@ -204,6 +230,26 @@ pub fn ShellSession.pump(mut s: ShellSession, timeout_ms: u64) needs { pty.PtySy
     match try s.pty.read_within(mut buf, dur) {
         .Ok(n) if n > 0 => {
             s.term.feed(buf.view_of())
+            let evs: Vec<vt.Event> = []
+            s.term.drain_events(mut evs)
+            for ev in evs {
+                if ev is .Reply(reply) {
+                    // Never advertise Kitty keyboard protocol so fish 4.x stays in legacy key mode.
+                    let txt = std.text.from_utf8_lossy(reply.view_of())
+                    if !txt.starts_with("\x1b[?") || !txt.ends_with("u") {
+                        let _ = (try s.pty.write_all(reply.view_of())).ok()
+                    }
+                }
+            }
+            let chunk = std.text.from_utf8_lossy(buf.view_of())
+            if chunk.contains("\x1b]11;?") {
+                let r = std.bytes.of_str("\x1b]11;rgb:0000/0000/0000\x1b\\")
+                let _ = (try s.pty.write_all(r.view_of())).ok()
+            }
+            if chunk.contains("\x1b[>0q") {
+                let r = std.bytes.of_str("\x1bP>|prefaix-headless(1.0)\x1b\\")
+                let _ = (try s.pty.write_all(r.view_of())).ok()
+            }
         }
         _ => ()
     }
@@ -238,7 +284,7 @@ pub fn ShellSession.wait_for(
     mut s: ShellSession,
     needle: str,
     timeout_ms: u64,
-) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { prefaix.core.PrefaixError } {
+) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { prefaix.core.PrefaixError } {
     let start_ms = std.sys.Clock.now() / 1_000_000
     while true {
         let txt = s.screen_text()
@@ -247,7 +293,9 @@ pub fn ShellSession.wait_for(
         }
         let now_ms = std.sys.Clock.now() / 1_000_000
         if now_ms >= start_ms && (now_ms - start_ms) >= timeout_ms {
-            fail prefaix.core.PrefaixError.new(.AgentError, "timed out waiting for \"$needle\" in ${s.shell.as_str()}:\n$txt")
+            let msg = "timed out waiting for \"$needle\" in ${s.shell.as_str()}:\n$txt"
+            log_e2e_err(msg)
+            fail prefaix.core.PrefaixError.new(.AgentError, msg)
         }
         s.pump(25)
     }
@@ -271,7 +319,7 @@ pub fn ShellSession.wait_for_turn(
     mut s: ShellSession,
     needle: str,
     timeout_ms: u64,
-) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { prefaix.core.PrefaixError } {
+) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { prefaix.core.PrefaixError } {
     s.wait_for_turn_after(needle, 0, timeout_ms)?
 }
 
@@ -288,7 +336,30 @@ priv fn last_screen_line(txt: str) -> str {
     txt.clone()
 }
 
-pub fn ShellSession.cancel_line(mut s: ShellSession) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { prefaix.core.PrefaixError } {
+pub fn ShellSession.wait_for_prompt_line(
+    mut s: ShellSession,
+    needle: str,
+    timeout_ms: u64,
+) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { prefaix.core.PrefaixError } {
+    let start_ms = std.sys.Clock.now() / 1_000_000
+    while true {
+        let txt = s.screen_text()
+        let last = last_screen_line(txt)
+        if last.contains(needle) {
+            return txt
+        }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        if now_ms >= start_ms && (now_ms - start_ms) >= timeout_ms {
+            let msg = "timed out waiting for prompt line \"$needle\" in ${s.shell.as_str()}:\n$txt"
+            log_e2e_err(msg)
+            fail prefaix.core.PrefaixError.new(.AgentError, msg)
+        }
+        s.pump(25)
+    }
+    s.screen_text()
+}
+
+pub fn ShellSession.cancel_line(mut s: ShellSession) needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { prefaix.core.PrefaixError } {
     let start_ms = std.sys.Clock.now() / 1_000_000
     let last_send_ms: u64 = 0
     while true {
@@ -299,7 +370,9 @@ pub fn ShellSession.cancel_line(mut s: ShellSession) needs { pty.PtySys, std.os.
         }
         let now_ms = std.sys.Clock.now() / 1_000_000
         if now_ms >= start_ms && (now_ms - start_ms) >= 5_000 {
-            fail prefaix.core.PrefaixError.new(.AgentError, "timed out clearing prompt buffer in ${s.shell.as_str()}:\n$txt")
+            let msg = "timed out clearing prompt buffer in ${s.shell.as_str()}:\n$txt"
+            log_e2e_err(msg)
+            fail prefaix.core.PrefaixError.new(.AgentError, msg)
         }
         if last_send_ms == 0 || (now_ms >= last_send_ms && (now_ms - last_send_ms) >= 200) {
             s.send("\x05\x15\x0b")?
@@ -314,7 +387,7 @@ pub fn ShellSession.wait_for_turn_after(
     needle: str,
     after_offset: u64,
     timeout_ms: u64,
-) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { prefaix.core.PrefaixError } {
+) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { prefaix.core.PrefaixError } {
     let start_ms = std.sys.Clock.now() / 1_000_000
     while true {
         let txt = s.screen_text()
@@ -330,7 +403,9 @@ pub fn ShellSession.wait_for_turn_after(
         }
         let now_ms = std.sys.Clock.now() / 1_000_000
         if now_ms >= start_ms && (now_ms - start_ms) >= timeout_ms {
-            fail prefaix.core.PrefaixError.new(.AgentError, "timed out waiting for turn \"$needle\" in ${s.shell.as_str()}:\n$txt")
+            let msg = "timed out waiting for turn \"$needle\" in ${s.shell.as_str()}:\n$txt"
+            log_e2e_err(msg)
+            fail prefaix.core.PrefaixError.new(.AgentError, msg)
         }
         s.pump(25)
     }
@@ -340,7 +415,7 @@ pub fn ShellSession.wait_for_turn_after(
 pub fn ShellSession.run_cmd(
     mut s: ShellSession,
     cmd: str,
-) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { prefaix.core.PrefaixError } {
+) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { prefaix.core.PrefaixError } {
     s.seq += 1
     let n = s.seq
     let start_out = "__pfx_done_${n}_start"
