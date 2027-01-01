@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.version || github.ref_name }}
+  group: versioned-release
   cancel-in-progress: false
 
 jobs:
@@ -169,37 +169,61 @@ jobs:
           cat prefaix-*.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
-          # Create as draft first so failed asset uploads never publish an
-          # incomplete release or leave an orphan git tag blocking retries.
-          create_args=(
-            release create "$TAG"
-            prefaix-*.tar.gz SHA256SUMS.txt
-            --repo "$GH_REPO"
-            --target "$TARGET_SHA"
-            --title "prefaix ${TAG}"
-            --generate-notes
-            --draft
-          )
-          if [ -n "$PREV_VERSION_TAG" ]; then
-            create_args+=(--notes-start-tag "$PREV_VERSION_TAG")
-          fi
+          # Create a draft release via REST API to get its exact database ID so
+          # failure cleanup can only ever delete this run's draft, never an
+          # existing published release.
+          notes_payload="$(jq -cn \
+            --arg tag "$TAG" \
+            --arg target "$TARGET_SHA" \
+            --arg prev "$PREV_VERSION_TAG" \
+            'if $prev != "" then {tag_name: $tag, target_commitish: $target, previous_tag_name: $prev} else {tag_name: $tag, target_commitish: $target} end')"
+          notes_body="$(printf '%s' "$notes_payload" | gh api -X POST "repos/${GH_REPO}/releases/generate-notes" --input - --jq '.body')"
+
+          draft_prerelease=false
+          make_latest="true"
           if [ "$IS_PRERELEASE" = "true" ]; then
-            create_args+=(--prerelease)
+            draft_prerelease=true
+            make_latest="false"
           fi
 
-          if ! gh "${create_args[@]}"; then
-            gh release delete "$TAG" --repo "$GH_REPO" --yes >/dev/null 2>&1 || true
-            exit 1
-          fi
+          draft_id="$(jq -cn \
+            --arg tag "$TAG" \
+            --arg target "$TARGET_SHA" \
+            --arg name "prefaix ${TAG}" \
+            --arg body "$notes_body" \
+            --argjson pre "$draft_prerelease" \
+            '{tag_name: $tag, target_commitish: $target, name: $name, body: $body, draft: true, prerelease: $pre}' \
+            | gh api -X POST "repos/${GH_REPO}/releases" --input - --jq '.id')"
 
-          edit_args=(
-            release edit "$TAG"
-            --repo "$GH_REPO"
-            --draft=false
-          )
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            edit_args+=(--prerelease --latest=false)
-          else
-            edit_args+=(--latest=true)
-          fi
-          gh "${edit_args[@]}"
+          cleanup_draft() {
+            if [ -n "${draft_id:-}" ]; then
+              gh api -X DELETE "repos/${GH_REPO}/releases/${draft_id}" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_draft EXIT
+
+          upload_url="https://uploads.github.com/repos/${GH_REPO}/releases/${draft_id}/assets"
+          for asset in prefaix-*.tar.gz SHA256SUMS.txt; do
+            name="$(basename "$asset")"
+            ctype="application/gzip"
+            if [ "$name" = "SHA256SUMS.txt" ]; then
+              ctype="text/plain"
+            fi
+            curl -fsSL \
+              -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: ${ctype}" \
+              --data-binary "@${asset}" \
+              "${upload_url}?name=${name}" >/dev/null
+          done
+
+          # Publish the draft atomically once all assets are uploaded.
+          jq -cn \
+            --argjson pre "$draft_prerelease" \
+            --arg latest "$make_latest" \
+            '{draft: false, prerelease: $pre, make_latest: $latest}' \
+            | gh api -X PATCH "repos/${GH_REPO}/releases/${draft_id}" --input - >/dev/null
+          draft_id=""
+          trap - EXIT
