@@ -178,6 +178,13 @@ test "MarkdownStyler preserves embedded backticks in double-backtick inline code
     let full = "$a$b$tail"
     assert full.contains("\x1b[36mecho `date` \x1b[39m now")
     assert full.contains("\x1b[36m `x` \x1b[0m")
+
+    // Inline code ending right before newline must reset foreground color before the next line.
+    let md2 = MarkdownStyler.new(true, 80)
+    let line1 = md2.push("See `auth.ts`\nNext line\n")
+    let tail2 = md2.flush()
+    let full2 = "$line1$tail2"
+    assert full2 == "See \x1b[36mauth.ts\x1b[0m\nNext line\n"
 }
 
 test "Renderer resets thinking timer across separate thinking phases and clips long tool names and select dialogs" {

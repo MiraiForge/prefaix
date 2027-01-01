@@ -271,7 +271,11 @@ priv fn push_inline_byte(mut s: MarkdownStyler, b: u8, mut out: std.bytes.Bytes)
         if s.close_tick_run == s.inline_code_ticks {
             s.inline_code_ticks = 0
             s.close_tick_run = 0
-            if b != '\n' {
+            if b == '\n' {
+                if !s.in_heading && !s.in_quote && !s.in_bold && !s.in_italic {
+                    out.push_str(ESC_RESET)
+                }
+            } else {
                 restore_after_inline_code(s, mut out)
             }
             // Fall through to normal inline handling for `b` (including `\n` or `|`).

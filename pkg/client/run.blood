@@ -391,19 +391,20 @@ priv fn run_inline_dialog(
             }
             let _ = std.os.into_raw(move stdin_fd)
             if caps.in_place && line_count > 1 {
+                let clean_title = plain_text(title)
                 let summary = match resp {
-                    .Value { value } => "${paint(caps, ESC_GREEN, "✓")} ${paint(caps, ESC_DIM, "$title:")} $value\r\n"
-                    _ => "${paint(caps, ESC_DIM, "· $title: cancelled")}\r\n"
+                    .Value { value } => "${paint(caps, ESC_GREEN, "✓")} ${paint(caps, ESC_DIM, "$clean_title:")} ${plain_text(value)}\r\n"
+                    _ => "${paint(caps, ESC_DIM, "· $clean_title: cancelled")}\r\n"
                 }
                 let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe("\x1b8\r\x1b[J$ESC_SHOW_CURSOR$summary")).ok()
             }
             resp
         }
         .Confirm => {
-            let t_s = paint(caps, ESC_BOLD_CYAN, title)
+            let t_s = paint(caps, ESC_BOLD_CYAN, plain_text(title))
             let yn = paint(caps, ESC_CYAN, "[y/N]")
             let prompt = match message {
-                .Some(m) if !m.is_empty() => "$t_s — ${paint(caps, ESC_DIM, m)} $yn "
+                .Some(m) if !m.is_empty() => "$t_s — ${paint(caps, ESC_DIM, plain_text(m))} $yn "
                 _ => "$t_s $yn "
             }
             let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(crlf_if_raw(prompt, true))).ok()
@@ -412,9 +413,9 @@ priv fn run_inline_dialog(
             .Confirmed { confirmed: low == "y" || low == "yes" }
         }
         .Input => {
-            let t_s = paint(caps, ESC_BOLD_CYAN, title)
+            let t_s = paint(caps, ESC_BOLD_CYAN, plain_text(title))
             let prompt = match prefill {
-                .Some(pf) => "$t_s ${paint(caps, ESC_DIM, "[$pf]")} "
+                .Some(pf) => "$t_s ${paint(caps, ESC_DIM, "[${plain_text(pf)}]")} "
                 .None => "$t_s "
             }
             let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(crlf_if_raw(prompt, true))).ok()
