@@ -47,6 +47,7 @@ PREFAIX_INSTALL_LIB_ONLY=1
 . "$INSTALL_SH"
 
 assert_eq "$(normalize_version "0.1.0-beta.1")" "v0.1.0-beta.1" "normalize semver without v"
+assert_eq "$(normalize_version "0.1.0-rc-1")" "v0.1.0-rc-1" "normalize semver with hyphenated prerelease"
 assert_eq "$(normalize_version "v0.1.0")" "v0.1.0" "normalize semver with v"
 assert_eq "$(normalize_version "canary")" "canary" "normalize canary tag verbatim"
 
@@ -102,5 +103,16 @@ verify_sha256 "${_tmp}/prefaix-v0.1.0-beta.1-linux-x86_64.tar.gz" "$_got_sha"
 if ( verify_sha256 "${_tmp}/prefaix-v0.1.0-beta.1-linux-x86_64.tar.gz" "0000000000000000000000000000000000000000000000000000000000000000" ) >/dev/null 2>&1; then
   fail "expected verify_sha256 to reject mismatched digest"
 fi
+
+# Source-build version stamping updates app/prefaix/main.blood cleanly
+mkdir -p "${_tmp}/src/app/prefaix"
+cat > "${_tmp}/src/app/prefaix/main.blood" <<'EOF'
+namespace prefaix
+
+pub const VERSION: str = "0.1.0"
+EOF
+stamp_source_version "${_tmp}/src" "v0.1.0-beta.1"
+_stamped_line="$(grep '^pub const VERSION:' "${_tmp}/src/app/prefaix/main.blood")"
+assert_eq "$_stamped_line" 'pub const VERSION: str = "0.1.0-beta.1"' "stamp_source_version updates VERSION constant"
 
 printf 'ok: scripts/install.sh checks passed\n'

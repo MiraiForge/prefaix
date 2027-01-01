@@ -61,13 +61,27 @@ jobs:
             fi
           fi
 
-          release_exists="false"
-          if gh release view canary --repo "$GH_REPO" >/dev/null 2>&1; then
-            release_exists="true"
+          # Verify the canary release exists AND contains all 4 expected assets
+          # before allowing a skip (self-heals if a prior upload was interrupted).
+          release_complete="false"
+          release_json="$(gh release view canary --repo "$GH_REPO" --json isDraft,assets 2>/dev/null || true)"
+          if [ -n "$release_json" ]; then
+            complete_check="$(printf '%s' "$release_json" | jq -r '
+              (.isDraft == false) and
+              (([.assets[].name] | sort) == [
+                "SHA256SUMS.txt",
+                "prefaix-canary-linux-arm64.tar.gz",
+                "prefaix-canary-linux-x86_64.tar.gz",
+                "prefaix-canary-macos-arm64.tar.gz"
+              ])
+            ' 2>/dev/null || echo false)"
+            if [ "$complete_check" = "true" ]; then
+              release_complete="true"
+            fi
           fi
 
-          if [ "$FORCE" != "true" ] && [ "$release_exists" = "true" ] && [ "$last_sha" = "$TARGET_SHA" ]; then
-            echo "Canary is already up to date at ${TARGET_SHA}; skipping nightly publish."
+          if [ "$FORCE" != "true" ] && [ "$release_complete" = "true" ] && [ "$last_sha" = "$TARGET_SHA" ]; then
+            echo "Canary is already complete and up to date at ${TARGET_SHA}; skipping nightly publish."
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -84,7 +98,7 @@ jobs:
           short_sha="$(printf '%s' "$TARGET_SHA" | cut -c1-7)"
           version_string="${base_ver}-canary.${build_date}+${short_sha}"
 
-          prev_version_tag="$(gh api "repos/${GH_REPO}/releases?per_page=30" --jq '[.[] | select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+")))][0].tag_name // empty' 2>/dev/null || true)"
+          prev_version_tag="$(gh api "repos/${GH_REPO}/releases?per_page=30" 2>/dev/null | jq -r '[.[] | select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+")))][0].tag_name // empty' || true)"
 
           {
             echo "should_publish=true"
@@ -123,7 +137,7 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Update canary tag and publish prerelease
+      - name: Publish canary prerelease and advance canary tag on success
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -135,16 +149,6 @@ jobs:
           cd release-assets
           cat prefaix-canary-*.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-
-          if gh api "repos/${GH_REPO}/git/ref/tags/canary" >/dev/null 2>&1; then
-            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/canary" \
-              -f sha="$TARGET_SHA" \
-              -F force=true >/dev/null
-          else
-            gh api -X POST "repos/${GH_REPO}/git/refs" \
-              -f ref="refs/tags/canary" \
-              -f sha="$TARGET_SHA" >/dev/null
-          fi
 
           built_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           {
@@ -172,6 +176,8 @@ jobs:
 
           title="prefaix canary (${VERSION_STRING})"
           if gh release view canary --repo "$GH_REPO" >/dev/null 2>&1; then
+            # Upload all assets first; advance the canary tag only after every
+            # upload and release metadata update succeeds so failed runs retry.
             gh release upload canary prefaix-canary-*.tar.gz \
               --repo "$GH_REPO" \
               --clobber
@@ -183,15 +189,34 @@ jobs:
               --target "$TARGET_SHA" \
               --title "$title" \
               --notes-file notes.md \
+              --draft=false \
               --prerelease \
               --latest=false
+            if gh api "repos/${GH_REPO}/git/ref/tags/canary" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/canary" \
+                -f sha="$TARGET_SHA" \
+                -F force=true >/dev/null
+            else
+              gh api -X POST "repos/${GH_REPO}/git/refs" \
+                -f ref="refs/tags/canary" \
+                -f sha="$TARGET_SHA" >/dev/null
+            fi
           else
-            gh release create canary \
+            # Create as draft first, then publish atomically once all assets upload.
+            if ! gh release create canary \
               prefaix-canary-*.tar.gz SHA256SUMS.txt \
               --repo "$GH_REPO" \
               --target "$TARGET_SHA" \
               --title "$title" \
               --notes-file notes.md \
+              --prerelease \
+              --draft; then
+              gh release delete canary --repo "$GH_REPO" --yes >/dev/null 2>&1 || true
+              exit 1
+            fi
+            gh release edit canary \
+              --repo "$GH_REPO" \
+              --draft=false \
               --prerelease \
               --latest=false
           fi

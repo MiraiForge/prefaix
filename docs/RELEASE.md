@@ -55,12 +55,19 @@ smoke) passes.
 - Triggered intentionally via **Actions → Release → Run workflow**
   (`workflow_dispatch`, from `main` with `version` such as `0.1.0-beta.1` or
   `0.1.0`) or by pushing a `v*` semver tag.
-- Validates semver and refuses to overwrite an existing tag or GitHub Release.
+- Enforces three release safety gates before building or publishing:
+  - Explicit admin approval: the repository variable `APPROVED_RELEASE_VERSION`
+    must match the exact release version (verified in both `plan` and
+    `publish-release`; delete/clear the variable after publishing).
+  - Branch integrity: the target commit must be reachable from `main`
+    (`identical` or `ahead` when comparing `target_sha...main`).
+  - SemVer immutability: refuses to overwrite an existing tag or GitHub Release.
 - Stamps `VERSION` in `app/prefaix/main.blood` during the CI build so
-  `prefaix --version` reports the exact release version, creates an annotated
-  tag `v<version>` when dispatched manually, and publishes an immutable GitHub
-  Release (`--prerelease` for hyphenated versions like `v0.1.0-beta.1`,
-  `--latest` for stable `vX.Y.Z`).
+  `prefaix --version` reports the exact release version, creates the release as
+  a draft with all archives + `SHA256SUMS.txt` attached, and publishes
+  atomically (`--draft=false`, `--prerelease` for hyphenated versions like
+  `v0.1.0-beta.1`, `--latest` for stable `vX.Y.Z`) so an interrupted upload
+  never leaves an orphan tag or partial public release.
 - Used by default by `scripts/install.sh` and `scripts/install.ps1` (which
   prefer `/releases/latest` and fall back to the newest versioned `v*` release,
   skipping `canary`).
@@ -69,12 +76,13 @@ smoke) passes.
 
 - Runs nightly at `05:00 UTC` (and via `workflow_dispatch`, with an optional
   `force` flag) from `main`.
-- Automatically skips if `main` has no new commits since the previous `canary`
-  build.
+- Automatically skips only when `main` has no new commits since the previous
+  `canary` tag **and** all 4 expected release assets are present on the
+  `canary` release.
 - Runs full CI, stamps `VERSION` as `<base>-canary.YYYYMMDD+<short-sha>`,
-  force-moves the rolling `canary` tag to the verified commit, and updates the
-  rolling `canary` GitHub prerelease in place (uploading tarballs before
-  `SHA256SUMS.txt` so checksums remain consistent).
+  updates the rolling `canary` GitHub prerelease in place (uploading tarballs
+  before `SHA256SUMS.txt`), and advances the `canary` tag only after every
+  upload and metadata update succeeds.
 - Opt-in via `scripts/install.sh --canary` (`--channel canary`) or
   `scripts/install.ps1 -Canary` (`PREFAIX_CHANNEL=canary`).
 

@@ -561,6 +561,27 @@ ensure_blood() {
   BLOOD_BIN="${TMP_DIR}/blood/blood"
 }
 
+stamp_source_version() {
+  _src_root="$1"
+  _ver_raw="$2"
+  _ver="${_ver_raw#v}"
+  _main_file="${_src_root}/app/prefaix/main.blood"
+  [ -f "$_main_file" ] || return 0
+  if ! printf '%s' "$_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.+-]+)?$'; then
+    return 0
+  fi
+  _stamped="${_main_file}.stamp.$$"
+  awk -v ver="$_ver" '
+    !done && /^pub const VERSION: str = "[^"]*"$/ {
+      print "pub const VERSION: str = \"" ver "\""
+      done = 1
+      next
+    }
+    { print }
+  ' "$_main_file" > "$_stamped"
+  mv -f "$_stamped" "$_main_file"
+}
+
 install_from_source() {
   if ! command -v clang >/dev/null 2>&1; then
     printf 'Error: clang is required to build prefaix from source.\n' >&2
@@ -602,6 +623,9 @@ install_from_source() {
       )
     fi
     _source_label="source (${REPO}@${_ref})"
+    if [ -n "$VERSION" ] && [ "$VERSION" != "canary" ]; then
+      stamp_source_version "$_build_dir" "$VERSION"
+    fi
   fi
 
   _blood_dir="$(dirname "$BLOOD_BIN")"
