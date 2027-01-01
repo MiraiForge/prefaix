@@ -162,14 +162,37 @@ jobs:
           # fenced plain-text block so untrusted PR/commit text cannot inject
           # rendered Markdown links or images into the approver's Job Summary.
           if [ -n "$prev_version_tag" ]; then
-            commit_preview="$(gh api "repos/${GH_REPO}/compare/${prev_version_tag}...${TARGET_SHA}" \
-              --jq '.commits[] | "- " + (.sha[0:7]) + " " + (.commit.message | split("\n")[0] | gsub("\r"; ""))' 2>/dev/null || echo "(no commits)")"
+            if cmp_json="$(gh api "repos/${GH_REPO}/compare/${prev_version_tag}...${TARGET_SHA}")"; then
+              commit_preview="$(printf '%s' "$cmp_json" | jq -r '
+                (.commits | map("- " + (.sha[0:7]) + " " + (.commit.message | split("\n")[0] | gsub("\r"; "")))) as $lines
+                | if (.total_commits // ($lines | length)) > ($lines | length) then
+                    ($lines + ["... (truncated: showing \($lines | length) of \(.total_commits) commits)"]) | join("\n")
+                  else
+                    $lines | join("\n")
+                  end
+              ')"
+              if [ -z "$commit_preview" ]; then
+                commit_preview="(no new commits since ${prev_version_tag})"
+              fi
+            else
+              commit_preview="(unable to load commit list from GitHub API; inspect git log before approving)"
+            fi
           else
-            commit_preview="$(gh api "repos/${GH_REPO}/commits?sha=${TARGET_SHA}&per_page=30" \
-              --jq '.[] | "- " + (.sha[0:7]) + " " + (.commit.message | split("\n")[0] | gsub("\r"; ""))' 2>/dev/null || echo "(no commits)")"
-          fi
-          if [ -z "$commit_preview" ]; then
-            commit_preview="(no new commits since ${prev_version_tag:-start})"
+            if commits_json="$(gh api "repos/${GH_REPO}/commits?sha=${TARGET_SHA}&per_page=31")"; then
+              commit_preview="$(printf '%s' "$commits_json" | jq -r '
+                (.[0:30] | map("- " + (.sha[0:7]) + " " + (.commit.message | split("\n")[0] | gsub("\r"; "")))) as $lines
+                | if length > 30 then
+                    ($lines + ["... (truncated: showing 30 most recent commits)"]) | join("\n")
+                  else
+                    $lines | join("\n")
+                  end
+              ')"
+              if [ -z "$commit_preview" ]; then
+                commit_preview="(no commits found)"
+              fi
+            else
+              commit_preview="(unable to load commit list from GitHub API; inspect git log before approving)"
+            fi
           fi
           # Neutralize any run of 3+ backticks so untrusted text cannot break out of the code fence.
           safe_preview="$(printf '%s\n' "$commit_preview" | sed -E 's/`{3,}/[fence]/g')"
