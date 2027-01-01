@@ -922,12 +922,12 @@ pub fn run_client(
                         for cmd in cmds { all_names.push(command_alias(cmd)) }
                         let sug = prefaix.shells.suggestions(name, all_names)
                         if sug.is_empty() {
-                            write_err_line("prefaix: :$name is not a command. Use :help to see commands, or ': <text>' to send a prompt.")
+                            write_err_line("prefaix: :$name is not a command. Use :help to see commands, or ': <text>' (with a space) to send a prompt.")
                         } else {
                             let pref: Vec<str> = []
                             for s in sug { pref.push(":$s") }
                             let joined = std.text.join(pref, ", ")
-                            write_err_line("prefaix: :$name is not a command. Did you mean $joined?")
+                            write_err_line("prefaix: :$name is not a command. Did you mean $joined? Use ': <text>' (with a space) to send a prompt.")
                         }
                         let pj = std.text.join(persona_names, ", ")
                         write_err_line("Known personas: $pj. Use :<persona> <text>.")

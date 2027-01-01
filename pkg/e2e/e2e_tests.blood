@@ -281,6 +281,49 @@ test "e2e: zsh commands (:new, :c -, :think, :i, :plan, :go, :help)" {
     }
 }
 
+test "e2e: spaced short prompts work, zsh preserves typed line, tight typo hints space" {
+    provide {
+        pty.PtySys
+        std.os.Libc
+        std.sys.Clock.Live
+        std.sys.SystemEnv
+        std.sys.SystemFs
+        std.sys.SystemProcess
+        std.sys.Random.Live
+        std.sys.SystemStdio
+    } {
+        for sh in all_shells() {
+            if !shell_available(sh) { continue }
+            let s = ShellSession.spawn(sh, "hello", [])?
+            errdefer s.close()
+
+            s.send_line(": hi")?
+            let screen = s.wait_for_turn("Hello from the fake backend.", 15_000)?
+            assert screen.contains("Hello from the fake backend.")
+            if sh == .Zsh {
+                assert screen.contains("__pfx : hi")
+            }
+            let conv1 = s.run_cmd("printf '%s' \"$$PREFAIX_CONVERSATION_ID\"")?
+            assert conv1.starts_with("c_")
+
+            // Spaced prompt beginning with a command name stays a prompt in the same conversation.
+            let off_new = s.mark()
+            s.send_line(": new feature idea")?
+            let _ = s.wait_for_turn_after("Hello from the fake backend.", off_new, 15_000)?
+            let conv2 = s.run_cmd("printf '%s' \"$$PREFAIX_CONVERSATION_ID\"")?
+            assert conv2 == conv1
+
+            // Tight unknown name still errors with suggestion and space-after-colon hint.
+            let off_err = s.mark()
+            s.send_line(":hi")?
+            let err_screen = s.wait_for_turn_after("Use ': <text>' (with a space) to send a prompt.", off_err, 10_000)?
+            assert err_screen.contains("prefaix: :hi is not a command. Did you mean :i?")
+
+            s.close()
+        }
+    }
+}
+
 test "e2e: zsh, fish, bash invalid config safety keeps buffer unexecuted" {
     provide {
         pty.PtySys
