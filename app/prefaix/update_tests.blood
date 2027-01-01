@@ -1,0 +1,114 @@
+namespace prefaix
+
+test "update channel inference and precedence" {
+    assert infer_channel_from_version("0.1.0") == .Stable
+    assert infer_channel_from_version("0.1.0-beta.1") == .Stable
+    assert infer_channel_from_version("0.2.0-rc-1") == .Stable
+    assert infer_channel_from_version("0.1.0-canary.20270101+742a5b8") == .Canary
+    assert infer_channel_from_version("0.1.1-canary") == .Canary
+
+    // Priority: CLI flag > config/env > running binary version.
+    assert resolve_effective_channel(.None, .None, "0.1.0-beta.1") == .Stable
+    assert resolve_effective_channel(.None, .None, "0.1.0-canary.20270101+742a5b8") == .Canary
+    assert resolve_effective_channel(.None, .Some(.Canary), "0.1.0-beta.1") == .Canary
+    assert resolve_effective_channel(.Some(.Stable), .Some(.Canary), "0.1.0-canary.20270101+742a5b8") == .Stable
+}
+
+test "update repo slug, tag validation, and normalization" {
+    assert validate_repo_slug("MiraiForge/prefaix")
+    assert validate_repo_slug("org_1/my-repo.2")
+    assert !validate_repo_slug("prefaix")
+    assert !validate_repo_slug("a/b/c")
+    assert !validate_repo_slug("../evil")
+    assert !validate_repo_slug("org/..")
+    assert !validate_repo_slug("org/bad name")
+
+    assert is_versioned_release_tag("v0.1.0")
+    assert is_versioned_release_tag("v0.1.0-beta.1")
+    assert is_versioned_release_tag("v0.2.0-rc-1")
+    assert !is_versioned_release_tag("0.1.0")
+    assert !is_versioned_release_tag("v0.1.0-beta.01")
+    assert !is_versioned_release_tag("v0.1.0+meta")
+    assert !is_versioned_release_tag("canary")
+
+    assert is_canary_release_tag("canary")
+    assert is_canary_release_tag("canary-20270101-742a5b8")
+    assert is_canary_release_tag("canary-20270101-742a5b8-42")
+    assert !is_canary_release_tag("canary-202701-742a5b8")
+    assert !is_canary_release_tag("canary-20270101-ZZZZZZZ")
+    assert !is_canary_release_tag("v0.1.0-beta.1")
+
+    assert normalize_release_tag("0.1.0-beta.2") == "v0.1.0-beta.2"
+    assert normalize_release_tag("v0.1.0") == "v0.1.0"
+    assert normalize_release_tag("canary") == "canary"
+    assert normalize_release_tag("canary-20270101-742a5b8") == "canary-20270101-742a5b8"
+}
+
+test "update SemVer and canary version comparisons" {
+    // Stable channel SemVer 2.0 comparisons
+    assert compare_version_to_tag("0.1.0-beta.1", "v0.1.0-beta.1", .Stable) == .UpToDate
+    assert compare_version_to_tag("0.1.0-beta.2", "v0.1.0-beta.10", .Stable) == .UpdateAvailable
+    assert compare_version_to_tag("0.1.0-beta.1", "v0.1.0", .Stable) == .UpdateAvailable
+    assert compare_version_to_tag("0.1.0", "v0.1.0-beta.1", .Stable) == .NewerInstalled
+    assert compare_version_to_tag("0.2.0", "v0.1.9", .Stable) == .NewerInstalled
+
+    // Canary channel date + commit SHA comparisons
+    assert compare_version_to_tag("0.1.0-canary.20270101+742a5b8", "canary-20270101-742a5b8", .Canary) == .UpToDate
+    assert compare_version_to_tag("0.1.0-canary.20270101+742a5b8", "canary-20270101-742a5b8-5", .Canary) == .UpToDate
+    assert compare_version_to_tag("0.1.0-canary.20270101+190f2c2", "canary-20270101-742a5b8", .Canary) == .UpdateAvailable
+    assert compare_version_to_tag("0.1.0-canary.20270101+742a5b8", "canary-20270102-abcdef1", .Canary) == .UpdateAvailable
+    assert compare_version_to_tag("0.1.0-canary.20270105+abcdef1", "canary-20270101-742a5b8", .Canary) == .NewerInstalled
+
+    // Channel switches
+    assert compare_version_to_tag("0.1.0-beta.1", "canary-20270101-742a5b8", .Canary) == .ChannelSwitch
+    assert compare_version_to_tag("0.1.0-canary.20270101+742a5b8", "v0.1.0-beta.1", .Stable) == .ChannelSwitch
+}
+
+test "update Atom, JSON release discovery, and SHA256SUMS parsing" {
+    let atom = """
+<?xml version="1.0" encoding="UTF-8"?>
+<feed>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/MiraiForge/prefaix/releases/tag/canary-20270101-742a5b8"/>
+    <content type="html">&lt;link href=&quot;https://github.com/MiraiForge/prefaix/releases/tag/v9.9.9&quot;/&gt;</content>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/OtherOrg/prefaix/releases/tag/v8.8.8"/>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/MiraiForge/prefaix/releases/tag/v0.1.0-beta.1"/>
+  </entry>
+</feed>
+"""
+    assert pick_atom_release_tag(atom, "MiraiForge/prefaix", .Canary) == .Some("canary-20270101-742a5b8")
+    assert pick_atom_release_tag(atom, "MiraiForge/prefaix", .Stable) == .Some("v0.1.0-beta.1")
+
+    let json = """
+[
+  {"tag_name": "canary-20270102-aaaaaaa", "draft": true},
+  {"tag_name": "v0.2.0", "draft": true},
+  {"tag_name": "canary-20270101-742a5b8", "draft": false},
+  {"tag_name": "v0.1.0-beta.2", "draft": false},
+  {"tag_name": "canary", "draft": false}
+]
+"""
+    assert pick_json_release_tag(json, .Canary) == .Some("canary-20270101-742a5b8")
+    assert pick_json_release_tag(json, .Stable) == .Some("v0.1.0-beta.2")
+    assert json_array_has_elements(json)
+    assert !json_array_has_elements("[]")
+
+    let sample = std.bytes.of_str("prefaix-archive-payload\n")
+    let expected = sha256_hex(sample.view_of())
+    assert expected.len() == 64
+    let upper_expected = std.text.ascii_upper_str(expected)
+    let sums = "0000000000000000000000000000000000000000000000000000000000000000  prefaix-v0.1.0-beta.2-macos-arm64.tar.gz\n$upper_expected  *./prefaix-v0.1.0-beta.2-linux-x86_64.tar.gz\n"
+    assert extract_checksum_from_sums(sums, "prefaix-v0.1.0-beta.2-linux-x86_64.tar.gz") == .Some(expected)
+    assert extract_checksum_from_sums(sums, "missing.tar.gz") is .None
+
+    // Tarball member safety validation (blocks absolute paths and `..` traversal).
+    assert find_safe_tar_binary_member("prefaix\nLICENSE\nREADME.md\n") == .Some("prefaix")
+    assert find_safe_tar_binary_member("./prefaix\n./LICENSE\n") == .Some("./prefaix")
+    assert find_safe_tar_binary_member("LICENSE\nREADME.md\n") is .None
+    assert find_safe_tar_binary_member("prefaix\n../evil\n") is .None
+    assert find_safe_tar_binary_member("/etc/passwd\nprefaix\n") is .None
+}

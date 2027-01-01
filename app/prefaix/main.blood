@@ -12,6 +12,7 @@ usage:
   prefaix init zsh|fish|bash             print the shell integration
   prefaix setup [--shell <name>]        preview and install the rc line
   prefaix uninstall [--shell <name>]    remove the managed rc line
+  prefaix update [--check] [--canary]   update prefaix on its subscribed channel
   prefaix doctor                        diagnose this installation
   prefaix debug tap <conversation>      print a conversation's raw events
   prefaix --version                     print the version
@@ -162,6 +163,7 @@ pub fn main() needs {
         }
         "setup" => run_setup_or_uninstall(rest, env, false)
         "uninstall" => run_setup_or_uninstall(rest, env, true)
+        "update" => run_update_cmd(rest, VERSION, env, paths)
         "doctor" => {
             if !rest.is_empty() {
                 err_str("usage: prefaix doctor\n")

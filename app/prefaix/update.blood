@@ -1,0 +1,1110 @@
+namespace prefaix
+
+const DEFAULT_UPDATE_REPO: str = "MiraiForge/prefaix"
+
+const UPDATE_USAGE: str = r#"prefaix update — update prefaix to the latest release on your channel
+
+usage:
+  prefaix update [options]
+
+options:
+  --check                 check for an update without installing it
+  --channel <name>        release channel: stable or canary (default: current channel)
+  --canary                shorthand for --channel canary
+  --version <tag>         install a specific release tag (e.g. v0.1.0-beta.1 or canary-20270101-742a5b8)
+  --force                 reinstall even if already up to date
+  --repo <owner/name>     GitHub repository (default: MiraiForge/prefaix)
+  -h, --help              show this help text
+"#
+
+@derive(Copy, Eq, Show)
+pub enum UpdateComparison {
+    UpToDate
+    UpdateAvailable
+    NewerInstalled
+    ChannelSwitch
+}
+
+@derive(Eq, Show)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub prerelease: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct CanaryStamp {
+    pub date: str
+    pub sha: str
+    pub has_suffix: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum DownloaderKind {
+    Curl
+    WgetHttpsOnly
+    WgetPlain
+}
+
+priv fn is_ascii_lower_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_lower_hex(b) || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_repo_ident(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn validate_repo_slug(repo: str) -> bool {
+    let parts = repo.split("/")
+    if parts.len() != 2 { return false }
+    is_repo_ident(parts[0]) && is_repo_ident(parts[1])
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_valid_numeric_ident(s: str) -> bool {
+    if !is_all_digits(s) { return false }
+    if s.len() > 1 && s.byte(0) == '0' { return false }
+    true
+}
+
+priv fn is_valid_prerelease_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    if is_all_digits(s) && s.len() > 1 && s.byte(0) == '0' {
+        return false
+    }
+    true
+}
+
+/// Parses a SemVer 2.0 string (ignoring optional `+build` metadata).
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    let core_and_pre = match try raw.find("+") {
+        .Ok(plus_idx) => {
+            let v: view str = raw[0..plus_idx]
+            v.to_owned()
+        }
+        .Err(_) => raw.clone()
+    }
+    let (core_str, pre_opt): (str, Option<str>) = match try core_and_pre.find("-") {
+        .Ok(dash_idx) => {
+            let cv: view str = core_and_pre[0..dash_idx]
+            let core_owned = cv.to_owned()
+            let pv: view str = core_and_pre[dash_idx + 1..]
+            (core_owned, .Some(pv.to_owned()))
+        }
+        .Err(_) => (core_and_pre, .None)
+    }
+
+    let nums = core_str.split(".")
+    if nums.len() != 3 { return .None }
+    if !is_valid_numeric_ident(nums[0]) || !is_valid_numeric_ident(nums[1]) || !is_valid_numeric_ident(nums[2]) {
+        return .None
+    }
+    let maj_opt: Option<u64> = try std.num.parse_u64(nums[0])
+    let .Some(major) = maj_opt else { return .None }
+    let min_opt: Option<u64> = try std.num.parse_u64(nums[1])
+    let .Some(minor) = min_opt else { return .None }
+    let pat_opt: Option<u64> = try std.num.parse_u64(nums[2])
+    let .Some(patch) = pat_opt else { return .None }
+
+    let prerelease: Vec<str> = []
+    if pre_opt is .Some(pre_str) {
+        if pre_str.is_empty() { return .None }
+        for part in pre_str.split(".") {
+            if !is_valid_prerelease_ident(part) { return .None }
+            prerelease.push(part.clone())
+        }
+    }
+
+    .Some(SemVer { major, minor, patch, prerelease })
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_str_ascii(a: str, b: str) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Compares two SemVer 2.0 versions according to precedence rules (§11).
+pub fn compare_semver(a: SemVer, b: SemVer) -> Ordering {
+    let c_maj = cmp_u64(a.major, b.major)
+    if c_maj != .Equal { return c_maj }
+    let c_min = cmp_u64(a.minor, b.minor)
+    if c_min != .Equal { return c_min }
+    let c_pat = cmp_u64(a.patch, b.patch)
+    if c_pat != .Equal { return c_pat }
+
+    if a.prerelease.is_empty() && b.prerelease.is_empty() { return .Equal }
+    if a.prerelease.is_empty() { return .Greater }
+    if b.prerelease.is_empty() { return .Less }
+
+    let shared = if a.prerelease.len() < b.prerelease.len() { a.prerelease.len() } else { b.prerelease.len() }
+    for i in 0..shared {
+        let pa = a.prerelease[i]
+        let pb = b.prerelease[i]
+        if pa == pb { continue }
+        let da = is_all_digits(pa)
+        let db = is_all_digits(pb)
+        if da && db {
+            let na_opt: Option<u64> = try std.num.parse_u64(pa)
+            let nb_opt: Option<u64> = try std.num.parse_u64(pb)
+            let na = na_opt ?? 0
+            let nb = nb_opt ?? 0
+            let c = cmp_u64(na, nb)
+            if c != .Equal { return c }
+        } else if da {
+            return .Less
+        } else if db {
+            return .Greater
+        } else {
+            return cmp_str_ascii(pa, pb)
+        }
+    }
+    cmp_u64(a.prerelease.len(), b.prerelease.len())
+}
+
+/// Infers the subscribed release channel from the running binary's version string.
+pub fn infer_channel_from_version(version: str) -> prefaix.core.UpdateChannel {
+    if version.contains("-canary.") || version.ends_with("-canary") {
+        .Canary
+    } else {
+        .Stable
+    }
+}
+
+pub fn resolve_effective_channel(
+    cli: Option<prefaix.core.UpdateChannel>,
+    configured: Option<prefaix.core.UpdateChannel>,
+    version: str,
+) -> prefaix.core.UpdateChannel {
+    match cli {
+        .Some(c) => c
+        .None => match configured {
+            .Some(c) => c
+            .None => infer_channel_from_version(version)
+        }
+    }
+}
+
+/// Parses an immutable canary release tag (`canary-YYYYMMDD-<hexsha>[-<run>]`).
+pub fn parse_canary_tag(tag: str) -> Option<CanaryStamp> {
+    if !tag.starts_with("canary-") { return .None }
+    let rest_v: view str = tag[7..]
+    let rest = rest_v.to_owned()
+    let parts = rest.split("-")
+    if parts.len() != 2 && parts.len() != 3 { return .None }
+    let date = parts[0]
+    let sha = parts[1]
+    if date.len() != 8 || !is_all_digits(date) { return .None }
+    if sha.len() < 7 || sha.len() > 40 { return .None }
+    for i in 0..sha.len() {
+        if !is_ascii_lower_hex(sha.byte(i)) { return .None }
+    }
+    let has_suffix = parts.len() == 3
+    if has_suffix {
+        let suf = parts[2]
+        if suf.is_empty() || suf.len() > 12 || !is_all_digits(suf) { return .None }
+    }
+    .Some(CanaryStamp { date: date.clone(), sha: sha.clone(), has_suffix })
+}
+
+/// Parses a canary binary version string (`<base>-canary.<YYYYMMDD>+<hexsha>`).
+pub fn parse_canary_version(version: str) -> Option<CanaryStamp> {
+    let .Ok(idx) = try version.find("-canary.") else { return .None }
+    let after_v: view str = version[idx + 8..]
+    let after = after_v.to_owned()
+    let .Ok(plus_idx) = try after.find("+") else { return .None }
+    let date_v: view str = after[0..plus_idx]
+    let date = date_v.to_owned()
+    let sha_v: view str = after[plus_idx + 1..]
+    let sha = sha_v.to_owned()
+    if date.len() != 8 || !is_all_digits(date) { return .None }
+    if sha.len() < 7 || sha.len() > 40 { return .None }
+    for i in 0..sha.len() {
+        if !is_ascii_lower_hex(sha.byte(i)) { return .None }
+    }
+    .Some(CanaryStamp { date, sha, has_suffix: false })
+}
+
+pub fn is_versioned_release_tag(tag: str) -> bool {
+    if !tag.starts_with("v") || tag.contains("+") { return false }
+    let rest_v: view str = tag[1..]
+    parse_semver(rest_v.to_owned()) is .Some(_)
+}
+
+pub fn is_canary_release_tag(tag: str) -> bool {
+    tag == "canary" || parse_canary_tag(tag) is .Some(_)
+}
+
+pub fn normalize_release_tag(raw: str) -> str {
+    if raw == "canary" || raw.starts_with("canary-") || raw.starts_with("v") {
+        raw.clone()
+    } else {
+        "v$raw"
+    }
+}
+
+pub fn matches_channel_tag(tag: str, channel: prefaix.core.UpdateChannel) -> bool {
+    match channel {
+        .Stable => is_versioned_release_tag(tag)
+        .Canary => is_canary_release_tag(tag)
+    }
+}
+
+pub fn platform_target(os: std.os.Os, arch: std.os.CpuArch) -> Option<str> {
+    match (os, arch) {
+        (.Linux, .X86_64) => .Some("linux-x86_64")
+        (.Linux, .Aarch64) => .Some("linux-arm64")
+        (.MacOs, .Aarch64) => .Some("macos-arm64")
+        _ => .None
+    }
+}
+
+/// Compares the running version against a candidate release tag on `target_channel`.
+pub fn compare_version_to_tag(
+    current_version: str,
+    target_tag: str,
+    target_channel: prefaix.core.UpdateChannel,
+) -> UpdateComparison {
+    let current_channel = infer_channel_from_version(current_version)
+    if current_channel != target_channel {
+        return .ChannelSwitch
+    }
+    match target_channel {
+        .Stable => {
+            let target_ver = if target_tag.starts_with("v") {
+                let v: view str = target_tag[1..]
+                v.to_owned()
+            } else {
+                target_tag.clone()
+            }
+            if current_version == target_ver {
+                return .UpToDate
+            }
+            match (parse_semver(current_version), parse_semver(target_ver)) {
+                (.Some(cur), .Some(tgt)) => match compare_semver(tgt, cur) {
+                    .Equal => .UpToDate
+                    .Greater => .UpdateAvailable
+                    .Less => .NewerInstalled
+                }
+                _ => .UpdateAvailable
+            }
+        }
+        .Canary => {
+            match (parse_canary_version(current_version), parse_canary_tag(target_tag)) {
+                (.Some(cur), .Some(tgt)) => {
+                    let same_sha = cur.sha == tgt.sha || cur.sha.starts_with(tgt.sha) || tgt.sha.starts_with(cur.sha)
+                    if cur.date == tgt.date && same_sha {
+                        .UpToDate
+                    } else if tgt.date >= cur.date {
+                        .UpdateAvailable
+                    } else {
+                        .NewerInstalled
+                    }
+                }
+                _ => .UpdateAvailable
+            }
+        }
+    }
+}
+
+/// Extracts the first matching release tag from GitHub's public `releases.atom` XML feed.
+pub fn pick_atom_release_tag(
+    xml: str,
+    repo: str,
+    channel: prefaix.core.UpdateChannel,
+) -> Option<str> {
+    let marker = "href=\"https://github.com/$repo/releases/tag/"
+    let pos: u64 = 0
+    while pos < xml.len() {
+        let .Ok(link_start) = try xml.find_from("<link", pos) else { return .None }
+        let .Ok(link_end) = try xml.find_from(">", link_start) else { return .None }
+        let elem_v: view str = xml[link_start..link_end]
+        let elem = elem_v.to_owned()
+        if (try elem.find(marker)).ok() is .Some(m_idx) {
+            let tag_start = m_idx + marker.len()
+            if (try elem.find_from("\"", tag_start)).ok() is .Some(q_end) {
+                let tv: view str = elem[tag_start..q_end]
+                let tag = tv.to_owned()
+                if matches_channel_tag(tag, channel) {
+                    return .Some(tag)
+                }
+            }
+        }
+        pos = link_end + 1
+    }
+    .None
+}
+
+/// Extracts the first matching non-draft release tag from a GitHub `/releases` JSON array.
+pub fn pick_json_release_tag(
+    json: str,
+    channel: prefaix.core.UpdateChannel,
+) -> Option<str> {
+    let cur = std.json.Cursor.new(json)
+    while (try cur.next_elem()).ok() is .Some(el_opt) {
+        let .Some(el) = el_opt else { break }
+        let is_draft = (try el.bool_or("draft", false)).ok() ?? false
+        if is_draft { continue }
+        let tag_opt = (try el.opt_str("tag_name")).ok() ?? .None
+        if tag_opt is .Some(tag) {
+            if matches_channel_tag(tag, channel) {
+                return .Some(tag)
+            }
+        }
+    }
+    .None
+}
+
+pub fn json_array_has_elements(json: str) -> bool {
+    let cur = std.json.Cursor.new(json)
+    match try cur.next_elem() {
+        .Ok(.Some(_)) => true
+        _ => false
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Extracts the 64-hex lowercase SHA-256 digest for `archive_name` from `SHA256SUMS.txt`.
+pub fn extract_checksum_from_sums(sums_text: str, archive_name: str) -> Option<str> {
+    for raw_line in sums_text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let i: u64 = 0
+        while i < line.len() && !is_ascii_ws(line.byte(i)) { i += 1 }
+        let hv: view str = line[0..i]
+        let hash = hv.to_owned()
+        while i < line.len() && is_ascii_ws(line.byte(i)) { i += 1 }
+        if i >= line.len() { continue }
+        let fv: view str = line[i..]
+        let fname = fv.to_owned()
+        if fname.starts_with("*") {
+            let fv2: view str = fname[1..]
+            fname = fv2.to_owned()
+        }
+        if fname.starts_with("./") {
+            let fv3: view str = fname[2..]
+            fname = fv3.to_owned()
+        }
+        if fname != archive_name { continue }
+        if hash.len() != 64 { return .None }
+        for j in 0..64 {
+            if !is_ascii_hex(hash.byte(j)) { return .None }
+        }
+        return .Some(std.text.ascii_lower_str(hash))
+    }
+    .None
+}
+
+/// Inspects `tar -tzf` output, rejecting any path traversal or absolute paths,
+/// and returns the exact archive member name for the `prefaix` binary.
+pub fn find_safe_tar_binary_member(listing: str) -> Option<str> {
+    let found: Option<str> = .None
+    for raw_line in listing.lines() {
+        let entry = raw_line.trim()
+        if entry.is_empty() { continue }
+        if entry.starts_with("/") { return .None }
+        for seg in entry.split("/") {
+            if seg == ".." { return .None }
+        }
+        if entry == "prefaix" || entry == "./prefaix" {
+            found = .Some(entry.clone())
+        }
+    }
+    found
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_str(digest)
+}
+
+priv fn run_cmd_capture(
+    program: str,
+    args: Vec<str>,
+    env_entries: Vec<str>,
+    timeout_ns: u64,
+) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        env: .Some(env_entries.clone()),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns,
+    }
+    (try std.sys.Process.run_status(cmd)).ok()
+}
+
+priv fn output_ok(out: std.sys.Output) -> bool {
+    !out.timed_out && match out.status { .Code { code } => code == 0u8, _ => false }
+}
+
+priv fn detect_downloader(env_entries: Vec<str>) -> Option<DownloaderKind> needs { std.sys.Process } {
+    if run_cmd_capture("curl", ["--version"], env_entries, 5_000_000_000) is .Some(o) {
+        if output_ok(o) { return .Some(.Curl) }
+    }
+    if run_cmd_capture("wget", ["--help"], env_entries, 5_000_000_000) is .Some(o) {
+        if output_ok(o) {
+            if o.stdout.contains("--https-only") || o.stderr.contains("--https-only") {
+                return .Some(.WgetHttpsOnly)
+            }
+            return .Some(.WgetPlain)
+        }
+    }
+    .None
+}
+
+priv fn fetch_https_text(
+    dl: DownloaderKind,
+    url: str,
+    is_api: bool,
+    env_entries: Vec<str>,
+) -> Result<str, str> needs { std.sys.Process } {
+    if !url.starts_with("https://") {
+        return .Err("refusing non-HTTPS URL: $url")
+    }
+    let (prog, args): (str, Vec<str>) = match dl {
+        .Curl => {
+            let a: Vec<str> = [
+                "-fsSL",
+                "--proto", "=https",
+                "--tlsv1.2",
+                "-H", "User-Agent: prefaix-updater",
+            ]
+            if is_api {
+                a.push("-H")
+                a.push("Accept: application/vnd.github+json")
+            }
+            a.push(url.clone())
+            ("curl", move a)
+        }
+        .WgetHttpsOnly => {
+            let a: Vec<str> = [
+                "-q",
+                "--https-only",
+                "--secure-protocol=TLSv1_2",
+                "--user-agent=prefaix-updater",
+            ]
+            if is_api {
+                a.push("--header=Accept: application/vnd.github+json")
+            }
+            a.push("-O")
+            a.push("-")
+            a.push(url.clone())
+            ("wget", move a)
+        }
+        .WgetPlain => {
+            let a: Vec<str> = ["-q", "-O", "-", url.clone()]
+            ("wget", move a)
+        }
+    }
+    match run_cmd_capture(prog, args, env_entries, 30_000_000_000) {
+        .Some(out) if output_ok(out) => .Ok(out.stdout)
+        .Some(out) => {
+            let msg = out.stderr.trim()
+            if out.timed_out { .Err("request timed out for $url") }
+            else if msg.is_empty() { .Err("failed to fetch $url") }
+            else { .Err(msg) }
+        }
+        .None => .Err("could not invoke $prog")
+    }
+}
+
+priv fn download_https_file(
+    dl: DownloaderKind,
+    url: str,
+    dest_path: str,
+    env_entries: Vec<str>,
+) -> Result<(), str> needs { std.sys.Process } {
+    if !url.starts_with("https://") {
+        return .Err("refusing non-HTTPS URL: $url")
+    }
+    let (prog, args): (str, Vec<str>) = match dl {
+        .Curl => (
+            "curl",
+            [
+                "-fsSL",
+                "--proto", "=https",
+                "--tlsv1.2",
+                "-H", "User-Agent: prefaix-updater",
+                "-o", dest_path.clone(),
+                url.clone(),
+            ],
+        )
+        .WgetHttpsOnly => (
+            "wget",
+            [
+                "-q",
+                "--https-only",
+                "--secure-protocol=TLSv1_2",
+                "--user-agent=prefaix-updater",
+                "-O", dest_path.clone(),
+                url.clone(),
+            ],
+        )
+        .WgetPlain => (
+            "wget",
+            ["-q", "-O", dest_path.clone(), url.clone()],
+        )
+    }
+    match run_cmd_capture(prog, args, env_entries, 120_000_000_000) {
+        .Some(out) if output_ok(out) => .Ok(())
+        .Some(out) => {
+            let msg = out.stderr.trim()
+            if out.timed_out { .Err("download timed out for $url") }
+            else if msg.is_empty() { .Err("failed to download $url") }
+            else { .Err(msg) }
+        }
+        .None => .Err("could not invoke $prog")
+    }
+}
+
+priv fn resolve_latest_redirect_tag(
+    dl: DownloaderKind,
+    repo: str,
+    env_entries: Vec<str>,
+) -> Option<str> needs { std.sys.Process } {
+    if dl != .Curl { return .None }
+    let url = "https://github.com/$repo/releases/latest"
+    let args: Vec<str> = [
+        "-fsSL",
+        "-o", std.os.NULL_DEVICE,
+        "-w", "%{url_effective}",
+        "--proto", "=https",
+        "--tlsv1.2",
+        "-H", "User-Agent: prefaix-updater",
+        url,
+    ]
+    let .Some(out) = run_cmd_capture("curl", args, env_entries, 20_000_000_000) else { return .None }
+    if !output_ok(out) { return .None }
+    let eff = out.stdout.trim()
+    let prefix = "https://github.com/$repo/releases/tag/"
+    if !eff.starts_with(prefix) { return .None }
+    let after_v: view str = eff[prefix.len()..]
+    let cand = after_v.to_owned()
+    if (try cand.find("?")).ok() is .Some(q) {
+        let cv: view str = cand[0..q]
+        cand = cv.to_owned()
+    }
+    if (try cand.find("#")).ok() is .Some(h) {
+        let cv: view str = cand[0..h]
+        cand = cv.to_owned()
+    }
+    if is_versioned_release_tag(cand) { .Some(cand) } else { .None }
+}
+
+/// Resolves the newest published release tag for `channel`.
+/// Returns `.Ok(.Some(tag))` on match, `.Ok(.None)` if no release exists,
+/// or `.Err(reason)` if network / API lookup failed.
+priv fn resolve_channel_tag(
+    dl: DownloaderKind,
+    repo: str,
+    channel: prefaix.core.UpdateChannel,
+    env_entries: Vec<str>,
+) -> Result<Option<str>, str> needs { std.sys.Process } {
+    // 1. Stable channel: prefer github.com/releases/latest redirect (zero API rate limit).
+    if channel == .Stable {
+        if resolve_latest_redirect_tag(dl, repo, env_entries) is .Some(tag) {
+            return .Ok(.Some(tag))
+        }
+    }
+
+    // 2. Check GitHub's public releases.atom feed (zero API rate limit; includes prereleases and canaries).
+    let atom_url = "https://github.com/$repo/releases.atom"
+    if fetch_https_text(dl, atom_url, false, env_entries) is .Ok(xml) {
+        if pick_atom_release_tag(xml, repo, channel) is .Some(tag) {
+            return .Ok(.Some(tag))
+        }
+    }
+
+    // 3. Fall back to paginated GitHub Releases API (up to 1,000 releases).
+    let page: u64 = 1
+    while page <= 10 {
+        let api_url = "https://api.github.com/repos/$repo/releases?per_page=100&page=$page"
+        match fetch_https_text(dl, api_url, true, env_entries) {
+            .Ok(json) => {
+                if pick_json_release_tag(json, channel) is .Some(tag) {
+                    return .Ok(.Some(tag))
+                }
+                if !json_array_has_elements(json) {
+                    return .Ok(.None)
+                }
+            }
+            .Err(reason) => return .Err(reason)
+        }
+        page += 1
+    }
+    .Ok(.None)
+}
+
+priv fn rand_hex_suffix() -> str needs { std.sys.Random } {
+    match try std.sys.Random.bytes(8) {
+        .Ok(raw) => std.enc.hex_str(raw.view_of())
+        .Err(_) => "0000000000000000"
+    }
+}
+
+priv fn resolve_self_binary() -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let .Ok(self_raw) = try std.sys.Process.self_path() else {
+        return .Err("could not determine the path of the running prefaix binary")
+    }
+    let target = self_raw.clone()
+    if (try std.sys.Fs.lstat(self_raw)).ok() is .Some(lst) {
+        if lst.kind == .Symlink {
+            match try std.sys.Fs.resolve(self_raw) {
+                .Ok(real) => { target = real }
+                .Err(_) => return .Err("prefaix binary symlink could not be resolved: $self_raw")
+            }
+        }
+    }
+    let .Ok(st) = try std.sys.Fs.stat(target) else {
+        return .Err("could not inspect prefaix binary at $target")
+    }
+    if st.kind != .File {
+        return .Err("prefaix binary path is not a regular file: $target")
+    }
+    .Ok(target)
+}
+
+priv fn stop_running_daemon_quietly(
+    paths: prefaix.core.PrefaixPaths,
+    version: str,
+    env: Map<str, str>,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } {
+    let sock_exists = (try std.sys.Fs.exists(paths.socket)).ok() ?? false
+    if !sock_exists { return false }
+    match try prefaix.client.connect_daemon(paths, version, env, false) {
+        .Ok(client) => {
+            let ok = (try client.call("daemon.stop", "{}")).is_ok()
+            client.close()
+            ok
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn write_staged_binary(
+    stage_path: str,
+    bytes: [u8],
+    env_entries: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let os_path = std.path.OsPath.from_str(stage_path)
+    let fd_res = try std.sys.Fs.open_mode_os(os_path, .CreateNew, 0o755u32)
+    let fd = match move fd_res {
+        .Ok(f) => move f
+        .Err(e) => return .Err("cannot create staged binary at $stage_path: ${e.kind.message()}")
+    }
+    let write_res = try std.sys.Fs.write_all(fd, bytes)
+    let sync_res: Result<(), std.sys.IoError> = if write_res.is_ok() { try std.sys.Fs.sync(fd, .Ordered) } else { .Ok(()) }
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    if write_res is .Err(e) {
+        let _ = (try std.sys.Fs.remove(stage_path)).ok()
+        return .Err("failed writing staged binary at $stage_path: ${e.kind.message()}")
+    }
+    if sync_res is .Err(e) {
+        let _ = (try std.sys.Fs.remove(stage_path)).ok()
+        return .Err("failed flushing staged binary at $stage_path: ${e.kind.message()}")
+    }
+    // Ensure 0755 permissions even under a restrictive umask.
+    let _ = run_cmd_capture("chmod", ["0755", stage_path.clone()], env_entries, 5_000_000_000)
+    .Ok(())
+}
+
+pub fn run_update_cmd(
+    argv: Vec<str>,
+    version: str,
+    env: Map<str, str>,
+    paths: prefaix.core.PrefaixPaths,
+) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Unix,
+} {
+    let check_only = false
+    let force = false
+    let cli_channel: Option<prefaix.core.UpdateChannel> = .None
+    let version_arg: Option<str> = .None
+    let repo = DEFAULT_UPDATE_REPO.clone()
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let tok = argv[i]
+        if tok == "-h" || tok == "--help" {
+            out_str(UPDATE_USAGE)
+            return prefaix.core.EXIT_OK
+        } else if tok == "--check" {
+            check_only = true
+            i += 1
+        } else if tok == "--force" || tok == "-f" {
+            force = true
+            i += 1
+        } else if tok == "--canary" {
+            cli_channel = .Some(.Canary)
+            i += 1
+        } else if tok == "--channel" {
+            if i + 1 >= argv.len() {
+                err_str("prefaix update: --channel requires a value (stable or canary).\n")
+                return prefaix.core.EXIT_USAGE
+            }
+            match prefaix.core.update_channel_from_str(argv[i + 1]) {
+                .Some(ch) => { cli_channel = .Some(ch) }
+                .None => {
+                    err_str("prefaix update: invalid channel \"${argv[i + 1]}\" (expected stable or canary).\n")
+                    return prefaix.core.EXIT_USAGE
+                }
+            }
+            i += 2
+        } else if tok.starts_with("--channel=") {
+            let v: view str = tok[10..]
+            let raw_ch = v.to_owned()
+            match prefaix.core.update_channel_from_str(raw_ch) {
+                .Some(ch) => { cli_channel = .Some(ch) }
+                .None => {
+                    err_str("prefaix update: invalid channel \"$raw_ch\" (expected stable or canary).\n")
+                    return prefaix.core.EXIT_USAGE
+                }
+            }
+            i += 1
+        } else if tok == "--version" {
+            if i + 1 >= argv.len() {
+                err_str("prefaix update: --version requires a release tag.\n")
+                return prefaix.core.EXIT_USAGE
+            }
+            version_arg = .Some(argv[i + 1].clone())
+            i += 2
+        } else if tok.starts_with("--version=") {
+            let v: view str = tok[10..]
+            version_arg = .Some(v.to_owned())
+            i += 1
+        } else if tok == "--repo" {
+            if i + 1 >= argv.len() {
+                err_str("prefaix update: --repo requires owner/name.\n")
+                return prefaix.core.EXIT_USAGE
+            }
+            repo = argv[i + 1].clone()
+            i += 2
+        } else if tok.starts_with("--repo=") {
+            let v: view str = tok[7..]
+            repo = v.to_owned()
+            i += 1
+        } else {
+            err_str("prefaix update: unknown argument \"$tok\".\n\n$UPDATE_USAGE")
+            return prefaix.core.EXIT_USAGE
+        }
+    }
+
+    if !validate_repo_slug(repo) {
+        err_str("prefaix update: invalid repository \"$repo\" (expected owner/name).\n")
+        return prefaix.core.EXIT_USAGE
+    }
+
+    // Read config (non-fatal if file missing; fail on invalid config to match other subcommands).
+    let home = match env.get_view("HOME") { .Some(v) => v.to_owned(), .None => "/" }
+    let cfg_opt: Option<str> = try std.sys.Fs.read_text(paths.config_file)
+    let resolved_cfg = prefaix.core.resolve_config(cfg_opt ?? "", env, home)
+    if !resolved_cfg.diagnostics.is_empty() {
+        err_str("${prefaix.core.format_diagnostic(resolved_cfg.diagnostics[0], paths.config_file)}\n")
+        err_str("Run `prefaix config check` for the full list.\n")
+        return prefaix.core.EXIT_USAGE
+    }
+    let configured_channel = resolved_cfg.config.update.channel
+
+    // Validate explicit --version + --channel combinations.
+    let explicit_tag: Option<str> = .None
+    let effective_channel = resolve_effective_channel(cli_channel, configured_channel, version)
+    if version_arg is .Some(raw_v) {
+        if raw_v.is_empty() || raw_v.contains("/") || raw_v.contains("..") || raw_v.contains(" ") || raw_v.contains("\t") {
+            err_str("prefaix update: invalid version tag \"$raw_v\".\n")
+            return prefaix.core.EXIT_USAGE
+        }
+        let norm = normalize_release_tag(raw_v)
+        if norm == "canary" {
+            if cli_channel == .Some(.Stable) {
+                err_str("prefaix update: cannot combine --channel stable with --version canary.\n")
+                return prefaix.core.EXIT_USAGE
+            }
+            effective_channel = .Canary
+        } else if is_canary_release_tag(norm) {
+            if cli_channel == .Some(.Stable) {
+                err_str("prefaix update: cannot combine --channel stable with canary version \"$norm\".\n")
+                return prefaix.core.EXIT_USAGE
+            }
+            effective_channel = .Canary
+            explicit_tag = .Some(norm)
+        } else if is_versioned_release_tag(norm) {
+            if cli_channel == .Some(.Canary) {
+                err_str("prefaix update: cannot combine --canary / --channel canary with --version \"$norm\".\n")
+                return prefaix.core.EXIT_USAGE
+            }
+            effective_channel = .Stable
+            explicit_tag = .Some(norm)
+        } else {
+            err_str("prefaix update: invalid version tag \"$raw_v\" (expected e.g. v0.1.0-beta.1 or canary-20270101-742a5b8).\n")
+            return prefaix.core.EXIT_USAGE
+        }
+    }
+
+    // Detect host platform target.
+    let .Some(arch) = std.os.host_arch() else {
+        err_str("prefaix update: could not detect host CPU architecture.\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+    let .Some(target) = platform_target(std.os.target(), arch) else {
+        err_str("prefaix update: no prebuilt release binaries are published for this platform; build from source instead.\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+
+    let env_entries = prefaix.context.env_to_entries(env)
+    let .Some(dl) = detect_downloader(env_entries) else {
+        err_str("prefaix update: either curl or wget is required to check for and download updates.\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+
+    let explicit_pin = explicit_tag is .Some(_)
+    let target_tag = match explicit_tag {
+        .Some(t) => t.clone()
+        .None => match resolve_channel_tag(dl, repo, effective_channel, env_entries) {
+            .Ok(.Some(t)) => t
+            .Ok(.None) => {
+                err_str("prefaix update: no published release found on the ${effective_channel.as_str()} channel for $repo.\n")
+                return prefaix.core.EXIT_AGENT_ERROR
+            }
+            .Err(reason) => {
+                err_str("prefaix update: could not resolve latest ${effective_channel.as_str()} release for $repo: $reason\n")
+                err_str("If GitHub API is rate-limited, pass --version <tag> directly.\n")
+                return prefaix.core.EXIT_AGENT_ERROR
+            }
+        }
+    }
+
+    let cmp = compare_version_to_tag(version, target_tag, effective_channel)
+
+    if check_only {
+        match cmp {
+            .UpToDate => out_str("prefaix $version is up to date (${effective_channel.as_str()} channel, $target_tag).\n")
+            .NewerInstalled => out_str("prefaix $version is newer than $target_tag (${effective_channel.as_str()} channel).\n")
+            .ChannelSwitch => {
+                let cur_ch = infer_channel_from_version(version)
+                out_str("Channel switch available: ${cur_ch.as_str()} ($version) -> ${effective_channel.as_str()} ($target_tag)\n")
+                if cli_channel is .Some(_) {
+                    out_str("Run `prefaix update --channel ${effective_channel.as_str()}` to switch.\n")
+                } else {
+                    out_str("Run `prefaix update` to switch.\n")
+                }
+            }
+            .UpdateAvailable => {
+                out_str("Update available (${effective_channel.as_str()} channel): $version -> $target_tag\n")
+                out_str("Run `prefaix update` to install.\n")
+            }
+        }
+        return prefaix.core.EXIT_OK
+    }
+
+    if !force {
+        if cmp == .UpToDate {
+            out_str("prefaix $version is already up to date (${effective_channel.as_str()} channel, $target_tag).\n")
+            return prefaix.core.EXIT_OK
+        }
+        if cmp == .NewerInstalled && !explicit_pin {
+            out_str("prefaix $version is already newer than $target_tag (${effective_channel.as_str()} channel). Pass --force to reinstall.\n")
+            return prefaix.core.EXIT_OK
+        }
+    }
+
+    let target_bin = match resolve_self_binary() {
+        .Ok(p) => p
+        .Err(msg) => {
+            err_str("prefaix update: $msg\n")
+            return prefaix.core.EXIT_AGENT_ERROR
+        }
+    }
+    let .Ok(install_dir) = try std.path.parent(target_bin) else {
+        err_str("prefaix update: could not determine parent directory for $target_bin\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+
+    let pid = std.sys.Process.pid()
+    let suffix = rand_hex_suffix()
+    let tmp_base = match env.get_view("TMPDIR") {
+        .Some(v) => {
+            let s = v.to_owned()
+            if s.is_empty() { "/tmp" } else { s }
+        }
+        .None => "/tmp"
+    }
+    let tmp_dir = std.path.join(tmp_base, "prefaix-update-$pid-$suffix")
+    if (try std.sys.Fs.create_dir_mode(tmp_dir, 0o700u32)).is_err() {
+        err_str("prefaix update: could not create temporary directory $tmp_dir\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+    defer { let _ = (try std.sys.Fs.remove_tree(tmp_dir)).ok() }
+
+    let archive_name = "prefaix-$target_tag-$target.tar.gz"
+    let base_url = "https://github.com/$repo/releases/download/$target_tag"
+    let sums_path = std.path.join(tmp_dir, "SHA256SUMS.txt")
+    let archive_path = std.path.join(tmp_dir, archive_name)
+
+    out_str("Downloading prefaix $target_tag ($target, ${effective_channel.as_str()} channel)...\n")
+    if download_https_file(dl, "$base_url/SHA256SUMS.txt", sums_path, env_entries) is .Err(reason) {
+        err_str("prefaix update: failed downloading SHA256SUMS.txt for $target_tag: $reason\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+    let sums_opt: Option<str> = try std.sys.Fs.read_text(sums_path)
+    let .Some(sums_text) = sums_opt else {
+        err_str("prefaix update: could not read downloaded SHA256SUMS.txt\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+    let .Some(expected_sha) = extract_checksum_from_sums(sums_text, archive_name) else {
+        err_str("prefaix update: SHA256SUMS.txt for $target_tag does not contain a checksum for $archive_name\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+
+    if download_https_file(dl, "$base_url/$archive_name", archive_path, env_entries) is .Err(reason) {
+        err_str("prefaix update: failed downloading $archive_name: $reason\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+
+    out_str("Verifying SHA-256 checksum...\n")
+    let .Ok(archive_bytes) = try std.sys.Fs.read(archive_path) else {
+        err_str("prefaix update: could not read downloaded archive $archive_path\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+    let actual_sha = sha256_hex(archive_bytes.view_of())
+    if actual_sha != expected_sha {
+        err_str("prefaix update: SHA-256 mismatch for $archive_name (expected $expected_sha, got $actual_sha).\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+
+    let list_out = run_cmd_capture("tar", ["-tzf", archive_path.clone()], env_entries, 15_000_000_000)
+    let member = match list_out {
+        .Some(o) if output_ok(o) => match find_safe_tar_binary_member(o.stdout) {
+            .Some(m) => m
+            .None => {
+                err_str("prefaix update: archive $archive_name failed safety check or did not contain a prefaix binary.\n")
+                return prefaix.core.EXIT_AGENT_ERROR
+            }
+        }
+        .Some(o) => {
+            err_str("prefaix update: failed to inspect $archive_name: ${o.stderr.trim()}\n")
+            return prefaix.core.EXIT_AGENT_ERROR
+        }
+        .None => {
+            err_str("prefaix update: tar is required to extract release archives.\n")
+            return prefaix.core.EXIT_AGENT_ERROR
+        }
+    }
+
+    let extract_dir = std.path.join(tmp_dir, "extract")
+    if (try std.sys.Fs.create_dir_mode(extract_dir, 0o700u32)).is_err() {
+        err_str("prefaix update: could not create extraction directory $extract_dir\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+    let tar_out = run_cmd_capture("tar", ["-xzf", archive_path, "-C", extract_dir.clone(), member], env_entries, 30_000_000_000)
+    match tar_out {
+        .Some(o) if output_ok(o) => ()
+        .Some(o) => {
+            err_str("prefaix update: failed to extract $archive_name: ${o.stderr.trim()}\n")
+            return prefaix.core.EXIT_AGENT_ERROR
+        }
+        .None => {
+            err_str("prefaix update: tar is required to extract release archives.\n")
+            return prefaix.core.EXIT_AGENT_ERROR
+        }
+    }
+
+    let extracted_bin = std.path.join(extract_dir, "prefaix")
+    let .Ok(ext_lstat) = try std.sys.Fs.lstat(extracted_bin) else {
+        err_str("prefaix update: archive $archive_name did not contain a prefaix binary.\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+    if ext_lstat.kind != .File {
+        err_str("prefaix update: archive entry prefaix is not a regular file.\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+    let .Ok(new_bin_bytes) = try std.sys.Fs.read(extracted_bin) else {
+        err_str("prefaix update: could not read extracted prefaix binary.\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+
+    // Stage on the same filesystem as target_bin for atomic POSIX rename.
+    let stage_path = std.path.join(install_dir, ".prefaix.update.$pid.$suffix")
+    if write_staged_binary(stage_path, new_bin_bytes.view_of(), env_entries) is .Err(reason) {
+        err_str("prefaix update: $reason\n")
+        err_str("Check write permissions on $install_dir (or re-run with sudo if installed system-wide).\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+
+    // Smoke-verify the staged binary executes cleanly on this machine before swapping.
+    let new_ver = match run_cmd_capture(stage_path, ["--version"], env_entries, 5_000_000_000) {
+        .Some(o) if output_ok(o) && !o.stdout.trim().is_empty() => o.stdout.trim()
+        .Some(o) => {
+            let _ = (try std.sys.Fs.remove(stage_path)).ok()
+            err_str("prefaix update: downloaded binary failed --version verification: ${o.stderr.trim()}\n")
+            return prefaix.core.EXIT_AGENT_ERROR
+        }
+        .None => {
+            let _ = (try std.sys.Fs.remove(stage_path)).ok()
+            err_str("prefaix update: could not execute downloaded binary for verification.\n")
+            return prefaix.core.EXIT_AGENT_ERROR
+        }
+    }
+
+    if (try std.sys.Fs.rename(stage_path, target_bin)).is_err() {
+        let _ = (try std.sys.Fs.remove(stage_path)).ok()
+        err_str("prefaix update: failed to replace $target_bin (check permissions on $install_dir).\n")
+        return prefaix.core.EXIT_AGENT_ERROR
+    }
+    let _ = (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(install_dir))).ok()
+
+    let stopped_daemon = stop_running_daemon_quietly(paths, version, env)
+
+    out_str("Updated prefaix: $version -> $new_ver ($target_tag, ${effective_channel.as_str()} channel)\n")
+    out_str("Binary: $target_bin\n")
+    if stopped_daemon {
+        out_str("Stopped running daemon (the next prompt will start the new version).\n")
+    }
+    if configured_channel is .Some(cfg_ch) {
+        if effective_channel != cfg_ch {
+            out_str("Note: update.channel is set to \"${cfg_ch.as_str()}\" in config/env; update or remove it to stay on ${effective_channel.as_str()}.\n")
+        }
+    }
+    out_str("Open a new shell (or run `exec $$SHELL`) to reload the shell integration.\n")
+    prefaix.core.EXIT_OK
+}

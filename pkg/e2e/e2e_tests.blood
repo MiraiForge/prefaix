@@ -502,3 +502,200 @@ test "e2e: daemon cleans up socket and lock on SIGTERM" {
     }
 }
 
+test "e2e: prefaix update checks, verifies sha256, and atomically replaces binary offline" {
+    provide {
+        std.sys.Clock.Live
+        std.sys.SystemEnv
+        std.sys.SystemFs
+        std.sys.SystemProcess
+        std.sys.Random.Live
+    } {
+        let bin = find_prefaix_bin()?
+        let arch_opt = std.os.host_arch()
+        let .Some(arch) = arch_opt else { return () }
+        let target = match (std.os.target(), arch) {
+            (.Linux, .X86_64) => "linux-x86_64"
+            (.Linux, .Aarch64) => "linux-arm64"
+            (.MacOs, .Aarch64) => "macos-arm64"
+            _ => return ()
+        }
+
+        let tag = rand_hex()
+        let pid = std.sys.Process.pid()
+        let tmp = "/tmp/pfx-update-e2e-$pid-$tag"
+        let install_dir = std.path.join(tmp, "install")
+        let fake_bin_dir = std.path.join(tmp, "fakebin")
+        let fixtures_dir = std.path.join(tmp, "fixtures")
+        let stage_dir = std.path.join(tmp, "stage")
+        let _ = (try std.sys.Fs.make_dir_all(install_dir)).ok()
+        let _ = (try std.sys.Fs.make_dir_all(fake_bin_dir)).ok()
+        let _ = (try std.sys.Fs.make_dir_all(fixtures_dir)).ok()
+        let _ = (try std.sys.Fs.make_dir_all(stage_dir)).ok()
+        errdefer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+
+        // Copy the real compiled prefaix binary into a disposable install dir so update can replace it safely.
+        let installed_bin = std.path.join(install_dir, "prefaix")
+        let orig_bytes = std.sys.Fs.read(bin)?
+        let _ = (try std.sys.Fs.write(installed_bin, orig_bytes)).ok()
+        let ch_inst = std.sys.Command {
+            program: "chmod",
+            args: ["755", installed_bin.clone()],
+            cwd: "",
+            env: .None,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 5_000_000_000,
+        }
+        let _ci = std.sys.Process.run(ch_inst)?
+
+        // Build a synthetic replacement archive containing an updated dummy executable reporting v9.9.9.
+        let release_tag = "v9.9.9"
+        let archive_name = "prefaix-$release_tag-$target.tar.gz"
+        let staged_new_bin = std.path.join(stage_dir, "prefaix")
+        let _ = (try std.sys.write_text(staged_new_bin, r###"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 9.9.9; exit 0; fi
+echo updated-prefaix
+"###)).ok()
+        let ch_new = std.sys.Command {
+            program: "chmod",
+            args: ["755", staged_new_bin.clone()],
+            cwd: "",
+            env: .None,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 5_000_000_000,
+        }
+        let _cn = std.sys.Process.run(ch_new)?
+        let archive_path = std.path.join(fixtures_dir, archive_name)
+        let tar_cmd = std.sys.Command {
+            program: "tar",
+            args: ["-C", stage_dir.clone(), "-czf", archive_path.clone(), "prefaix"],
+            cwd: "",
+            env: .None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 5_000_000_000,
+        }
+        let _tr = std.sys.Process.run(tar_cmd)?
+
+        let arc_bytes = std.sys.Fs.read(archive_path)?
+        let valid_sha = std.enc.hex_str(std.crypto.sha256(arc_bytes.view_of()))
+        let sums_path = std.path.join(fixtures_dir, "SHA256SUMS.txt")
+        let _ = (try std.sys.write_text(sums_path, "$valid_sha  $archive_name\n")).ok()
+
+        let atom_path = std.path.join(fixtures_dir, "releases.atom")
+        let atom_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed>\n  <entry>\n    <link rel=\"alternate\" type=\"text/html\" href=\"https://github.com/MiraiForge/prefaix/releases/tag/$release_tag\"/>\n  </entry>\n</feed>\n"
+        let _ = (try std.sys.write_text(atom_path, atom_xml)).ok()
+
+        // Fake curl stub serving our local fixtures strictly over expected GitHub URLs.
+        let fake_curl = std.path.join(fake_bin_dir, "curl")
+        let curl_script = r###"#!/bin/sh
+out=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version) echo "curl 8.0.0-fake"; exit 0 ;;
+    -o) out="$2"; shift 2 ;;
+    -w|-H|--proto) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+case "$url" in
+  */releases/latest) exit 1 ;;
+  */releases.atom) cat "$FIXTURES_DIR/releases.atom" ;;
+  */SHA256SUMS.txt)
+    if [ -n "$out" ]; then cp -f "$FIXTURES_DIR/SHA256SUMS.txt" "$out"; else cat "$FIXTURES_DIR/SHA256SUMS.txt"; fi
+    ;;
+  */prefaix-*.tar.gz)
+    if [ -n "$out" ]; then cp -f "$FIXTURES_DIR/$(basename "$url")" "$out"; else cat "$FIXTURES_DIR/$(basename "$url")"; fi
+    ;;
+  *) exit 22 ;;
+esac
+"###
+        let _ = (try std.sys.write_text(fake_curl, curl_script)).ok()
+        let ch_curl = std.sys.Command {
+            program: "chmod",
+            args: ["755", fake_curl.clone()],
+            cwd: "",
+            env: .None,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 5_000_000_000,
+        }
+        let _cc = std.sys.Process.run(ch_curl)?
+
+        let sys_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        let env_entries: Vec<str> = [
+            "HOME=$tmp",
+            "PATH=$fake_bin_dir:$sys_path",
+            "XDG_CONFIG_HOME=${std.path.join(tmp, "cfg")}",
+            "XDG_STATE_HOME=${std.path.join(tmp, "state")}",
+            "XDG_CACHE_HOME=${std.path.join(tmp, "cache")}",
+            "XDG_RUNTIME_DIR=${std.path.join(tmp, "run")}",
+            "FIXTURES_DIR=$fixtures_dir",
+        ]
+
+        // 1. `--check` reports the available update without modifying the binary.
+        let check_cmd = std.sys.Command {
+            program: installed_bin.clone(),
+            args: ["update", "--check"],
+            cwd: tmp.clone(),
+            env: .Some(env_entries.clone()),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 10_000_000_000,
+        }
+        let r_chk = std.sys.Process.run(check_cmd)?
+        assert r_chk.status == .Code { code: 0u8 }
+        assert r_chk.stdout.contains("Update available (stable channel)")
+        assert r_chk.stdout.contains("v9.9.9")
+
+        // 2. Tampered SHA256SUMS.txt is rejected and leaves the existing binary untouched.
+        let _ = (try std.sys.write_text(sums_path, "0000000000000000000000000000000000000000000000000000000000000000  $archive_name\n")).ok()
+        let bad_cmd = std.sys.Command {
+            program: installed_bin.clone(),
+            args: ["update"],
+            cwd: tmp.clone(),
+            env: .Some(env_entries.clone()),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 10_000_000_000,
+        }
+        let r_bad = std.sys.Process.run_status(bad_cmd)?
+        assert r_bad.status != .Code { code: 0u8 }
+        assert r_bad.stderr.contains("SHA-256 mismatch")
+
+        // 3. Valid SHA256SUMS.txt downloads, verifies, smoke-checks, and atomically replaces the binary.
+        let _ = (try std.sys.write_text(sums_path, "$valid_sha  $archive_name\n")).ok()
+        let upd_cmd = std.sys.Command {
+            program: installed_bin.clone(),
+            args: ["update"],
+            cwd: tmp.clone(),
+            env: .Some(env_entries.clone()),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 10_000_000_000,
+        }
+        let r_upd = std.sys.Process.run(upd_cmd)?
+        assert r_upd.status == .Code { code: 0u8 }
+        assert r_upd.stdout.contains("Updated prefaix:")
+        assert r_upd.stdout.contains("9.9.9")
+
+        // 4. Invoking the replaced binary reports the new version.
+        let ver_cmd = std.sys.Command {
+            program: installed_bin.clone(),
+            args: ["--version"],
+            cwd: tmp.clone(),
+            env: .Some(env_entries),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 5_000_000_000,
+        }
+        let r_ver = std.sys.Process.run(ver_cmd)?
+        assert r_ver.stdout.trim() == "9.9.9"
+
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+    }
+}
+
