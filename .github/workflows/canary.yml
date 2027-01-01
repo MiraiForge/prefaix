@@ -125,6 +125,7 @@ jobs:
       tag: canary
       version_string: ${{ needs.plan.outputs.version_string }}
       ref: ${{ needs.plan.outputs.target_sha }}
+      retention_days: 1
 
   publish-canary:
     name: Publish rolling canary release

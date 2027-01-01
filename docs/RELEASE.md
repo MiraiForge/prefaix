@@ -62,13 +62,15 @@ smoke) passes.
   - Direct `v*` tag pushes on commits reachable from `main` also work.
 - `scripts/next-version.py` computes the next SemVer 2.0 tag monotonically from
   existing `v*` tags (ignoring `canary`), and the `plan` job posts a Release
-  Plan & auto-generated changelog preview (categorized via `.github/release.yml`)
-  to the workflow Job Summary.
-- Enforces three release safety gates before publishing:
+  Plan & fenced plain-text commit preview to the workflow Job Summary (full
+  categorized release notes via `.github/release.yml` are generated at publish).
+- Enforces three fail-closed release safety gates before publishing:
   - **Protected GitHub Environment (`release`):** `publish-release` requires
     explicit reviewer approval (`aditzel`, `can_admins_bypass: false`) and is
-    restricted to `main` and `v*` tags — one-click **Approve and deploy** in
-    GitHub replaces manual repository-variable juggling.
+    restricted to `main` and `v*` tags — verified in-workflow in both `plan`
+    and `publish-release` so removing the environment protection fails closed.
+    Release artifacts are retained for 30 days to match GitHub's full approval
+    window.
   - **Branch integrity:** the target commit must be reachable from `main`
     (`identical` or `ahead` when comparing `target_sha...main`).
   - **SemVer immutability:** refuses to overwrite an existing tag or GitHub Release.

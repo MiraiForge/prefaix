@@ -48,6 +48,9 @@ jobs:
   plan:
     name: Compute and validate versioned release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       tag: ${{ steps.validate.outputs.tag }}
       version: ${{ steps.validate.outputs.version }}
@@ -111,6 +114,23 @@ jobs:
           prev_version_tag="$(printf '%s' "$plan_json" | jq -r '.prev_tag')"
           auto_prerelease="$(printf '%s' "$plan_json" | jq -r '.is_prerelease')"
 
+          # Fail closed if the protected GitHub 'release' environment is missing
+          # required reviewers, branch policy, or enforced admin approval.
+          if ! env_json="$(gh api "repos/${GH_REPO}/environments/release")"; then
+            echo "Refusing to release: unable to read GitHub environment 'release' metadata." >&2
+            exit 1
+          fi
+          env_ok="$(printf '%s' "$env_json" | jq -r '
+            (.can_admins_bypass == false) and
+            ([.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length > 0) and
+            ([.protection_rules[]? | select(.type == "branch_policy")] | length > 0) and
+            ((.deployment_branch_policy.protected_branches == true) or (.deployment_branch_policy.custom_branch_policies == true))
+          ' 2>/dev/null || echo false)"
+          if [ "$env_ok" != "true" ]; then
+            echo "Refusing to release: GitHub environment 'release' must exist with required_reviewers, branch_policy, and can_admins_bypass=false." >&2
+            exit 1
+          fi
+
           # Ensure only reviewed commits reachable from main can ever be released.
           cmp_status="$(gh api "repos/${GH_REPO}/compare/${TARGET_SHA}...main" --jq '.status' 2>/dev/null || true)"
           if [ "$cmp_status" != "identical" ] && [ "$cmp_status" != "ahead" ]; then
@@ -138,13 +158,21 @@ jobs:
               ;;
           esac
 
-          # Preview generated release notes in the Job Summary for reviewer sign-off.
-          notes_payload="$(jq -cn \
-            --arg tag "$tag" \
-            --arg target "$TARGET_SHA" \
-            --arg prev "$prev_version_tag" \
-            'if $prev != "" then {tag_name: $tag, target_commitish: $target, previous_tag_name: $prev} else {tag_name: $tag, target_commitish: $target} end')"
-          notes_preview="$(printf '%s' "$notes_payload" | gh api -X POST "repos/${GH_REPO}/releases/generate-notes" --input - --jq '.body' 2>/dev/null || echo "_Unable to preview generated notes._")"
+          # Build a read-only commit preview (contents: read) rendered inside a
+          # fenced plain-text block so untrusted PR/commit text cannot inject
+          # rendered Markdown links or images into the approver's Job Summary.
+          if [ -n "$prev_version_tag" ]; then
+            commit_preview="$(gh api "repos/${GH_REPO}/compare/${prev_version_tag}...${TARGET_SHA}" \
+              --jq '.commits[] | "- " + (.sha[0:7]) + " " + (.commit.message | split("\n")[0] | gsub("\r"; ""))' 2>/dev/null || echo "(no commits)")"
+          else
+            commit_preview="$(gh api "repos/${GH_REPO}/commits?sha=${TARGET_SHA}&per_page=30" \
+              --jq '.[] | "- " + (.sha[0:7]) + " " + (.commit.message | split("\n")[0] | gsub("\r"; ""))' 2>/dev/null || echo "(no commits)")"
+          fi
+          if [ -z "$commit_preview" ]; then
+            commit_preview="(no new commits since ${prev_version_tag:-start})"
+          fi
+          # Neutralize any run of 3+ backticks so untrusted text cannot break out of the code fence.
+          safe_preview="$(printf '%s\n' "$commit_preview" | sed -E 's/`{3,}/[fence]/g')"
 
           {
             echo "## Release plan: \`${tag}\`"
@@ -158,9 +186,11 @@ jobs:
             echo "| Target commit | \`${TARGET_SHA}\` |"
             echo "| Dry run | \`${dry_run}\` |"
             echo ""
-            echo "### Release notes preview"
+            echo "### Included commits (plain-text preview)"
             echo ""
-            echo "$notes_preview"
+            echo '````text'
+            printf '%s\n' "$safe_preview"
+            echo '````'
           } >> "$GITHUB_STEP_SUMMARY"
 
           {
@@ -183,6 +213,7 @@ jobs:
       tag: ${{ needs.plan.outputs.tag }}
       version_string: ${{ needs.plan.outputs.version }}
       ref: ${{ needs.plan.outputs.target_sha }}
+      retention_days: 30
 
   publish-release:
     name: Publish GitHub Release
@@ -196,7 +227,28 @@ jobs:
       url: https://github.com/${{ github.repository }}/releases/tag/${{ needs.plan.outputs.tag }}
     permissions:
       contents: write
+      actions: read
     steps:
+      - name: Re-verify release environment protection fails closed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! env_json="$(gh api "repos/${GH_REPO}/environments/release")"; then
+            echo "Refusing to publish: unable to read GitHub environment 'release' metadata." >&2
+            exit 1
+          fi
+          env_ok="$(printf '%s' "$env_json" | jq -r '
+            (.can_admins_bypass == false) and
+            ([.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length > 0) and
+            ([.protection_rules[]? | select(.type == "branch_policy")] | length > 0) and
+            ((.deployment_branch_policy.protected_branches == true) or (.deployment_branch_policy.custom_branch_policies == true))
+          ' 2>/dev/null || echo false)"
+          if [ "$env_ok" != "true" ]; then
+            echo "Refusing to publish: GitHub environment 'release' is missing required_reviewers, branch_policy, or can_admins_bypass=false." >&2
+            exit 1
+          fi
+
       - name: Download release archives
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
