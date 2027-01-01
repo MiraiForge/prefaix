@@ -233,7 +233,7 @@ priv fn parse_first_line(raw: str, opts: GrammarOptions) -> Parsed {
         return .Prompt { text: "", new_conversation: false, persona: .None }
     }
 
-    if rest.starts_with("/") {
+    if tight_name && rest.starts_with("/") {
         let after_slash: view str = rest[1..]
         let s = after_slash.to_owned()
         if s.is_empty() || !is_agent_cmd_char(s.byte(0), true) {
@@ -258,23 +258,26 @@ priv fn parse_first_line(raw: str, opts: GrammarOptions) -> Parsed {
     let av: view str = rest[arg_start..]
     let args = av.to_owned()
 
-    let cmd = command_for(name)
-    if is_configured_persona(name, opts) && (cmd is .None || is_builtin_persona(name)) {
-        if args.is_empty() {
-            return .Command {
-                name,
-                args,
-                class: .Run,
-                milestone: .M4,
-                summary: "Run a persona.",
-                known: true,
+    // Only tight `:<name>` (no whitespace after `:`) routes to commands,
+    // personas, or unknown-command typo errors. A space after `:` (`: <text>`)
+    // is always a prompt unless it matches shell passthrough / punctuation.
+    if tight_name {
+        let cmd = command_for(name)
+        if is_configured_persona(name, opts) && (cmd is .None || is_builtin_persona(name)) {
+            if args.is_empty() {
+                return .Command {
+                    name,
+                    args,
+                    class: .Run,
+                    milestone: .M4,
+                    summary: "Run a persona.",
+                    known: true,
+                }
             }
+            return .Prompt { text: args, new_conversation: false, persona: .Some(name) }
         }
-        return .Prompt { text: args, new_conversation: false, persona: .Some(name) }
-    }
 
-    if cmd is .Some(spec) {
-        if tight_name || args.is_empty() || spec.takes_args {
+        if cmd is .Some(spec) {
             return .Command {
                 name,
                 args,
@@ -284,16 +287,16 @@ priv fn parse_first_line(raw: str, opts: GrammarOptions) -> Parsed {
                 known: is_implemented(spec, opts),
             }
         }
-    }
 
-    if is_command_name_shape(name) && (tight_name || (args.is_empty() && !suggestions(name, command_names()).is_empty())) {
-        return .Command {
-            name,
-            args,
-            class: .Run,
-            milestone: .Mvp,
-            summary: "unknown command",
-            known: false,
+        if is_command_name_shape(name) {
+            return .Command {
+                name,
+                args,
+                class: .Run,
+                milestone: .Mvp,
+                summary: "unknown command",
+                known: false,
+            }
         }
     }
 

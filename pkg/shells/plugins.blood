@@ -78,8 +78,8 @@ __prefaix_accept_line() {
   local entry
   for entry in "${__prefaix_recent[@]}"; do recent_args+=(--recent "$entry"); done
   print -s -- "$line"
-  BUFFER=''
   zle -I
+  BUFFER=''
   __prefaix_osc B; __prefaix_osc C
   command prefaix run --shell zsh --shell-version "$ZSH_VERSION" --shell-pid "$$" --shell-id "$PREFAIX_SHELL_ID" --conversation "$PREFAIX_CONVERSATION_ID" --previous-conversation "$PREFAIX_PREVIOUS_CONVERSATION_ID" --nonce "$__prefaix_nonce" --directives "$__prefaix_file" --cwd "$PWD" "${recent_args[@]}" -- "$line" </dev/tty >/dev/tty 2>/dev/tty
   local code=$?
@@ -367,7 +367,7 @@ pfx() {
   local line
   if (( $# )); then line="$*"; else IFS= read -e -r -p ': ' line || return; fi
   READLINE_LINE=''
-  __prefaix_run ": $line"
+  if [[ $line == :* ]]; then __prefaix_run "$line"; else __prefaix_run ": $line"; fi
   [[ -z $READLINE_LINE ]] || printf '%s\n' "$READLINE_LINE"
 }
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then

@@ -27,6 +27,38 @@ test "grammar classifies prompts, commands, agent commands, and passthroughs" {
     assert ask == .Prompt { text: "what is this?", new_conversation: false, persona: .Some("ask") }
 }
 
+test "grammar treats spaced ': <text>' strictly as prompt, never command or typo" {
+    let opts = GrammarOptions { personas: ["review"] }
+
+    // Short words within edit distance 1 of single-letter aliases (:i, :n, :m, :s, :r, :c, :go).
+    assert parse_line(": hi", opts) == .Prompt { text: "hi", new_conversation: false, persona: .None }
+    assert parse_line(": no", opts) == .Prompt { text: "no", new_conversation: false, persona: .None }
+    assert parse_line(": yo", opts) == .Prompt { text: "yo", new_conversation: false, persona: .None }
+    assert parse_line(": is", opts) == .Prompt { text: "is", new_conversation: false, persona: .None }
+    assert parse_line(": me", opts) == .Prompt { text: "me", new_conversation: false, persona: .None }
+    assert parse_line(": so", opts) == .Prompt { text: "so", new_conversation: false, persona: .None }
+
+    // Spaced sentences starting with command names, personas, or Unix paths stay prompts.
+    assert parse_line(": new feature idea", opts) == .Prompt { text: "new feature idea", new_conversation: false, persona: .None }
+    assert parse_line(": model the schema", opts) == .Prompt { text: "model the schema", new_conversation: false, persona: .None }
+    assert parse_line(": think about edge cases", opts) == .Prompt { text: "think about edge cases", new_conversation: false, persona: .None }
+    assert parse_line(": help", opts) == .Prompt { text: "help", new_conversation: false, persona: .None }
+    assert parse_line(": info", opts) == .Prompt { text: "info", new_conversation: false, persona: .None }
+    assert parse_line(": ask why this failed", opts) == .Prompt { text: "ask why this failed", new_conversation: false, persona: .None }
+    assert parse_line(": plan a roadmap", opts) == .Prompt { text: "plan a roadmap", new_conversation: false, persona: .None }
+    assert parse_line(": review this diff", opts) == .Prompt { text: "review this diff", new_conversation: false, persona: .None }
+    assert parse_line(": /etc/hosts explain this", opts) == .Prompt { text: "/etc/hosts explain this", new_conversation: false, persona: .None }
+    assert parse_line(": plan\nline 2", opts) == .Prompt { text: "plan\nline 2", new_conversation: false, persona: .None }
+
+    // Tight forms without space continue routing to commands, personas, typos, and shell punctuation.
+    assert parse_line(":hi", opts) is .Command { name: "hi", known: false, .. }
+    assert parse_line(":plan\nline 2", opts) == .Prompt { text: "\nline 2", new_conversation: false, persona: .Some("plan") }
+    assert parse_line(":review check auth", opts) == .Prompt { text: "check auth", new_conversation: false, persona: .Some("review") }
+    assert parse_line("::", opts) is .Pass { .. }
+    assert parse_line(":;", opts) is .Pass { .. }
+    assert parse_line(": ::", opts) is .Pass { .. }
+}
+
 test "directives encode, decode, reject NUL, and ignore unknown keys" {
     let d = Directives {
         nonce: "n-1",
@@ -55,9 +87,11 @@ test "init_shell generates zsh, fish, and bash scripts" {
     let z = init_shell(.Zsh, cfg, paths)?
     assert z.contains("__prefaix_runtime='/home/alice/.local/state/prefaix/run'")
     assert z.contains("prefaix-accept-line")
+    assert z.contains("zle -I\n  BUFFER=''")
     let f = init_shell(.Fish, cfg, paths)?
     assert f.contains("set -g __prefaix_runtime")
     assert f.contains("__prefaix_accept_line")
     let b = init_shell(.Bash, cfg, paths)?
     assert b.contains("__prefaix_dispatch")
+    assert b.contains("if [[ $$line == :* ]]; then __prefaix_run \"$$line\"")
 }
