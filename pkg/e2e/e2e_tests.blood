@@ -699,3 +699,73 @@ esac
     }
 }
 
+test "e2e: zsh, fish, bash live spinner appears, clears cleanly, and renders tools, markdown, and model footer" {
+    provide {
+        pty.PtySys
+        std.os.Libc
+        std.sys.Clock.Live
+        std.sys.SystemEnv
+        std.sys.SystemFs
+        std.sys.SystemProcess
+        std.sys.Random.Live
+        std.sys.SystemStdio
+    } {
+        for sh in all_shells() {
+            if !shell_available(sh) { continue }
+            let s = ShellSession.spawn(sh, "thinking", [("PREFAIX_FAKE_PACING_MS", "80")])?
+            errdefer s.close()
+
+            // ShellSession.spawn defaults NO_COLOR=1; unset it to exercise full interactive TTY UI.
+            let unset_nc = match sh {
+                .Fish => "set -e NO_COLOR"
+                _ => "unset NO_COLOR"
+            }
+            let _ = s.run_cmd(unset_nc)?
+
+            let off = s.mark()
+            s.send_line(": check auth")?
+            // Completed tool row, formatted markdown, and model footer remain cleanly after spinner clears.
+            let screen = s.wait_for_turn_after("All 4 tests pass in auth.blood.", off, 15_000)?
+            assert screen.contains("⏺ bash")
+            assert screen.contains("4 passed")
+            assert screen.contains("✓ 180ms")
+            assert screen.contains("Auth check")
+            assert screen.contains("All 4 tests pass in auth.blood.")
+            assert screen.contains("1 tool")
+            assert screen.contains("fake-fast")
+            // No leftover live spinner glyphs or raw markdown syntax remain on the settled screen.
+            assert !screen.contains("⠋")
+            assert !screen.contains("⠙")
+            assert !screen.contains("working…")
+            assert !screen.contains("## Auth check")
+            assert !screen.contains("**4 tests**")
+
+            // Verify PREFAIX_UI_THINKING=summary records the quiet thought summary before tools/text.
+            let set_summary = match sh {
+                .Fish => "set -gx PREFAIX_UI_THINKING summary"
+                _ => "export PREFAIX_UI_THINKING=summary"
+            }
+            let _ = s.run_cmd(set_summary)?
+            let off_s = s.mark()
+            s.send_line(": check auth summary")?
+            let sum_screen = s.wait_for_turn_after("All 4 tests pass in auth.blood.", off_s, 15_000)?
+            assert sum_screen.contains("thought for")
+            assert !sum_screen.contains("⠋")
+
+            // Verify PREFAIX_PLAIN=1 degrades to verbatim markdown with no styling or spinner.
+            let set_plain = match sh {
+                .Fish => "set -gx PREFAIX_PLAIN 1"
+                _ => "export PREFAIX_PLAIN=1"
+            }
+            let _ = s.run_cmd(set_plain)?
+            let off_p = s.mark()
+            s.send_line(": check auth plain")?
+            let plain_screen = s.wait_for_turn_after("All **4 tests** pass in `auth.blood`.", off_p, 15_000)?
+            assert plain_screen.contains("## Auth check")
+            assert !plain_screen.contains("⠋")
+
+            s.close()
+        }
+    }
+}
+

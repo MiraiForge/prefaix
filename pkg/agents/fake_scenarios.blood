@@ -17,13 +17,13 @@ pub enum ScenarioStep {
 
 pub fn is_scenario_name(name: str) -> bool {
     match name {
-        "hello" | "tools" | "long" | "dialog" | "error" | "retry" | "buffer" | "markdown" | "burst" => true
+        "hello" | "tools" | "long" | "dialog" | "error" | "retry" | "buffer" | "markdown" | "burst" | "thinking" => true
         _ => false
     }
 }
 
 pub fn scenario_names_str() -> str {
-    "burst, hello, tools, long, dialog, error, retry, buffer, markdown"
+    "burst, hello, tools, long, dialog, error, retry, buffer, markdown, thinking"
 }
 
 pub fn answer_text(resp: prefaix.core.UiResponse) -> str {
@@ -137,6 +137,19 @@ pub fn scenario_steps(name: str) -> Vec<ScenarioStep> fails { prefaix.core.Prefa
             .Event { event: .TextDelta { block: 0, text: "---\n\nThat is every shape.\n" } },
             .Event { event: .TextEnd { block: 0 } },
             .Event { event: .Usage { input: 900, output: 240, cost_usd: .Some(0.0) } },
+            .Event { event: .Settled { stop_reason: .Stop } },
+        ]
+        "thinking" => [
+            .Event { event: .TurnStart },
+            .Event { event: .ThinkingDelta { text: "Checking repository layout and build scripts. " } },
+            .Event { event: .ThinkingDelta { text: "Verifying how the auth middleware handles expired tokens.\n" } },
+            .Event { event: .ThinkingDelta { text: "Running the targeted test suite to confirm.\n" } },
+            .Event { event: .ToolStart { id: "t1", name: "bash", summary: "$ blood test -k auth" } },
+            .Event { event: .ToolUpdate { id: "t1", preview: .Some("running 4 auth tests...") } },
+            .Event { event: .ToolEnd { id: "t1", ok: true, summary: .Some("4 passed"), ms: .Some(180) } },
+            .Event { event: .TextDelta { block: 0, text: "## Auth check\n\nAll **4 tests** pass in `auth.blood`.\n" } },
+            .Event { event: .TextEnd { block: 0 } },
+            .Event { event: .Usage { input: 620, output: 84, cost_usd: .Some(0.002) } },
             .Event { event: .Settled { stop_reason: .Stop } },
         ]
         "burst" => {

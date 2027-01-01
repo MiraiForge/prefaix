@@ -143,6 +143,7 @@ pub struct TurnSummary {
     pub staged_diff_hash: Option<str> = .None
     pub usage: Option<Usage> = .None
     pub context_pct: Option<f64> = .None
+    pub model: Option<ModelRef> = .None
     pub buffer: Option<str> = .None
 }
 
@@ -329,6 +330,14 @@ pub fn encode_turn_summary(summary: TurnSummary) -> str {
             w.field_u64("output", u.output)
             if u.cost_usd is .Some(c) { w.field_f64("costUsd", c) }
             if summary.context_pct is .Some(p) { w.field_f64("contextPct", p) }
+        }
+    } else if summary.context_pct is .Some(p) {
+        w.field_f64("contextPct", p)
+    }
+    if summary.model is .Some(m) {
+        w.field_object("model") { mut w =>
+            w.field_str("provider", m.provider)
+            w.field_str("id", m.id)
         }
     }
     if summary.buffer is .Some(b) { w.field_str("buffer", b) }
@@ -528,17 +537,30 @@ pub fn decode_turn_summary(c: std.json.Cursor) -> Option<TurnSummary> {
     let staged_diff_hash = (try c.opt_str("stagedDiffHash")).ok() ?? .None
     let buffer = (try c.opt_str("buffer")).ok() ?? .None
     let usage: Option<Usage> = .None
-    let context_pct: Option<f64> = .None
+    let context_pct: Option<f64> = (try c.opt_f64("contextPct")).ok() ?? .None
     if ((try c.opt_field("usage")).ok() ?? .None) is .Some(uc) {
         let inp = (try uc.opt_u64("input")).ok() ?? .None
         let outp = (try uc.opt_u64("output")).ok() ?? .None
         if inp is .Some(i) && outp is .Some(o) {
             let cost_usd = (try uc.opt_f64("costUsd")).ok() ?? .None
             usage = .Some(Usage { input: i, output: o, cost_usd })
-            context_pct = (try uc.opt_f64("contextPct")).ok() ?? .None
+            if ((try uc.opt_f64("contextPct")).ok() ?? .None) is .Some(cp) {
+                context_pct = .Some(cp)
+            }
         }
     }
-    .Some(TurnSummary { turn_id, status, error, staged_diff_hash, usage, context_pct, buffer })
+    let model: Option<ModelRef> = match (try c.opt_field("model")).ok() ?? .None {
+        .Some(mc) => {
+            let mp = (try mc.opt_str("provider")).ok() ?? .None
+            let mid = (try mc.opt_str("id")).ok() ?? .None
+            match (mp, mid) {
+                (.Some(p), .Some(id)) if !id.is_empty() => .Some(ModelRef { provider: p, id })
+                _ => .None
+            }
+        }
+        .None => .None
+    }
+    .Some(TurnSummary { turn_id, status, error, staged_diff_hash, usage, context_pct, model, buffer })
 }
 
 pub fn parse_client_record(line: str) -> Option<ClientMessage> {

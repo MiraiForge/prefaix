@@ -67,10 +67,17 @@ test "protocol split_records and wire round-trip" {
     let parsed_d = parse_daemon_record(evt_line.trim())
     assert parsed_d == .Some(.Evt { turn_id: "t_01", seq: 7, event: .TextDelta { block: 0, text: "hello\nworld" } })
 
-    let sum = TurnSummary { turn_id: "t_01", status: .Stop, buffer: .Some("ls -la") }
-    let end_line = encode_daemon_record(.TurnEnd { turn_id: "t_01", summary: sum })
+    let sum = TurnSummary {
+        turn_id: "t_01",
+        status: .Stop,
+        usage: .Some(Usage { input: 100, output: 50, cost_usd: .Some(0.003) }),
+        context_pct: .Some(14.5),
+        model: .Some(ModelRef { provider: "fake", id: "fake-fast" }),
+        buffer: .Some("ls -la"),
+    }
+    let end_line = encode_daemon_record(.TurnEnd { turn_id: "t_01", summary: sum.clone() })
     let parsed_end = parse_daemon_record(end_line.trim())
-    assert parsed_end == .Some(.TurnEnd { turn_id: "t_01", summary: TurnSummary { turn_id: "t_01", status: .Stop, buffer: .Some("ls -la") } })
+    assert parsed_end == .Some(.TurnEnd { turn_id: "t_01", summary: sum })
 }
 
 test "proposal validation and commit quoting" {
