@@ -86,19 +86,22 @@ jobs:
             exit 0
           fi
 
-          base_ver="$(sed -n 's/^pub const VERSION: str = "\([^"]*\)"$/\1/p' app/prefaix/main.blood | head -n 1)"
-          base_ver="${base_ver%%-*}"
-          base_ver="${base_ver%%+*}"
-          if ! printf '%s' "$base_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "Could not read base semver from app/prefaix/main.blood: '${base_ver}'" >&2
-            exit 1
-          fi
+          main_ver="$(sed -n 's/^pub const VERSION: str = "\([^"]*\)"$/\1/p' app/prefaix/main.blood | head -n 1)"
+          main_ver="${main_ver%%-*}"
+          main_ver="${main_ver%%+*}"
+
+          all_tags="$(gh api --paginate "repos/${GH_REPO}/tags" --jq '.[].name')"
+          canary_plan="$(printf '%s\n' "$all_tags" | python3 scripts/next-version.py \
+            --type canary-base \
+            --base "${main_ver:-0.1.0}" \
+            --tags-stdin \
+            --json)"
+          base_ver="$(printf '%s' "$canary_plan" | jq -r '.version')"
+          prev_version_tag="$(printf '%s' "$canary_plan" | jq -r '.prev_tag')"
 
           build_date="$(date -u +%Y%m%d)"
           short_sha="$(printf '%s' "$TARGET_SHA" | cut -c1-7)"
           version_string="${base_ver}-canary.${build_date}+${short_sha}"
-
-          prev_version_tag="$(gh api "repos/${GH_REPO}/releases?per_page=30" 2>/dev/null | jq -r '[.[] | select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+")))][0].tag_name // empty' || true)"
 
           {
             echo "should_publish=true"
@@ -122,6 +125,7 @@ jobs:
       tag: canary
       version_string: ${{ needs.plan.outputs.version_string }}
       ref: ${{ needs.plan.outputs.target_sha }}
+      retention_days: 1
 
   publish-canary:
     name: Publish rolling canary release
@@ -213,7 +217,10 @@ jobs:
 
             cleanup_draft() {
               if [ -n "${draft_id:-}" ]; then
-                gh api -X DELETE "repos/${GH_REPO}/releases/${draft_id}" >/dev/null 2>&1 || true
+                is_draft="$(gh api "repos/${GH_REPO}/releases/${draft_id}" --jq '.draft' 2>/dev/null || echo false)"
+                if [ "$is_draft" = "true" ]; then
+                  gh api -X DELETE "repos/${GH_REPO}/releases/${draft_id}" >/dev/null 2>&1 || true
+                fi
               fi
             }
             trap cleanup_draft EXIT

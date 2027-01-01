@@ -95,8 +95,10 @@ jobs:
           ! PREFAIX_LIVE_PROVIDER=anthropic PREFAIX_LIVE_MODEL=anthropic/claude-sonnet-4 ./scripts/live-guard.sh
           ! PREFAIX_LIVE_PROVIDER=openai PREFAIX_LIVE_MODEL=openai/gpt-5 ./scripts/live-guard.sh
           PREFAIX_LIVE_PROVIDER=openrouter PREFAIX_LIVE_MODEL=moonshotai/kimi-k2 ./scripts/live-guard.sh >/dev/null
-      - name: Verify install script unit tests
-        run: ./scripts/test-install.sh
+      - name: Verify install and release version helper tests
+        run: |
+          ./scripts/test-install.sh
+          python3 ./scripts/test-next-version.py
 
   pi-smoke:
     name: Pi 1.0.4 no-model RPC & bridge smoke

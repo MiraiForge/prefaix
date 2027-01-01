@@ -16,6 +16,11 @@ on:
         required: false
         type: string
         default: ""
+      retention_days:
+        description: "Artifact retention days (use 30 for manual-approval releases, 1 for canary)"
+        required: false
+        type: number
+        default: 7
 
 permissions:
   contents: read
@@ -147,7 +152,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: prefaix-${{ matrix.target }}
-          retention-days: 1
+          retention-days: ${{ inputs.retention_days }}
           path: |
             dist/prefaix-*.tar.gz
             dist/prefaix-*.tar.gz.sha256

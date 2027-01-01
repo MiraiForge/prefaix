@@ -3,12 +3,25 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: "Release version (e.g. 0.1.0-beta.1 or 0.1.0)"
+      release_type:
+        description: "Version bump (beta increments beta.N; patch graduates beta->stable or bumps patch; custom uses version)"
         required: true
+        type: choice
+        default: beta
+        options:
+          - beta
+          - rc
+          - patch
+          - minor
+          - major
+          - custom
+      version:
+        description: "Exact SemVer version (only when release_type is custom, e.g. 0.2.0-rc.1)"
+        required: false
         type: string
+        default: ""
       prerelease:
-        description: "Mark as GitHub prerelease (auto marks versions with a hyphen)"
+        description: "Mark as GitHub prerelease (auto marks hyphenated versions such as 0.1.0-beta.2)"
         required: false
         type: choice
         default: auto
@@ -16,6 +29,11 @@ on:
           - auto
           - "true"
           - "false"
+      dry_run:
+        description: "Compute version, preview changelog, run CI, and build archives without publishing"
+        required: false
+        type: boolean
+        default: false
   push:
     tags: ["v*"]
 
@@ -28,52 +46,88 @@ concurrency:
 
 jobs:
   plan:
-    name: Validate versioned release
+    name: Compute and validate versioned release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       tag: ${{ steps.validate.outputs.tag }}
       version: ${{ steps.validate.outputs.version }}
       is_prerelease: ${{ steps.validate.outputs.is_prerelease }}
       target_sha: ${{ steps.validate.outputs.target_sha }}
       prev_version_tag: ${{ steps.validate.outputs.prev_version_tag }}
+      dry_run: ${{ steps.validate.outputs.dry_run }}
     steps:
-      - name: Validate approval, main reachability, and semver immutability
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Compute next version, verify main reachability, and preview release notes
         id: validate
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF: ${{ github.ref }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
           TARGET_SHA: ${{ github.sha }}
-          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_RELEASE_TYPE: ${{ inputs.release_type || 'custom' }}
+          INPUT_VERSION: ${{ inputs.version || '' }}
           INPUT_PRERELEASE: ${{ inputs.prerelease || 'auto' }}
-          APPROVED_RELEASE_VERSION: ${{ vars.APPROVED_RELEASE_VERSION }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          base_ver="$(sed -n 's/^pub const VERSION: str = "\([^"]*\)"$/\1/p' app/prefaix/main.blood | head -n 1)"
+          base_ver="${base_ver%%-*}"
+          base_ver="${base_ver%%+*}"
+
+          all_tags="$(gh api --paginate "repos/${GH_REPO}/tags" --jq '.[].name')"
+
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             if [ "$GITHUB_REF" != "refs/heads/main" ]; then
               echo "Manual releases must be dispatched from main (got ${GITHUB_REF})." >&2
               exit 1
             fi
-            raw="${INPUT_VERSION#v}"
+            plan_json="$(printf '%s\n' "$all_tags" | python3 scripts/next-version.py \
+              --type "$INPUT_RELEASE_TYPE" \
+              --version "$INPUT_VERSION" \
+              --base "${base_ver:-0.1.0}" \
+              --tags-stdin \
+              --json)"
             check_tag_absent="true"
+            dry_run="$INPUT_DRY_RUN"
           else
-            raw="${GITHUB_REF_NAME#v}"
+            # On tag push, validate the pushed tag and exclude it when locating the previous version tag.
+            other_tags="$(printf '%s\n' "$all_tags" | grep -vxF "$GITHUB_REF_NAME" || true)"
+            plan_json="$(printf '%s\n' "$other_tags" | python3 scripts/next-version.py \
+              --type custom \
+              --version "$GITHUB_REF_NAME" \
+              --base "${base_ver:-0.1.0}" \
+              --tags-stdin \
+              --json)"
             check_tag_absent="false"
+            dry_run="false"
           fi
 
-          # Standard SemVer 2.0 (allows hyphens inside prerelease identifiers such as 0.1.0-rc-1).
-          if ! printf '%s' "$raw" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
-            echo "Invalid semver release version: '${raw}'" >&2
+          raw="$(printf '%s' "$plan_json" | jq -r '.version')"
+          tag="$(printf '%s' "$plan_json" | jq -r '.tag')"
+          prev_version_tag="$(printf '%s' "$plan_json" | jq -r '.prev_tag')"
+          auto_prerelease="$(printf '%s' "$plan_json" | jq -r '.is_prerelease')"
+
+          # Fail closed if the protected GitHub 'release' environment is missing
+          # required reviewers, branch policy, or enforced admin approval.
+          if ! env_json="$(gh api "repos/${GH_REPO}/environments/release")"; then
+            echo "Refusing to release: unable to read GitHub environment 'release' metadata." >&2
             exit 1
           fi
-
-          tag="v${raw}"
-
-          # Require explicit admin approval for the exact release version.
-          approved="${APPROVED_RELEASE_VERSION#v}"
-          if [ -z "$approved" ] || [ "$raw" != "$approved" ]; then
-            echo "Release ${tag} is not explicitly approved via repository variable APPROVED_RELEASE_VERSION." >&2
+          env_ok="$(printf '%s' "$env_json" | jq -r '
+            (.can_admins_bypass == false) and
+            ([.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length > 0) and
+            ([.protection_rules[]? | select(.type == "branch_policy")] | length > 0) and
+            ((.deployment_branch_policy.protected_branches == true) or (.deployment_branch_policy.custom_branch_policies == true))
+          ' 2>/dev/null || echo false)"
+          if [ "$env_ok" != "true" ]; then
+            echo "Refusing to release: GitHub environment 'release' must exist with required_reviewers, branch_policy, and can_admins_bypass=false." >&2
             exit 1
           fi
 
@@ -85,7 +139,7 @@ jobs:
           fi
 
           if [ "$check_tag_absent" = "true" ] && gh api "repos/${GH_REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
-            echo "Tag ${tag} already exists. Choose a new version or push the tag directly." >&2
+            echo "Tag ${tag} already exists. Choose a newer release type or custom version." >&2
             exit 1
           fi
 
@@ -97,19 +151,70 @@ jobs:
           case "$INPUT_PRERELEASE" in
             true) is_prerelease="true" ;;
             false) is_prerelease="false" ;;
-            auto|"")
-              case "$raw" in
-                *-*) is_prerelease="true" ;;
-                *) is_prerelease="false" ;;
-              esac
-              ;;
+            auto|"") is_prerelease="$auto_prerelease" ;;
             *)
               echo "Invalid prerelease option: ${INPUT_PRERELEASE}" >&2
               exit 1
               ;;
           esac
 
-          prev_version_tag="$(gh api "repos/${GH_REPO}/releases?per_page=30" 2>/dev/null | jq -r --arg cur "$tag" '[.[] | select(.draft == false and .tag_name != $cur and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+")))][0].tag_name // empty' || true)"
+          # Build a read-only commit preview (contents: read) rendered inside a
+          # fenced plain-text block so untrusted PR/commit text cannot inject
+          # rendered Markdown links or images into the approver's Job Summary.
+          if [ -n "$prev_version_tag" ]; then
+            if cmp_json="$(gh api "repos/${GH_REPO}/compare/${prev_version_tag}...${TARGET_SHA}")"; then
+              commit_preview="$(printf '%s' "$cmp_json" | jq -r '
+                (.commits | map("- " + (.sha[0:7]) + " " + (.commit.message | split("\n")[0] | gsub("\r"; "")))) as $lines
+                | if (.total_commits // ($lines | length)) > ($lines | length) then
+                    ($lines + ["... (truncated: showing \($lines | length) of \(.total_commits) commits)"]) | join("\n")
+                  else
+                    $lines | join("\n")
+                  end
+              ')"
+              if [ -z "$commit_preview" ]; then
+                commit_preview="(no new commits since ${prev_version_tag})"
+              fi
+            else
+              commit_preview="(unable to load commit list from GitHub API; inspect git log before approving)"
+            fi
+          else
+            if commits_json="$(gh api "repos/${GH_REPO}/commits?sha=${TARGET_SHA}&per_page=31")"; then
+              commit_preview="$(printf '%s' "$commits_json" | jq -r '
+                (.[0:30] | map("- " + (.sha[0:7]) + " " + (.commit.message | split("\n")[0] | gsub("\r"; "")))) as $lines
+                | if length > 30 then
+                    ($lines + ["... (truncated: showing 30 most recent commits)"]) | join("\n")
+                  else
+                    $lines | join("\n")
+                  end
+              ')"
+              if [ -z "$commit_preview" ]; then
+                commit_preview="(no commits found)"
+              fi
+            else
+              commit_preview="(unable to load commit list from GitHub API; inspect git log before approving)"
+            fi
+          fi
+          # Neutralize any run of 3+ backticks so untrusted text cannot break out of the code fence.
+          safe_preview="$(printf '%s\n' "$commit_preview" | sed -E 's/`{3,}/[fence]/g')"
+
+          {
+            echo "## Release plan: \`${tag}\`"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | \`${raw}\` |"
+            echo "| Tag | \`${tag}\` |"
+            echo "| Previous release | \`${prev_version_tag:-none}\` |"
+            echo "| Prerelease | \`${is_prerelease}\` |"
+            echo "| Target commit | \`${TARGET_SHA}\` |"
+            echo "| Dry run | \`${dry_run}\` |"
+            echo ""
+            echo "### Included commits (plain-text preview)"
+            echo ""
+            echo '````text'
+            printf '%s\n' "$safe_preview"
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"
 
           {
             echo "tag=${tag}"
@@ -117,6 +222,7 @@ jobs:
             echo "is_prerelease=${is_prerelease}"
             echo "target_sha=${TARGET_SHA}"
             echo "prev_version_tag=${prev_version_tag}"
+            echo "dry_run=${dry_run}"
           } >> "$GITHUB_OUTPUT"
 
   verify:
@@ -130,23 +236,39 @@ jobs:
       tag: ${{ needs.plan.outputs.tag }}
       version_string: ${{ needs.plan.outputs.version }}
       ref: ${{ needs.plan.outputs.target_sha }}
+      retention_days: 30
 
   publish-release:
     name: Publish GitHub Release
     needs: [plan, build]
+    if: needs.plan.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
+    # Protected GitHub Environment requiring explicit reviewer approval (aditzel)
+    # and restricted to main / v* tags.
+    environment:
+      name: release
+      url: https://github.com/${{ github.repository }}/releases/tag/${{ needs.plan.outputs.tag }}
     permissions:
       contents: write
+      actions: read
     steps:
-      - name: Re-verify explicit release approval
+      - name: Re-verify release environment protection fails closed
         env:
-          APPROVED_RELEASE_VERSION: ${{ vars.APPROVED_RELEASE_VERSION }}
-          VERSION: ${{ needs.plan.outputs.version }}
-          TAG: ${{ needs.plan.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          approved="${APPROVED_RELEASE_VERSION#v}"
-          if [ -z "$approved" ] || [ "$VERSION" != "$approved" ]; then
-            echo "Release ${TAG} is not explicitly approved via repository variable APPROVED_RELEASE_VERSION." >&2
+          if ! env_json="$(gh api "repos/${GH_REPO}/environments/release")"; then
+            echo "Refusing to publish: unable to read GitHub environment 'release' metadata." >&2
+            exit 1
+          fi
+          env_ok="$(printf '%s' "$env_json" | jq -r '
+            (.can_admins_bypass == false) and
+            ([.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length > 0) and
+            ([.protection_rules[]? | select(.type == "branch_policy")] | length > 0) and
+            ((.deployment_branch_policy.protected_branches == true) or (.deployment_branch_policy.custom_branch_policies == true))
+          ' 2>/dev/null || echo false)"
+          if [ "$env_ok" != "true" ]; then
+            echo "Refusing to publish: GitHub environment 'release' is missing required_reviewers, branch_policy, or can_admins_bypass=false." >&2
             exit 1
           fi
 
@@ -170,8 +292,7 @@ jobs:
           sha256sum -c SHA256SUMS.txt
 
           # Create a draft release via REST API to get its exact database ID so
-          # failure cleanup can only ever delete this run's draft, never an
-          # existing published release.
+          # failure cleanup can only ever delete this run's unpublished draft.
           notes_payload="$(jq -cn \
             --arg tag "$TAG" \
             --arg target "$TARGET_SHA" \
@@ -197,7 +318,10 @@ jobs:
 
           cleanup_draft() {
             if [ -n "${draft_id:-}" ]; then
-              gh api -X DELETE "repos/${GH_REPO}/releases/${draft_id}" >/dev/null 2>&1 || true
+              is_draft="$(gh api "repos/${GH_REPO}/releases/${draft_id}" --jq '.draft' 2>/dev/null || echo false)"
+              if [ "$is_draft" = "true" ]; then
+                gh api -X DELETE "repos/${GH_REPO}/releases/${draft_id}" >/dev/null 2>&1 || true
+              fi
             fi
           }
           trap cleanup_draft EXIT
