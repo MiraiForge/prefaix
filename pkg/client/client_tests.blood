@@ -164,10 +164,23 @@ test "MarkdownStyler closes italics cleanly at newline and stream end without st
     let b = md.push("*trailing*")
     let tail = md.flush()
     let full = "$a$b$tail"
-    assert full.contains("\x1b[3msee below\x1b[0m\n")
+    assert full.contains("\x1b[3msee below\x1b[23m\n")
     assert !full.contains("see below*")
-    assert full.contains("\x1b[3mtrailing\x1b[0m")
+    assert full.contains("\x1b[3mtrailing\x1b[23m")
     assert !full.contains("trailing*")
+
+    // Unmatched emphasis markers, shell globs, and UTF-8 emphasis must render cleanly.
+    let md2 = MarkdownStyler.new(true, 80)
+    let g1 = md2.push("Files matching src/*.ts and tests/*.ts\n")
+    let g2 = md2.push("Run rm *.tmp and find **/*.blood\n")
+    let g3 = md2.push("**café** and *日本語* and unmatched *word")
+    let gt = md2.flush()
+    let globs = "$g1$g2$g3$gt"
+    assert globs.contains("Files matching src/*.ts and tests/*.ts\n")
+    assert globs.contains("Run rm *.tmp and find **/*.blood\n")
+    assert globs.contains("\x1b[1mcafé\x1b[22m")
+    assert globs.contains("\x1b[3m日本語\x1b[23m")
+    assert globs.contains("unmatched *word")
 }
 
 test "MarkdownStyler preserves embedded backticks in double-backtick inline code spans" {
