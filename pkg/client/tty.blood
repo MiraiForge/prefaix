@@ -110,7 +110,7 @@ pub fn plain_text(text: str) -> str {
                 i += 2
                 while i < n && !(text.byte(i) >= 0x40 && text.byte(i) <= 0x7E) { i += 1 }
                 if i < n { i += 1 }
-            } else if i + 1 < n && text.byte(i + 1) == ']' {
+            } else if i + 1 < n && (text.byte(i + 1) == ']' || text.byte(i + 1) == 'P' || text.byte(i + 1) == '_' || text.byte(i + 1) == '^' || text.byte(i + 1) == 'X') {
                 i += 2
                 while i < n {
                     if text.byte(i) == 0x07 { i += 1; break }

@@ -2,12 +2,21 @@ namespace prefaix.client
 
 const ESC_DIM: str = "\x1b[2m"
 const ESC_BOLD: str = "\x1b[1m"
+const ESC_DIM_ITALIC: str = "\x1b[2;3m"
 const ESC_RED: str = "\x1b[31m"
 const ESC_GREEN: str = "\x1b[32m"
+const ESC_YELLOW: str = "\x1b[33m"
 const ESC_CYAN: str = "\x1b[36m"
+const ESC_BOLD_CYAN: str = "\x1b[1;36m"
 const ESC_GREY: str = "\x1b[90m"
 const ESC_RESET: str = "\x1b[0m"
 const ESC_CLEAR_LINE: str = "\r\x1b[2K"
+const ESC_HIDE_CURSOR: str = "\x1b[?25l"
+const ESC_SHOW_CURSOR: str = "\x1b[?25h"
+
+const SPINNER_INTERVAL_MS: u64 = 80
+const SPINNER_ELAPSED_THRESHOLD_MS: u64 = 300
+const MAX_TOOL_ALIGN_WIDTH: u64 = 100
 
 @derive(Copy, Eq, Show)
 pub struct TermCaps {
@@ -20,10 +29,13 @@ pub struct TermCaps {
 
 pub fn detect_caps(env: Map<str, str>, is_tty: bool, cols: u64, rows: u64) -> TermCaps {
     let term = match env.get_view("TERM") { .Some(v) => v.to_owned(), .None => "" }
+    let plain_raw = match env.get_view("PREFAIX_PLAIN") { .Some(v) => v.to_owned(), .None => "" }
+    let plain_low = std.text.ascii_lower_str(plain_raw.trim())
+    let plain = !plain_low.is_empty() && plain_low != "0" && plain_low != "false"
     let no_color = env.contains("NO_COLOR")
     let dumb = term == "dumb"
-    let color = is_tty && !no_color && !dumb
-    let in_place = is_tty && !dumb
+    let color = is_tty && !no_color && !dumb && !plain
+    let in_place = is_tty && !no_color && !dumb && !plain
     let w = if cols < 20 { 80 } else { cols }
     let r = if rows < 5 { 24 } else { rows }
     TermCaps { is_tty, color, in_place, width: w, rows: r }
@@ -34,24 +46,58 @@ pub fn paint(caps: TermCaps, code: str, text: str) -> str {
     "$code$text$ESC_RESET"
 }
 
-pub fn render_notice(level: prefaix.core.NoticeLevel, text: str, caps: TermCaps) -> str {
-    let code = match level {
-        .Error => ESC_RED
-        .Warn => ESC_GREY
-        .Info => ESC_DIM
+pub fn spinner_glyph(frame: u64) -> str {
+    match frame % 10 {
+        0 => "⠋"
+        1 => "⠙"
+        2 => "⠹"
+        3 => "⠸"
+        4 => "⠼"
+        5 => "⠴"
+        6 => "⠦"
+        7 => "⠧"
+        8 => "⠇"
+        _ => "⠏"
     }
-    paint(caps, code, text)
+}
+
+pub fn render_notice(level: prefaix.core.NoticeLevel, text: str, caps: TermCaps) -> str {
+    if !caps.color {
+        return text.clone()
+    }
+    match level {
+        .Error => "${ESC_RED}✗ $text$ESC_RESET"
+        .Warn => "${ESC_YELLOW}! $text$ESC_RESET"
+        .Info => "${ESC_DIM}· $text$ESC_RESET"
+    }
 }
 
 pub fn format_ms(ms: Option<u64>) -> str {
     let .Some(v) = ms else { return "" }
     if v < 1000 {
         "${v}ms"
-    } else {
+    } else if v < 60_000 {
         let tenths = (v + 50) / 100
         let secs = tenths / 10
         let frac = tenths % 10
         "$secs.${frac}s"
+    } else {
+        let total_secs = (v + 500) / 1000
+        let mins = total_secs / 60
+        let secs = total_secs % 60
+        "${mins}m ${secs}s"
+    }
+}
+
+pub fn format_elapsed_secs(elapsed_ms: u64) -> str {
+    if elapsed_ms < 60_000 {
+        let secs = format_f64_1(elapsed_ms.to_f64() / 1000.0)
+        "${secs}s"
+    } else {
+        let total_secs = (elapsed_ms + 500) / 1000
+        let mins = total_secs / 60
+        let secs = total_secs % 60
+        "${mins}m ${secs}s"
     }
 }
 
@@ -70,10 +116,23 @@ pub fn format_f64_3(val: f64) -> str {
     "$whole.$pad"
 }
 
+@derive(Copy, Eq, Show)
+pub enum SpinnerPhase {
+    Idle
+    Waiting
+    Thinking
+    Tool
+    Compacting
+    Retrying
+    Aborting
+}
+
 priv struct ToolLine {
     id: str
     name: str
     summary: str
+    end_summary: Option<str>
+    preview: Option<str>
     started_at_ms: u64
     done: bool
     ok: bool
@@ -84,8 +143,11 @@ priv struct ToolLine {
 pub struct Renderer {
     pub caps: TermCaps
     pub footer_fields: Vec<str>
+    pub thinking_mode: prefaix.core.ThinkingDisplay
     pub started_at_ms: u64
     pub raw_mode: bool
+    pub defer_footer: bool
+    pub is_edit_turn: bool
     pub tools_run: u64
     pub model: Option<str>
     pub cost_usd: Option<f64>
@@ -94,9 +156,31 @@ pub struct Renderer {
     pub buffer: str
     pub mid_line: bool
     pub finished: bool
+    pub footer_printed: bool
     pub stdout_buf: str
     pub stderr_buf: str
     pub capture_only: bool
+    pub phase: SpinnerPhase
+    waiting_label: str
+    status_hint: Option<str>
+    retry_label: str
+    spinner_anchor_ms: u64
+    last_spinner_frame: u64
+    last_spinner_draw_ms: u64
+    spinner_visible: bool
+    spinner_dirty: bool
+    last_spinner_line: str
+    thinking_started_ms: u64
+    in_thinking_phase: bool
+    thinking_summary_emitted: bool
+    thinking_tail_raw: str
+    thinking_snippet: str
+    in_thinking_stream: bool
+    thinking_mid_line: bool
+    wrote_tool_block: bool
+    wrote_text_since_tools: bool
+    settled_stop_reason: Option<prefaix.core.StopReason>
+    md: MarkdownStyler
     tools: Vec<ToolLine>
 }
 
@@ -104,8 +188,11 @@ pub fn Renderer.new(caps: TermCaps, footer_fields: Vec<str>, started_at_ms: u64,
     Renderer {
         caps,
         footer_fields: footer_fields.clone(),
+        thinking_mode: .Hidden,
         started_at_ms,
         raw_mode: false,
+        defer_footer: false,
+        is_edit_turn: false,
         tools_run: 0,
         model: .None,
         cost_usd: .None,
@@ -114,9 +201,31 @@ pub fn Renderer.new(caps: TermCaps, footer_fields: Vec<str>, started_at_ms: u64,
         buffer: "",
         mid_line: false,
         finished: false,
+        footer_printed: false,
         stdout_buf: "",
         stderr_buf: "",
         capture_only,
+        phase: .Idle,
+        waiting_label: "working…",
+        status_hint: .None,
+        retry_label: "",
+        spinner_anchor_ms: started_at_ms,
+        last_spinner_frame: 0,
+        last_spinner_draw_ms: 0,
+        spinner_visible: false,
+        spinner_dirty: false,
+        last_spinner_line: "",
+        thinking_started_ms: started_at_ms,
+        in_thinking_phase: false,
+        thinking_summary_emitted: false,
+        thinking_tail_raw: "",
+        thinking_snippet: "",
+        in_thinking_stream: false,
+        thinking_mid_line: false,
+        wrote_tool_block: false,
+        wrote_text_since_tools: false,
+        settled_stop_reason: .None,
+        md: MarkdownStyler.new(caps.color, caps.width),
         tools: [],
     }
 }
@@ -139,6 +248,145 @@ priv fn write_err(mut r: Renderer, text: str) needs { std.sys.Stdio } {
     } else {
         let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(formatted)).ok()
     }
+}
+
+priv fn clear_spinner(mut r: Renderer) needs { std.sys.Stdio } {
+    if !r.spinner_visible {
+        return
+    }
+    write_err(mut r, "$ESC_CLEAR_LINE$ESC_SHOW_CURSOR")
+    r.spinner_visible = false
+    r.last_spinner_line = ""
+}
+
+priv fn emit_styled_stdout(mut r: Renderer, styled: str, now_ms: u64) needs { std.sys.Stdio } {
+    if styled.is_empty() { return }
+    end_thinking_block(mut r, now_ms, true)
+    clear_spinner(mut r)
+    if r.wrote_tool_block && !r.wrote_text_since_tools && r.caps.is_tty {
+        write_err(mut r, "\n")
+    }
+    write_out(mut r, styled)
+    r.mid_line = !styled.ends_with("\n")
+    r.wrote_text_since_tools = true
+    r.phase = .Idle
+}
+
+priv fn flush_markdown_out(mut r: Renderer, now_ms: u64) needs { std.sys.Stdio } {
+    let tail = r.md.flush()
+    if !tail.is_empty() {
+        emit_styled_stdout(mut r, tail, now_ms)
+    }
+}
+
+priv fn end_thinking_block(mut r: Renderer, now_ms: u64, add_gap: bool) needs { std.sys.Stdio } {
+    if r.in_thinking_stream {
+        if r.thinking_mid_line {
+            write_err(mut r, "\n")
+            r.thinking_mid_line = false
+        }
+        if add_gap {
+            write_err(mut r, "\n")
+        }
+        r.in_thinking_stream = false
+        r.in_thinking_phase = false
+        r.thinking_summary_emitted = true
+        return
+    }
+    if r.thinking_mode == .Summary && r.in_thinking_phase && !r.thinking_summary_emitted {
+        clear_spinner(mut r)
+        let dur_ms = if now_ms >= r.thinking_started_ms { now_ms - r.thinking_started_ms } else { 0 }
+        let label = "thought for ${format_elapsed_secs(dur_ms)}"
+        let rendered = if r.caps.color { "${ESC_DIM}· $label$ESC_RESET" } else { label }
+        write_err(mut r, "$rendered\n")
+        r.thinking_summary_emitted = true
+    }
+    r.in_thinking_phase = false
+}
+
+priv fn update_thinking_snippet(mut r: Renderer, safe: str) {
+    let raw = "${r.thinking_tail_raw}$safe"
+    if raw.len() > 256 {
+        let cut = raw.len() - 256
+        while cut < raw.len() && !raw.is_char_boundary(cut) {
+            cut += 1
+        }
+        let v: view str = raw[cut..]
+        r.thinking_tail_raw = v.to_owned()
+    } else {
+        r.thinking_tail_raw = raw
+    }
+    // Keep the most recent non-empty line collapsed to single spaces.
+    let lines = r.thinking_tail_raw.lines()
+    let latest = ""
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let c = collapse_single_line(lines[i])
+        if !c.is_empty() {
+            latest = c
+            break
+        }
+    }
+    if latest.is_empty() {
+        latest = collapse_single_line(r.thinking_tail_raw)
+    }
+    // Retain up to the trailing 96 bytes snapped to a word boundary so snippets never start mid-word.
+    if latest.len() > 96 {
+        let cut = latest.len() - 96
+        while cut < latest.len() && !latest.is_char_boundary(cut) {
+            cut += 1
+        }
+        let word_cut = cut
+        while word_cut < latest.len() && latest.byte(word_cut) != ' ' {
+            word_cut += 1
+        }
+        if word_cut + 1 < latest.len() {
+            cut = word_cut + 1
+        }
+        let v: view str = latest[cut..]
+        r.thinking_snippet = v.to_owned().trim()
+    } else {
+        r.thinking_snippet = latest
+    }
+}
+
+priv fn emit_thinking_stream(mut r: Renderer, safe: str, now_ms: u64) needs { std.sys.Stdio } {
+    if safe.is_empty() { return }
+    clear_spinner(mut r)
+    if !r.in_thinking_stream {
+        r.in_thinking_stream = true
+        r.thinking_started_ms = now_ms
+        let hdr = if r.caps.color { "${ESC_DIM_ITALIC}thinking$ESC_RESET" } else { "thinking:" }
+        write_err(mut r, "$hdr\n")
+    }
+    if !r.caps.color {
+        write_err(mut r, safe)
+    } else {
+        // Style each line independently so SGR never spans newlines or bleeds into prompts.
+        let n = safe.len()
+        let seg_start: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            if safe.byte(i) == '\n' {
+                if i > seg_start {
+                    let v: view str = safe[seg_start..i]
+                    let piece = v.to_owned()
+                    write_err(mut r, "$ESC_DIM_ITALIC$piece$ESC_RESET\n")
+                } else {
+                    write_err(mut r, "\n")
+                }
+                seg_start = i + 1
+            }
+            i += 1
+        }
+        if seg_start < n {
+            let v: view str = safe[seg_start..]
+            let piece = v.to_owned()
+            write_err(mut r, "$ESC_DIM_ITALIC$piece$ESC_RESET")
+        }
+    }
+    r.thinking_mid_line = !safe.ends_with("\n")
 }
 
 /// Strips ANSI escape sequences (CSI, OSC, DCS/APC/PM/SOS, bare ESC) and unsafe C0/C1
@@ -199,12 +447,249 @@ pub fn sanitize_terminal_text(text: str) -> str {
     out.to_str() ?? ""
 }
 
+/// Starts immediate visual feedback for a turn before the first daemon event arrives.
+pub fn Renderer.begin_turn(mut r: Renderer, label: str, is_edit: bool, now_ms: u64) needs { std.sys.Stdio } {
+    r.started_at_ms = now_ms
+    r.spinner_anchor_ms = now_ms
+    r.is_edit_turn = is_edit
+    r.waiting_label = if label.is_empty() { "working…" } else { label.clone() }
+    r.phase = .Waiting
+    r.spinner_dirty = true
+    r.tick(now_ms)
+}
+
+/// Transitions the spinner into aborting state when the user presses Esc/Ctrl+C.
+pub fn Renderer.set_aborting(mut r: Renderer, now_ms: u64) needs { std.sys.Stdio } {
+    if r.caps.in_place && !r.mid_line && !r.finished {
+        r.phase = .Aborting
+        r.spinner_dirty = true
+        r.tick(now_ms)
+    } else {
+        r.notice("aborting…", .Info)
+    }
+}
+
+/// Temporarily clears the in-place spinner before interactive UI dialogs run.
+pub fn Renderer.suspend_spinner(mut r: Renderer) needs { std.sys.Stdio } {
+    clear_spinner(mut r)
+    if r.in_thinking_stream {
+        if r.thinking_mid_line {
+            write_err(mut r, "\n")
+            r.thinking_mid_line = false
+        }
+        r.in_thinking_stream = false
+    }
+}
+
+/// Resumes the waiting indicator after an interactive dialog finishes.
+pub fn Renderer.resume_waiting(mut r: Renderer, now_ms: u64) needs { std.sys.Stdio } {
+    if r.finished { return }
+    r.phase = if active_tool_index(r.tools) is .Some(_) { .Tool } else { .Waiting }
+    r.spinner_dirty = true
+    r.tick(now_ms)
+}
+
+/// Updates terminal width (e.g., on window resize).
+pub fn Renderer.set_width(mut r: Renderer, width: u64) {
+    let w = if width < 20 { 80 } else { width }
+    if w != r.caps.width {
+        r.caps.width = w
+        r.md.set_width(w)
+        r.spinner_dirty = true
+    }
+}
+
+priv fn active_tool_index(tools: Vec<ToolLine>) -> Option<u64> {
+    let i = tools.len()
+    while i > 0 {
+        i -= 1
+        if !tools[i].done {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn active_tool_count(tools: Vec<ToolLine>) -> u64 {
+    let count: u64 = 0
+    for i in 0..tools.len() {
+        if !tools[i].done { count += 1 }
+    }
+    count
+}
+
+priv fn format_spinner_line(r: Renderer, frame: u64, now_ms: u64) -> str {
+    let max_cols = if r.caps.width > 1 { r.caps.width - 1 } else { 1 }
+    let glyph = spinner_glyph(frame)
+    let glyph_color = match r.phase {
+        .Compacting | .Retrying | .Aborting => ESC_YELLOW
+        _ => ESC_CYAN
+    }
+    let styled_glyph = paint(r.caps, glyph_color, glyph)
+
+    // Compute elapsed duration for the current phase.
+    let elapsed_base = match r.phase {
+        .Tool => match active_tool_index(r.tools) {
+            .Some(idx) => r.tools[idx].started_at_ms
+            .None => r.started_at_ms
+        }
+        .Thinking => r.thinking_started_ms
+        _ => r.started_at_ms
+    }
+    let elapsed_ms = if now_ms >= elapsed_base { now_ms - elapsed_base } else { 0 }
+    let show_meta = elapsed_ms >= SPINNER_ELAPSED_THRESHOLD_MS && r.phase != .Aborting
+    let elapsed_str = if show_meta { format_elapsed_secs(elapsed_ms) } else { "" }
+
+    let hint_full = if r.is_edit_turn { "esc abort" } else { "esc abort · ^z detach" }
+    let meta_full = if show_meta { "$elapsed_str · $hint_full" } else { "" }
+    let meta_short = if show_meta { "$elapsed_str · esc abort" } else { "" }
+    let meta_min = elapsed_str.clone()
+
+    // Active tool phase has rich structured layout: `⠋ name  summary  › preview  0.8s · esc abort`.
+    if r.phase == .Tool {
+        if active_tool_index(r.tools) is .Some(idx) {
+            let t = r.tools[idx]
+            let extra = active_tool_count(r.tools)
+            let raw_name = collapse_single_line(sanitize_terminal_text(t.name))
+            let raw_badge = if extra > 1 { " (+${extra - 1})" } else { "" }
+            let sum_clean = collapse_single_line(sanitize_terminal_text(t.summary))
+            let prev_clean = match t.preview {
+                .Some(p) => collapse_single_line(sanitize_terminal_text(p))
+                .None => ""
+            }
+            // Guarantee tool name + badge fit strictly within max_cols even on narrow terminals.
+            let name_budget = if max_cols > 2 { max_cols - 2 } else { 0 }
+            let badge = if !raw_badge.is_empty() && display_width(raw_badge) + 4 <= name_budget {
+                raw_badge
+            } else {
+                ""
+            }
+            let badge_w = display_width(badge)
+            let max_name_w = if name_budget > badge_w { name_budget - badge_w } else { 0 }
+            let name_clean = if max_name_w > 0 { truncate_display(raw_name, max_name_w) } else { "" }
+
+            // Pick widest metadata suffix that leaves comfortable room for tool name + summary.
+            let prefix_cols = 2 + display_width(name_clean) + badge_w
+            let chosen_meta = if !meta_short.is_empty() && prefix_cols + 20 + 2 + display_width(meta_short) <= max_cols {
+                meta_short.clone()
+            } else if !meta_min.is_empty() && prefix_cols + 12 + 2 + display_width(meta_min) <= max_cols {
+                meta_min.clone()
+            } else {
+                ""
+            }
+            let meta_cols = if chosen_meta.is_empty() { 0 } else { 2 + display_width(chosen_meta) }
+            let body_budget = if max_cols > prefix_cols + meta_cols { max_cols - prefix_cols - meta_cols } else { 0 }
+
+            let name_styled = paint(r.caps, ESC_BOLD, name_clean)
+            let badge_styled = if badge.is_empty() { "" } else { paint(r.caps, ESC_DIM, badge) }
+            let out = "$styled_glyph $name_styled$badge_styled"
+
+            if body_budget >= 4 && !sum_clean.is_empty() {
+                let sum_w = display_width(sum_clean)
+                if !prev_clean.is_empty() && 2 + sum_w + 4 + 6 <= body_budget {
+                    let prev_budget = body_budget - 2 - sum_w - 3
+                    let prev_fit = truncate_display(prev_clean, prev_budget)
+                    let prev_styled = paint(r.caps, ESC_DIM, "› $prev_fit")
+                    out = "$out  $sum_clean $prev_styled"
+                } else {
+                    let sum_fit = truncate_display(sum_clean, body_budget - 2)
+                    out = "$out  $sum_fit"
+                }
+            }
+            if !chosen_meta.is_empty() {
+                let meta_styled = paint(r.caps, ESC_DIM, chosen_meta)
+                out = "$out  $meta_styled"
+            }
+            return out
+        }
+    }
+
+    // Non-tool phases: `⠋ <label>  <meta>`.
+    let label = match r.phase {
+        .Waiting => match r.status_hint {
+            .Some(sh) if !sh.is_empty() => sh.clone()
+            _ => r.waiting_label.clone()
+        }
+        .Thinking => {
+            if r.thinking_mode == .Summary && !r.thinking_snippet.is_empty() {
+                "thinking: ${r.thinking_snippet}"
+            } else {
+                "thinking…"
+            }
+        }
+        .Compacting => "compacting context…"
+        .Retrying => if r.retry_label.is_empty() { "retrying…" } else { "retrying (${r.retry_label})…" }
+        .Aborting => "aborting…"
+        _ => "working…"
+    }
+    let clean_label = collapse_single_line(sanitize_terminal_text(label))
+
+    let chosen_meta = if !meta_full.is_empty() && 2 + 12 + 2 + display_width(meta_full) <= max_cols {
+        meta_full.clone()
+    } else if !meta_short.is_empty() && 2 + 10 + 2 + display_width(meta_short) <= max_cols {
+        meta_short.clone()
+    } else if !meta_min.is_empty() && 2 + 8 + 2 + display_width(meta_min) <= max_cols {
+        meta_min.clone()
+    } else {
+        ""
+    }
+    let meta_cols = if chosen_meta.is_empty() { 0 } else { 2 + display_width(chosen_meta) }
+    let label_budget = if max_cols > 2 + meta_cols { max_cols - 2 - meta_cols } else { 0 }
+    let label_fit = if label_budget > 0 { truncate_display(clean_label, label_budget) } else { "" }
+
+    let styled_label = if r.phase == .Thinking && r.thinking_mode == .Summary && label_fit.starts_with("thinking: ") {
+        let rest_v: view str = label_fit[10..]
+        let rest = rest_v.to_owned()
+        "${paint(r.caps, ESC_BOLD, "thinking")} ${paint(r.caps, ESC_DIM, rest)}"
+    } else {
+        label_fit
+    }
+
+    if chosen_meta.is_empty() {
+        "$styled_glyph $styled_label"
+    } else {
+        "$styled_glyph $styled_label  ${paint(r.caps, ESC_DIM, chosen_meta)}"
+    }
+}
+
+/// Advances the live in-place spinner indicator when the turn is waiting on the daemon, model, or tool.
+pub fn Renderer.tick(mut r: Renderer, now_ms: u64) needs { std.sys.Stdio } {
+    if !r.caps.in_place || r.finished || r.mid_line || r.in_thinking_stream || r.phase == .Idle {
+        return
+    }
+    let frame = if now_ms >= r.spinner_anchor_ms {
+        (now_ms - r.spinner_anchor_ms) / SPINNER_INTERVAL_MS
+    } else {
+        0
+    }
+    if r.spinner_visible && !r.spinner_dirty && frame == r.last_spinner_frame {
+        return
+    }
+    let line = format_spinner_line(r, frame, now_ms)
+    if !r.spinner_visible || line != r.last_spinner_line {
+        write_err(mut r, "$ESC_CLEAR_LINE$ESC_HIDE_CURSOR$line")
+        r.spinner_visible = true
+        r.last_spinner_line = line
+    }
+    r.last_spinner_frame = frame
+    r.last_spinner_draw_ms = now_ms
+    r.spinner_dirty = false
+}
+
 pub fn Renderer.line(mut r: Renderer, text: str) needs { std.sys.Stdio } {
+    clear_spinner(mut r)
     write_out(mut r, "$text\n")
 }
 
 pub fn Renderer.notice(mut r: Renderer, text: str, level: prefaix.core.NoticeLevel) needs { std.sys.Stdio } {
+    clear_spinner(mut r)
+    if r.in_thinking_stream && r.thinking_mid_line {
+        write_err(mut r, "\n")
+        r.thinking_mid_line = false
+        r.in_thinking_stream = false
+    }
     if r.mid_line {
+        flush_markdown_out(mut r, r.started_at_ms)
         write_out(mut r, "\n")
         r.mid_line = false
     }
@@ -220,61 +705,147 @@ pub fn Renderer.take_buffer(mut r: Renderer) -> str {
 }
 
 priv fn render_tool_line(caps: TermCaps, t: ToolLine) -> str {
-    let status = if t.ok {
-        paint(caps, ESC_GREEN, "✓ ${format_ms(t.ms)}")
+    let dur_str = format_ms(t.ms)
+    let status_plain = if t.ok {
+        if dur_str.is_empty() { "✓" } else { "✓ $dur_str" }
     } else {
-        paint(caps, ESC_RED, "✗ ${format_ms(t.ms)}")
+        if dur_str.is_empty() { "✗" } else { "✗ $dur_str" }
     }
-    let left = "⏺ ${sanitize_terminal_text(t.name)}  ${sanitize_terminal_text(t.summary)}"
-    let status_plain_len = 2 + format_ms(t.ms).len()
-    let gap: u64 = if caps.width > left.len() + status_plain_len {
-        caps.width - left.len() - status_plain_len
+    let status_styled = if t.ok {
+        paint(caps, ESC_GREEN, status_plain)
+    } else {
+        paint(caps, ESC_RED, status_plain)
+    }
+
+    let name_clean = collapse_single_line(sanitize_terminal_text(t.name))
+    let sum_clean = collapse_single_line(sanitize_terminal_text(t.summary))
+    let end_clean = match t.end_summary {
+        .Some(es) => collapse_single_line(sanitize_terminal_text(es))
+        .None => ""
+    }
+
+    let target_w = if caps.width > MAX_TOOL_ALIGN_WIDTH { MAX_TOOL_ALIGN_WIDTH } else { caps.width }
+    let status_cols = display_width(status_plain)
+    let max_name_cols = if target_w > status_cols + 3 { target_w - status_cols - 3 } else { 1 }
+    if display_width(name_clean) > max_name_cols {
+        name_clean = truncate_display(name_clean, max_name_cols)
+    }
+    let marker_name_cols = 2 + display_width(name_clean) // "⏺ " + name
+    let avail_for_details = if target_w > marker_name_cols + status_cols + 2 {
+        target_w - marker_name_cols - status_cols - 2
+    } else {
+        0
+    }
+
+    let sum_fit = ""
+    let end_fit = ""
+    if !sum_clean.is_empty() && avail_for_details >= 3 {
+        let sum_w = display_width(sum_clean)
+        if !end_clean.is_empty() {
+            let end_w = display_width(end_clean)
+            if 2 + sum_w + 2 + end_w <= avail_for_details {
+                sum_fit = sum_clean
+                end_fit = end_clean
+            } else if 2 + sum_w + 2 + 8 <= avail_for_details {
+                sum_fit = sum_clean
+                end_fit = truncate_display(end_clean, avail_for_details - 4 - sum_w)
+            } else {
+                // Keep primary summary legible; preserve end summary only if room remains.
+                let sum_budget = avail_for_details - 2
+                sum_fit = truncate_display(sum_clean, sum_budget)
+            }
+        } else {
+            sum_fit = truncate_display(sum_clean, avail_for_details - 2)
+        }
+    } else if sum_clean.is_empty() && !end_clean.is_empty() && avail_for_details >= 3 {
+        end_fit = truncate_display(end_clean, avail_for_details - 2)
+    }
+
+    let marker_styled = if t.ok { paint(caps, ESC_GREEN, "⏺") } else { paint(caps, ESC_RED, "⏺") }
+    let name_styled = paint(caps, ESC_BOLD, name_clean)
+    let left_styled = "$marker_styled $name_styled"
+    let left_cols = marker_name_cols
+
+    if !sum_fit.is_empty() {
+        left_styled = "$left_styled  $sum_fit"
+        left_cols += 2 + display_width(sum_fit)
+    }
+    if !end_fit.is_empty() {
+        let sep = if sum_fit.is_empty() { "  " } else { " " }
+        let end_styled = paint(caps, ESC_DIM, end_fit)
+        left_styled = "$left_styled$sep$end_styled"
+        left_cols += sep.len() + display_width(end_fit)
+    }
+
+    let gap: u64 = if target_w > left_cols + status_cols {
+        target_w - left_cols - status_cols
     } else {
         1
     }
     let spaces = std.bytes.Bytes.with_capacity(gap)
     for _ in 0..gap { spaces.push_byte(' ') }
     let sp = spaces.to_str() ?? " "
-    "$left$sp$status"
+    "$left_styled$sp$status_styled"
 }
 
 priv fn flush_finished_tools(mut r: Renderer) needs { std.sys.Stdio } {
     for i in 0..r.tools.len() {
         if r.tools[i].done && !r.tools[i].drawn {
+            clear_spinner(mut r)
             let line = render_tool_line(r.caps, r.tools[i])
             r.tools[i].drawn = true
-            if r.caps.in_place && !r.mid_line {
-                write_err(mut r, ESC_CLEAR_LINE)
-            }
+            r.wrote_tool_block = true
+            r.wrote_text_since_tools = false
             write_err(mut r, "$line\n")
         }
     }
 }
 
 priv fn print_footer(mut r: Renderer, stop_reason: prefaix.core.StopReason, now_ms: u64) needs { std.sys.Stdio } {
+    clear_spinner(mut r)
     let elapsed_ms = if now_ms >= r.started_at_ms { now_ms - r.started_at_ms } else { 0 }
-    let secs = format_f64_1(elapsed_ms.to_f64() / 1000.0)
-    let time_str = if stop_reason == .Stop { "${secs}s" } else { "${secs}s (${stop_reason.as_str()})" }
+    let base_time = format_elapsed_secs(elapsed_ms)
+    let time_str = if stop_reason == .Stop { base_time } else { "$base_time (${stop_reason.as_str()})" }
 
     let parts: Vec<str> = []
     for f in r.footer_fields {
         match f {
             "time" => parts.push(time_str.clone())
-            "tools" => parts.push("${r.tools_run} tools")
+            "tools" => {
+                if r.tools_run == 1 {
+                    parts.push("1 tool")
+                } else if r.tools_run > 1 {
+                    parts.push("${r.tools_run} tools")
+                }
+            }
             "cost" => {
                 if r.cost_usd is .Some(c) {
-                    let cs = format_f64_3(c)
-                    parts.push("$$$cs")
+                    if c > 0.0 {
+                        if c < 0.001 {
+                            parts.push("<$$0.001")
+                        } else {
+                            let cs = format_f64_3(c)
+                            parts.push("$$$cs")
+                        }
+                    }
                 }
             }
             "context" => {
                 if r.context_pct is .Some(p) {
-                    let pct: u64 = if p <= 0.0 { 0 } else { (p + 0.5).to_u64() }
-                    parts.push("ctx ${pct}%")
+                    if p > 0.0 {
+                        let pct: u64 = (p + 0.5).to_u64()
+                        if pct > 0 {
+                            parts.push("ctx ${pct}%")
+                        }
+                    }
                 }
             }
             "model" => {
-                if r.model is .Some(m) { parts.push(m.clone()) }
+                if r.model is .Some(m) {
+                    if !m.is_empty() {
+                        parts.push(m.clone())
+                    }
+                }
             }
             _ => ()
         }
@@ -286,25 +857,112 @@ priv fn print_footer(mut r: Renderer, stop_reason: prefaix.core.StopReason, now_
     }
 }
 
+/// Applies final metadata from `TurnEnd` (model, usage, context %) and prints the deferred footer.
+pub fn Renderer.finish_turn(mut r: Renderer, summary: prefaix.core.TurnSummary, now_ms: u64) needs { std.sys.Stdio } {
+    clear_spinner(mut r)
+    if summary.usage is .Some(u) {
+        if u.cost_usd is .Some(c) {
+            if r.cost_usd is .None || c > 0.0 {
+                r.cost_usd = .Some(c)
+            }
+        }
+    }
+    if summary.context_pct is .Some(p) {
+        r.context_pct = .Some(p)
+    }
+    if summary.model is .Some(m) {
+        if !m.id.is_empty() {
+            r.model = .Some(m.id.clone())
+        }
+    }
+    if !r.finished {
+        r.handle(.Settled { stop_reason: summary.status, error: summary.error.clone() }, now_ms)
+    }
+    if !r.footer_printed {
+        r.footer_printed = true
+        print_footer(mut r, summary.status, now_ms)
+    }
+    r.phase = .Idle
+}
+
+/// Ensures no spinner or hidden cursor remains when exiting early (error, detach, abort).
+pub fn Renderer.cleanup(mut r: Renderer, now_ms: u64) needs { std.sys.Stdio } {
+    clear_spinner(mut r)
+    if r.in_thinking_stream && r.thinking_mid_line {
+        write_err(mut r, "\n")
+        r.thinking_mid_line = false
+        r.in_thinking_stream = false
+    }
+    flush_markdown_out(mut r, now_ms)
+    if r.mid_line {
+        write_out(mut r, "\n")
+        r.mid_line = false
+    }
+    if r.finished && !r.footer_printed {
+        r.footer_printed = true
+        print_footer(mut r, r.settled_stop_reason ?? .Stop, now_ms)
+    }
+    r.phase = .Idle
+}
+
 pub fn Renderer.handle(mut r: Renderer, event: prefaix.core.AgentEvent, now_ms: u64) needs { std.sys.Stdio } {
     match event {
-        .TurnStart => ()
+        .TurnStart => {
+            if r.phase == .Idle {
+                r.phase = .Waiting
+                r.spinner_anchor_ms = now_ms
+                r.spinner_dirty = true
+            }
+            r.tick(now_ms)
+        }
         .TextDelta { text, .. } => {
             let safe = sanitize_terminal_text(text)
             if !safe.is_empty() {
-                write_out(mut r, safe)
                 r.last_text = "${r.last_text}$safe"
-                r.mid_line = !safe.ends_with("\n")
+                let styled = r.md.push(safe)
+                emit_styled_stdout(mut r, styled, now_ms)
             }
         }
         .TextEnd { .. } => {
+            flush_markdown_out(mut r, now_ms)
             if r.mid_line {
                 write_out(mut r, "\n")
                 r.mid_line = false
             }
         }
-        .ThinkingDelta { .. } => ()
+        .ThinkingDelta { text } => {
+            let safe = sanitize_terminal_text(text)
+            if !safe.is_empty() {
+                if !r.in_thinking_phase {
+                    r.in_thinking_phase = true
+                    r.thinking_started_ms = now_ms
+                    r.thinking_summary_emitted = false
+                    r.thinking_tail_raw = ""
+                    r.thinking_snippet = ""
+                }
+                match r.thinking_mode {
+                    .Hidden => {
+                        if r.phase != .Thinking {
+                            r.phase = .Thinking
+                            r.spinner_dirty = true
+                        }
+                        r.tick(now_ms)
+                    }
+                    .Summary => {
+                        update_thinking_snippet(mut r, safe)
+                        r.phase = .Thinking
+                        r.spinner_dirty = true
+                        r.tick(now_ms)
+                    }
+                    .Stream => {
+                        emit_thinking_stream(mut r, safe, now_ms)
+                    }
+                }
+            }
+        }
         .ToolStart { id, name, summary } => {
+            end_thinking_block(mut r, now_ms, false)
+            flush_markdown_out(mut r, now_ms)
             if r.mid_line {
                 write_out(mut r, "\n")
                 r.mid_line = false
@@ -314,14 +972,35 @@ pub fn Renderer.handle(mut r: Renderer, event: prefaix.core.AgentEvent, now_ms: 
                 id: id.clone(),
                 name: name.clone(),
                 summary: summary.clone(),
+                end_summary: .None,
+                preview: .None,
                 started_at_ms: now_ms,
                 done: false,
                 ok: true,
                 ms: .None,
                 drawn: false,
             })
+            r.phase = .Tool
+            r.spinner_dirty = true
+            r.tick(now_ms)
         }
-        .ToolUpdate { .. } => ()
+        .ToolUpdate { id, preview } => {
+            if preview is .Some(p) {
+                let clean = collapse_single_line(sanitize_terminal_text(p))
+                if !clean.is_empty() {
+                    for i in 0..r.tools.len() {
+                        if r.tools[i].id == id && !r.tools[i].done {
+                            r.tools[i].preview = .Some(clean)
+                            r.spinner_dirty = true
+                            break
+                        }
+                    }
+                    if r.phase == .Tool {
+                        r.tick(now_ms)
+                    }
+                }
+            }
+        }
         .ToolEnd { id, ok, summary, ms } => {
             for i in 0..r.tools.len() {
                 if r.tools[i].id == id {
@@ -331,24 +1010,55 @@ pub fn Renderer.handle(mut r: Renderer, event: prefaix.core.AgentEvent, now_ms: 
                     r.tools[i].ms = .Some(dur)
                     if summary is .Some(s) {
                         if !s.is_empty() {
-                            r.tools[i].summary = "${r.tools[i].summary} $s"
+                            r.tools[i].end_summary = .Some(s.clone())
                         }
                     }
                     break
                 }
             }
             flush_finished_tools(mut r)
+            if !r.finished {
+                r.phase = if active_tool_index(r.tools) is .Some(_) { .Tool } else { .Waiting }
+                r.spinner_dirty = true
+                r.tick(now_ms)
+            }
         }
         .Notice { level, text, .. } => {
             r.notice(text, level)
         }
-        .Status { .. } => ()
+        .Status { text, .. } => {
+            match text {
+                .Some(t) => {
+                    let clean = collapse_single_line(sanitize_terminal_text(t))
+                    r.status_hint = if clean.is_empty() { .None } else { .Some(clean) }
+                }
+                .None => {
+                    r.status_hint = .None
+                }
+            }
+            if r.phase == .Waiting {
+                r.spinner_dirty = true
+                r.tick(now_ms)
+            }
+        }
         .Retry { attempt, max, reason, .. } => {
-            r.notice("retrying ($attempt/$max): $reason", .Warn)
+            let clean_r = collapse_single_line(sanitize_terminal_text(reason))
+            r.notice("retrying ($attempt/$max): $clean_r", .Warn)
+            r.retry_label = "$attempt/$max"
+            r.phase = .Retrying
+            r.spinner_dirty = true
+            r.tick(now_ms)
         }
         .Compaction { phase, reason, .. } => {
             if phase == .Start {
                 r.notice("compacting ($reason)", .Info)
+                r.phase = .Compacting
+                r.spinner_dirty = true
+                r.tick(now_ms)
+            } else {
+                r.phase = .Waiting
+                r.spinner_dirty = true
+                r.tick(now_ms)
             }
         }
         .Usage { cost_usd, context_pct, .. } => {
@@ -362,6 +1072,11 @@ pub fn Renderer.handle(mut r: Renderer, event: prefaix.core.AgentEvent, now_ms: 
         .Settled { stop_reason, error } => {
             if !r.finished {
                 r.finished = true
+                r.settled_stop_reason = .Some(stop_reason)
+                r.phase = .Idle
+                clear_spinner(mut r)
+                end_thinking_block(mut r, now_ms, false)
+                flush_markdown_out(mut r, now_ms)
                 if r.mid_line {
                     write_out(mut r, "\n")
                     r.mid_line = false
@@ -372,27 +1087,59 @@ pub fn Renderer.handle(mut r: Renderer, event: prefaix.core.AgentEvent, now_ms: 
                     }
                 }
                 flush_finished_tools(mut r)
-                print_footer(mut r, stop_reason, now_ms)
+                if !r.defer_footer && !r.footer_printed {
+                    r.footer_printed = true
+                    print_footer(mut r, stop_reason, now_ms)
+                }
             }
         }
     }
 }
 
 pub fn render_select_dialog(title: str, message: Option<str>, options: Vec<str>, selected: u64, caps: TermCaps) -> str {
-    let lines: Vec<str> = []
-    if !title.is_empty() {
-        lines.push(paint(caps, ESC_BOLD, title))
+    let max_w = if caps.width > 1 { caps.width - 1 } else { 1 }
+    let opt_w = if max_w > 2 { max_w - 2 } else { 1 }
+    let max_rows = if caps.rows > 1 { caps.rows - 1 } else { 3 }
+    let has_title = !title.is_empty()
+    let has_msg = match message {
+        .Some(m) => !m.is_empty()
+        .None => false
     }
-    if message is .Some(m) {
-        if !m.is_empty() {
-            lines.push(paint(caps, ESC_GREY, m))
+    // Always reserve 1 row for the hint and at least 1 row for the options list.
+    let chrome_rows: u64 = 1 + (if has_title { 1 } else { 0 }) + (if has_msg { 1 } else { 0 })
+    let show_msg = has_msg && max_rows >= chrome_rows + 1
+    let used_chrome: u64 = 1 + (if has_title { 1 } else { 0 }) + (if show_msg { 1 } else { 0 })
+    let avail_opts = if max_rows > used_chrome { max_rows - used_chrome } else { 1 }
+    let visible_opts = if options.len() < avail_opts { options.len() } else { avail_opts }
+    let from = if selected + 1 > visible_opts { selected + 1 - visible_opts } else { 0 }
+
+    let lines: Vec<str> = []
+    if has_title {
+        lines.push(paint(caps, ESC_BOLD_CYAN, truncate_display(plain_text(title), max_w)))
+    }
+    if show_msg {
+        if message is .Some(m) {
+            lines.push(paint(caps, ESC_DIM, truncate_display(plain_text(m), max_w)))
         }
     }
-    for i in 0..options.len() {
-        let marker = if i == selected { "❯" } else { " " }
-        let line = "$marker ${options[i]}"
-        lines.push(if i == selected { paint(caps, ESC_BOLD, line) } else { line })
+    let shown: u64 = 0
+    while shown < visible_opts && from + shown < options.len() {
+        let idx = from + shown
+        let opt_fit = truncate_display(plain_text(options[idx]), opt_w)
+        if idx == selected {
+            let marker = paint(caps, ESC_BOLD_CYAN, "❯")
+            let label = paint(caps, ESC_BOLD, opt_fit)
+            lines.push("$marker $label")
+        } else {
+            lines.push("  $opt_fit")
+        }
+        shown += 1
     }
-    lines.push(paint(caps, ESC_DIM, "↑/↓ to choose · enter to accept · esc to cancel"))
+    let hint_text = if visible_opts < options.len() {
+        "(${selected + 1}/${options.len()}) ↑/↓ choose · enter accept · esc cancel"
+    } else {
+        "↑/↓ choose · enter accept · esc cancel"
+    }
+    lines.push(paint(caps, ESC_DIM, truncate_display(hint_text, max_w)))
     std.text.join(lines, "\n")
 }

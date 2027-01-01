@@ -7,14 +7,6 @@ pub struct PickItem {
     pub preview: Option<str> = .None
 }
 
-priv fn clip_line(text: str, width: u64) -> str {
-    if width <= 2 || text.len() <= width { return text.clone() }
-    let boundary = text.floor_char_boundary(width - 1)
-    let v: view str = text[0..boundary]
-    let p = v.to_owned()
-    "$p…"
-}
-
 priv fn filter_items(items: Vec<PickItem>, query: str) -> Vec<PickItem> {
     let q = std.text.ascii_lower_str(query.trim())
     if q.is_empty() { return items.clone() }
@@ -27,13 +19,66 @@ priv fn filter_items(items: Vec<PickItem>, query: str) -> Vec<PickItem> {
     out
 }
 
+/// Formats the picker header strictly within `width` display columns (both plain and colored).
+pub fn format_picker_header(
+    title: str,
+    query: str,
+    matched: u64,
+    total_count: u64,
+    width: u64,
+    caps: TermCaps,
+) -> str {
+    let title_clean = plain_text(title)
+    let query_clean = plain_text(query)
+    let count_str = "($matched/$total_count)"
+    if width <= 2 {
+        return truncate_display(title_clean, width)
+    }
+    let title_w = display_width(title_clean)
+    let count_w = display_width(count_str)
+
+    if query_clean.is_empty() {
+        if title_w + 2 + count_w <= width {
+            return "${paint(caps, ESC_BOLD_CYAN, title_clean)}  ${paint(caps, ESC_DIM, count_str)}"
+        }
+        if count_w + 4 <= width {
+            let t_fit = truncate_display(title_clean, width - count_w - 2)
+            return "${paint(caps, ESC_BOLD_CYAN, t_fit)}  ${paint(caps, ESC_DIM, count_str)}"
+        }
+        let t_fit = truncate_display(title_clean, width)
+        return paint(caps, ESC_BOLD_CYAN, t_fit)
+    }
+
+    // With query: prefer `Title: query  (m/n)`, shrinking query, then dropping count, then truncating title.
+    if title_w + 2 + 3 + 2 + count_w <= width {
+        let q_budget = width - title_w - 4 - count_w
+        let q_fit = truncate_display(query_clean, q_budget)
+        return "${paint(caps, ESC_BOLD_CYAN, title_clean)}: $q_fit  ${paint(caps, ESC_DIM, count_str)}"
+    }
+    if title_w + 2 + 3 <= width {
+        let q_budget = width - title_w - 2
+        let q_fit = truncate_display(query_clean, q_budget)
+        return "${paint(caps, ESC_BOLD_CYAN, title_clean)}: $q_fit"
+    }
+    if width > 6 {
+        let t_budget = width / 2
+        let t_fit = truncate_display(title_clean, t_budget)
+        let q_budget = width - display_width(t_fit) - 2
+        let q_fit = truncate_display(query_clean, q_budget)
+        return "${paint(caps, ESC_BOLD_CYAN, t_fit)}: $q_fit"
+    }
+    truncate_display("$title_clean: $query_clean", width)
+}
+
 priv fn draw_picker(
     title: str,
     query: str,
     matches: Vec<PickItem>,
+    total_count: u64,
     selected: u64,
     height: u64,
     width: u64,
+    caps: TermCaps,
 ) needs { std.sys.Stdio } {
     let preview_lines: Vec<str> = if selected < matches.len() {
         match matches[selected].preview {
@@ -41,31 +86,51 @@ priv fn draw_picker(
             .None => []
         }
     } else { [] }
-    let max_prev = if height > 5 { height - 5 } else { 0 }
+    let has_preview = !preview_lines.is_empty()
+    let max_prev = if height > 6 { height - 6 } else { 0 }
     let cap_prev = if max_prev > 5 { 5 } else { max_prev }
     let preview_rows = if preview_lines.len() < cap_prev { preview_lines.len() } else { cap_prev }
-    let list_rows = if height > preview_rows + 2 { height - preview_rows - 2 } else { 1 }
+    let sep_rows: u64 = if has_preview && preview_rows > 0 { 1 } else { 0 }
+    let list_rows = if height > preview_rows + sep_rows + 2 { height - preview_rows - sep_rows - 2 } else { 1 }
     let from = if selected + 1 > list_rows { selected + 1 - list_rows } else { 0 }
 
-    let lines: Vec<str> = ["${plain_text(title)}: ${plain_text(query)}"]
-    let shown: u64 = 0
-    while shown < list_rows && from + shown < matches.len() {
-        let idx = from + shown
-        let mark = if idx == selected { "›" } else { " " }
-        lines.push("$mark ${plain_text(matches[idx].label)}")
-        shown += 1
+    let header = format_picker_header(title, query, matches.len(), total_count, width, caps)
+
+    let lines: Vec<str> = [header]
+    let item_budget = if width > 3 { width - 2 } else { 1 }
+    if matches.is_empty() {
+        lines.push(paint(caps, ESC_DIM, "  no matches"))
+    } else {
+        let shown: u64 = 0
+        while shown < list_rows && from + shown < matches.len() {
+            let idx = from + shown
+            let lbl = truncate_display(plain_text(matches[idx].label), item_budget)
+            if idx == selected {
+                let mark = paint(caps, ESC_BOLD_CYAN, "❯")
+                lines.push("$mark ${paint(caps, ESC_BOLD, lbl)}")
+            } else {
+                lines.push("  $lbl")
+            }
+            shown += 1
+        }
     }
-    while lines.len() + preview_rows + 1 < height {
+    while lines.len() + preview_rows + sep_rows + 1 < height {
         lines.push("")
     }
-    for pi in 0..preview_rows {
-        lines.push(plain_text(preview_lines[pi]))
+    if sep_rows == 1 {
+        let sep_w = if width > 32 { 32 } else if width > 4 { width - 2 } else { 4 }
+        let sep_buf = std.bytes.Bytes.with_capacity(sep_w * 3)
+        for _ in 0..sep_w { sep_buf.push_str("─") }
+        lines.push(paint(caps, ESC_DIM, sep_buf.to_str() ?? "───"))
     }
-    lines.push("↑↓ · Enter select · Esc cancel")
+    for pi in 0..preview_rows {
+        let pl = truncate_display(plain_text(preview_lines[pi]), width)
+        lines.push(paint(caps, ESC_DIM, pl))
+    }
+    let hint = truncate_display("↑↓ navigate · type to filter · enter select · esc cancel", width)
+    lines.push(paint(caps, ESC_DIM, hint))
 
-    let clipped: Vec<str> = []
-    for l in lines { clipped.push(clip_line(l, width)) }
-    let body = std.text.join(clipped, "\r\n")
+    let body = std.text.join(lines, "\r\n")
     let seq = "\x1b8\r\x1b[J$body"
     let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(seq)).ok()
 }
@@ -76,8 +141,7 @@ pub fn pick(
     title: str,
     mode: prefaix.core.PickerMode,
     env: Map<str, str>,
-    rows: u64,
-    cols: u64,
+    caps: TermCaps,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { prefaix.core.PrefaixError } {
     if items.is_empty() { return .None }
     if mode == .Auto {
@@ -85,7 +149,7 @@ pub fn pick(
             return pick_external(fzf_bin, items, title, env)?
         }
     }
-    pick_builtin(items, title, rows, cols)?
+    pick_builtin(items, title, caps)?
 }
 
 priv fn pick_external(
@@ -160,8 +224,7 @@ priv fn pick_external(
 priv fn pick_builtin(
     items: Vec<PickItem>,
     title: str,
-    rows: u64,
-    cols: u64,
+    caps: TermCaps,
 ) -> Option<str> needs { std.sys.Poll, std.sys.Stdio, std.sys.Tty } fails { prefaix.core.PrefaixError } {
     if !std.sys.Stdio.is_tty(0i32) {
         fail prefaix.core.PrefaixError.new(.Usage, "this picker needs an interactive terminal; supply a name or id")
@@ -170,23 +233,26 @@ priv fn pick_builtin(
     if !tty.raw {
         fail prefaix.core.PrefaixError.new(.Usage, "could not enter raw mode for the picker")
     }
+    let rows = caps.rows
+    let cols = caps.width
     let h_raw = if rows > 1 { rows - 1 } else { 3 }
     let height = if h_raw < 3 { 3 } else if h_raw > 16 { 16 } else { h_raw }
     let width = if cols > 9 { cols - 1 } else { 8 }
 
-    // Reserve inline region and save cursor origin.
+    // Reserve inline region, hide cursor, and save cursor origin.
     let pad = std.bytes.Bytes.new()
     for _ in 0..(height - 1) { pad.push_str("\r\n") }
-    let init_seq = "${pad.to_str() ?? ""}\x1b[${height - 1}A\r\x1b7"
+    let init_seq = "${pad.to_str() ?? ""}\x1b[${height - 1}A\r\x1b7$ESC_HIDE_CURSOR"
     let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(init_seq)).ok()
 
     let selected: u64 = 0
     let query = ""
     let matches = items.clone()
+    let total_count = items.len()
     let chosen: Option<str> = .None
     let done = false
 
-    draw_picker(title, query, matches, selected, height, width)
+    draw_picker(title, query, matches, total_count, selected, height, width, caps)
 
     let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
     let poller_opt = (try std.sys.Poll.open()).ok()
@@ -239,13 +305,14 @@ priv fn pick_builtin(
                 }
             }
             if !done {
-                draw_picker(title, query, matches, selected, height, width)
+                draw_picker(title, query, matches, total_count, selected, height, width, caps)
             }
         }
         let _ = (try std.sys.Poll.close(mut poller)).ok()
     }
     let _ = std.os.into_raw(move stdin_fd)
+    // Clear inline picker area and restore cursor before exiting raw mode.
+    let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe("\x1b8\r\x1b[J$ESC_SHOW_CURSOR")).ok()
     tty.restore()
-    let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe("\r\n")).ok()
     chosen
 }

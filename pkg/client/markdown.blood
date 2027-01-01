@@ -1,0 +1,804 @@
+namespace prefaix.client
+
+/// Approximate terminal cell width for a Unicode scalar value (0 combining/control, 2 wide/emoji, 1 normal).
+pub fn char_display_width(cp: u32) -> u64 {
+    if cp < 0x20u32 || (cp >= 0x7Fu32 && cp < 0xA0u32) {
+        return 0
+    }
+    if (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+        || cp == 0x200Bu32
+        || cp == 0x200Cu32
+        || cp == 0x200Du32
+        || cp == 0xFEFFu32
+    {
+        return 0
+    }
+    if (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || cp == 0x2329u32
+        || cp == 0x232Au32
+        || (cp >= 0x2E80u32 && cp <= 0x303Eu32)
+        || (cp >= 0x3040u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE10u32 && cp <= 0xFE19u32)
+        || (cp >= 0xFE30u32 && cp <= 0xFE6Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0xFFE0u32 && cp <= 0xFFE6u32)
+        || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x20000u32 && cp <= 0x2FFFDu32)
+        || (cp >= 0x30000u32 && cp <= 0x3FFFDu32)
+    {
+        return 2
+    }
+    1
+}
+
+/// Computes rendered terminal column width, ignoring ANSI CSI escape sequences.
+pub fn display_width(text: str) -> u64 {
+    let n = text.len()
+    let i: u64 = 0
+    let cols: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 27u8 && i + 1 < n && text.byte(i + 1) == '[' {
+            i += 2
+            while i < n {
+                let c = text.byte(i)
+                i += 1
+                if c >= 64u8 && c <= 126u8 { break }
+            }
+        } else if text.is_char_boundary(i) {
+            let d = std.text.decode_char(text, i)
+            let cp: u32 = d.c
+            cols += char_display_width(cp)
+            i += d.len
+        } else {
+            i += 1
+        }
+    }
+    cols
+}
+
+/// Truncates a plain UTF-8 string to fit within `max_cols` terminal cells, appending `…` when clipped.
+pub fn truncate_display(text: str, max_cols: u64) -> str {
+    if display_width(text) <= max_cols {
+        return text.clone()
+    }
+    if max_cols == 0 {
+        return ""
+    }
+    if max_cols == 1 {
+        return "…"
+    }
+    let limit = max_cols - 1
+    let n = text.len()
+    let i: u64 = 0
+    let cols: u64 = 0
+    let cut: u64 = 0
+    while i < n {
+        if !text.is_char_boundary(i) {
+            i += 1
+            continue
+        }
+        let d = std.text.decode_char(text, i)
+        let cp: u32 = d.c
+        let cw = char_display_width(cp)
+        if cols + cw > limit {
+            break
+        }
+        cols += cw
+        i += d.len
+        cut = i
+    }
+    let v: view str = text[0..cut]
+    let prefix = v.to_owned()
+    "$prefix…"
+}
+
+/// Collapses runs of whitespace (including newlines/tabs) to single spaces and trims ends.
+pub fn collapse_single_line(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_space = true
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if is_ws {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        i += 1
+    }
+    (out.to_str() ?? "").trim()
+}
+
+priv fn repeat_rule(count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count * 3)
+    for _ in 0..count {
+        out.push_str("─")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_ascii_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_italic_left_boundary(b: u8) -> bool {
+    !is_ascii_alnum(b) && b != '/' && b != '*' && b != '\\'
+}
+
+priv fn is_all_byte(s: str, target: u8) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if s.byte(i) != target { return false }
+    }
+    true
+}
+
+priv fn is_hr_candidate(s: str) -> bool {
+    let trimmed = s.trim()
+    if trimmed.len() < 3 { return false }
+    let first = trimmed.byte(0)
+    if first != '-' && first != '*' && first != '_' { return false }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b != first && b != ' ' { return false }
+    }
+    let count: u64 = 0
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == first { count += 1 }
+    }
+    count >= 3
+}
+
+priv fn split_leading_spaces(s: str) -> (str, str) {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == ' ' {
+        i += 1
+    }
+    let ind_v: view str = s[0..i]
+    let indent = ind_v.to_owned()
+    let rest_v: view str = s[i..]
+    let rest = rest_v.to_owned()
+    (indent, rest)
+}
+
+priv fn is_digits_only(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_ascii_digit_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn find_matching_backticks(b: [u8], start: u64, end: u64, run_len: u64) -> Option<u64> {
+    let j = start
+    while j < end {
+        if b[j] == '`' {
+            let k: u64 = 0
+            while j + k < end && b[j + k] == '`' {
+                k += 1
+            }
+            if k == run_len {
+                return .Some(j)
+            }
+            j += k
+        } else {
+            j += 1
+        }
+    }
+    .None
+}
+
+priv fn has_unclosed_backtick(v: [u8]) -> bool {
+    let n = v.len()
+    let j: u64 = 0
+    while j < n {
+        if v[j] == '`' {
+            let k: u64 = 0
+            while j + k < n && v[j + k] == '`' { k += 1 }
+            match find_matching_backticks(v, j + k, n, k) {
+                .Some(cpos) => { j = cpos + k }
+                .None => return true
+            }
+        } else {
+            j += 1
+        }
+    }
+    false
+}
+
+priv fn find_closing_bold(b: [u8], start: u64, end: u64) -> Option<u64> {
+    let starts_slash = start < end && b[start] == '/'
+    let j = start
+    while j < end {
+        if b[j] == '`' {
+            let k: u64 = 0
+            while j + k < end && b[j + k] == '`' { k += 1 }
+            match find_matching_backticks(b, j + k, end, k) {
+                .Some(cpos) => { j = cpos + k }
+                .None => { j += k }
+            }
+        } else if j + 1 < end && b[j] == '*' && b[j + 1] == '*' {
+            let ends_slash = j > start && b[j - 1] == '/'
+            if starts_slash && ends_slash {
+                return .None
+            }
+            if j > start && b[j - 1] != ' ' && b[j - 1] != '\t' && b[j - 1] != '*' {
+                return .Some(j)
+            }
+            j += 2
+        } else {
+            j += 1
+        }
+    }
+    .None
+}
+
+priv fn find_closing_italic(b: [u8], start: u64, end: u64) -> Option<u64> {
+    let j = start
+    while j < end {
+        if b[j] == '`' {
+            let k: u64 = 0
+            while j + k < end && b[j + k] == '`' { k += 1 }
+            match find_matching_backticks(b, j + k, end, k) {
+                .Some(cpos) => { j = cpos + k }
+                .None => { j += k }
+            }
+        } else if j + 1 < end && b[j] == '*' && b[j + 1] == '*' {
+            match find_closing_bold(b, j + 2, end) {
+                .Some(bpos) => { j = bpos + 2 }
+                .None => { j += 2 }
+            }
+        } else if b[j] == '*' {
+            let prev_ok = j > start && b[j - 1] != ' ' && b[j - 1] != '\t' && b[j - 1] != '*' && b[j - 1] != '/'
+            let next_ok = j + 1 >= end || !is_ascii_alnum(b[j + 1])
+            if prev_ok && next_ok {
+                return .Some(j)
+            }
+            j += 1
+        } else {
+            j += 1
+        }
+    }
+    .None
+}
+
+priv fn push_slice_bytes(b: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) {
+    for k in from..to {
+        out.push_byte(b[k])
+    }
+}
+
+/// Renders inline Markdown spans (`code`, **bold**, *italic*, nested combinations) losslessly.
+/// Unmatched delimiters and shell globs (`src/*.ts`, `**/*.blood`, lone backticks) stay literal.
+priv fn render_inline_range(
+    b: [u8],
+    from: u64,
+    to: u64,
+    prev_before: u8,
+    in_heading: bool,
+    in_table: bool,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+) {
+    if depth >= 4 {
+        push_slice_bytes(b, from, to, mut out)
+        return
+    }
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c == '`' {
+            let k: u64 = 0
+            while i + k < to && b[i + k] == '`' { k += 1 }
+            match find_matching_backticks(b, i + k, to, k) {
+                .Some(cpos) => {
+                    out.push_str(ESC_CYAN)
+                    push_slice_bytes(b, i + k, cpos, mut out)
+                    if in_heading {
+                        out.push_str("\x1b[1;36m")
+                    } else {
+                        out.push_str("\x1b[39m")
+                    }
+                    i = cpos + k
+                }
+                .None => {
+                    push_slice_bytes(b, i, i + k, mut out)
+                    i += k
+                }
+            }
+        } else if !in_table && i + 1 < to && c == '*' && b[i + 1] == '*' {
+            let next_ok = i + 2 < to && b[i + 2] != ' ' && b[i + 2] != '\t' && b[i + 2] != '*'
+            if next_ok {
+                match find_closing_bold(b, i + 2, to) {
+                    .Some(cpos) => {
+                        if !in_heading { out.push_str(ESC_BOLD) }
+                        render_inline_range(b, i + 2, cpos, '*', in_heading, in_table, depth + 1, mut out)
+                        if !in_heading { out.push_str("\x1b[22m") }
+                        i = cpos + 2
+                    }
+                    .None => {
+                        out.push_str("**")
+                        i += 2
+                    }
+                }
+            } else {
+                out.push_str("**")
+                i += 2
+            }
+        } else if !in_table && c == '*' {
+            let prev_c = if i == from { prev_before } else { b[i - 1] }
+            let next_ok = i + 1 < to && b[i + 1] != ' ' && b[i + 1] != '\t' && b[i + 1] != '*'
+            if is_italic_left_boundary(prev_c) && next_ok {
+                match find_closing_italic(b, i + 1, to) {
+                    .Some(cpos) => {
+                        out.push_str("\x1b[3m")
+                        render_inline_range(b, i + 1, cpos, '*', in_heading, in_table, depth + 1, mut out)
+                        out.push_str("\x1b[23m")
+                        i = cpos + 1
+                    }
+                    .None => {
+                        out.push_byte('*')
+                        i += 1
+                    }
+                }
+            } else {
+                out.push_byte('*')
+                i += 1
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+}
+
+/// Streaming ANSI Markdown styler that never hard-wraps and degrades cleanly to verbatim text when disabled.
+pub struct MarkdownStyler {
+    pub enabled: bool
+    hr_width: u64
+    at_line_start: bool
+    prefix_buf: str
+    in_code_block: bool
+    fence_len: u64
+    in_fence_header: bool
+    fence_header_buf: str
+    in_heading: bool
+    in_quote: bool
+    in_table_row: bool
+    inline_buf: std.bytes.Bytes
+    inline_prev_byte: u8
+    prev_byte: u8
+}
+
+pub fn MarkdownStyler.new(enabled: bool, width: u64) -> MarkdownStyler {
+    let hr_w = if width > 42 { 40 } else if width > 10 { width - 2 } else { 8 }
+    MarkdownStyler {
+        enabled,
+        hr_width: hr_w,
+        at_line_start: true,
+        prefix_buf: "",
+        in_code_block: false,
+        fence_len: 0,
+        in_fence_header: false,
+        fence_header_buf: "",
+        in_heading: false,
+        in_quote: false,
+        in_table_row: false,
+        inline_buf: std.bytes.Bytes.new(),
+        inline_prev_byte: '\n',
+        prev_byte: '\n',
+    }
+}
+
+pub fn MarkdownStyler.set_width(mut s: MarkdownStyler, width: u64) {
+    s.hr_width = if width > 42 { 40 } else if width > 10 { width - 2 } else { 8 }
+}
+
+priv fn inline_buf_ready_to_flush(v: [u8], next_b: u8, in_table: bool) -> bool {
+    let n = v.len()
+    if n == 0 { return false }
+    if v[0] == '`' {
+        if next_b == '`' { return false }
+        let k: u64 = 0
+        while k < n && v[k] == '`' { k += 1 }
+        if find_matching_backticks(v, k, n, k) is .Some(cpos) {
+            return cpos + k == n
+        }
+        return false
+    }
+    if !in_table && n >= 4 && v[0] == '*' && v[1] == '*' {
+        if next_b == '*' || has_unclosed_backtick(v) { return false }
+        if v[2] != ' ' && v[2] != '\t' && v[2] != '*' {
+            if find_closing_bold(v, 2, n) is .Some(cpos) {
+                return cpos + 2 == n
+            }
+        }
+        return false
+    }
+    if !in_table && n >= 3 && v[0] == '*' && v[1] != '*' {
+        if next_b == '*' || is_ascii_alnum(next_b) || has_unclosed_backtick(v) { return false }
+        if v[1] != ' ' && v[1] != '\t' {
+            if find_closing_italic(v, 1, n) is .Some(cpos) {
+                return cpos + 1 == n
+            }
+        }
+        return false
+    }
+    false
+}
+
+priv fn flush_inline_buf(mut s: MarkdownStyler, mut out: std.bytes.Bytes) {
+    if s.inline_buf.is_empty() { return }
+    let view = s.inline_buf.view_of()
+    render_inline_range(view, 0, view.len(), s.inline_prev_byte, s.in_heading, s.in_table_row, 0, mut out)
+    s.prev_byte = view[view.len() - 1]
+    s.inline_buf.clear()
+}
+
+priv fn push_inline_byte(mut s: MarkdownStyler, b: u8, mut out: std.bytes.Bytes) {
+    if b == '\n' {
+        flush_inline_buf(mut s, mut out)
+        if s.in_heading || s.in_quote {
+            out.push_str(ESC_RESET)
+        }
+        s.in_heading = false
+        s.in_quote = false
+        s.in_table_row = false
+        s.at_line_start = true
+        s.prev_byte = '\n'
+        out.push_byte('\n')
+        return
+    }
+
+    if s.in_table_row && b == '|' {
+        flush_inline_buf(mut s, mut out)
+        out.push_str("\x1b[2m|\x1b[0m")
+        s.prev_byte = '|'
+        return
+    }
+
+    if !s.inline_buf.is_empty() {
+        if inline_buf_ready_to_flush(s.inline_buf.view_of(), b, s.in_table_row) {
+            flush_inline_buf(mut s, mut out)
+            // Fall through to stream `b` immediately.
+        } else if s.inline_buf.len() >= 1024 && (b & 0xC0u8) != 0x80u8 {
+            // Cap per-line buffering at 1024 bytes on a UTF-8 char boundary so streaming never stalls unboundedly.
+            flush_inline_buf(mut s, mut out)
+        } else {
+            s.inline_buf.push_byte(b)
+            return
+        }
+    }
+
+    if b == '*' || b == '`' {
+        s.inline_prev_byte = s.prev_byte
+        s.inline_buf.push_byte(b)
+        return
+    }
+
+    out.push_byte(b)
+    s.prev_byte = b
+}
+
+priv fn flush_prefix_inline(mut s: MarkdownStyler, mut out: std.bytes.Bytes) {
+    let buf = std.mem.take(mut s.prefix_buf)
+    s.at_line_start = false
+    for i in 0..buf.len() {
+        push_inline_byte(mut s, buf.byte(i), mut out)
+    }
+}
+
+priv fn push_line_start_byte(mut s: MarkdownStyler, b: u8, mut out: std.bytes.Bytes) {
+    if s.in_code_block {
+        let (indent, rest) = split_leading_spaces(s.prefix_buf)
+        let rest_trim = rest.trim()
+        if b == '\n' {
+            if !rest_trim.is_empty() && is_all_byte(rest_trim, '`') && rest_trim.len() >= s.fence_len {
+                s.prefix_buf = ""
+                s.at_line_start = true
+                s.in_code_block = false
+                s.fence_len = 0
+                out.push_str("\x1b[2m──────────────\x1b[0m\n")
+                return
+            }
+            let buf = std.mem.take(mut s.prefix_buf)
+            s.at_line_start = true
+            if buf.is_empty() {
+                out.push_byte('\n')
+            } else {
+                out.push_str(ESC_CYAN)
+                out.push_str(buf)
+                out.push_str(ESC_RESET)
+                out.push_byte('\n')
+            }
+            return
+        }
+        if b == ' ' && rest.is_empty() && indent.len() < 3 {
+            s.prefix_buf.push(" ")
+            return
+        }
+        if b == '`' && (rest.is_empty() || is_all_byte(rest, '`')) && rest.len() < 16 {
+            s.prefix_buf.push("`")
+            return
+        }
+        if b == ' ' && !rest_trim.is_empty() && is_all_byte(rest_trim, '`') && rest.len() < 24 {
+            s.prefix_buf.push(" ")
+            return
+        }
+        // Not a valid closing fence: emit as a normal code block line.
+        let buf = std.mem.take(mut s.prefix_buf)
+        s.at_line_start = false
+        out.push_str(ESC_CYAN)
+        out.push_str(buf)
+        out.push_byte(b)
+        return
+    }
+
+    let (indent, rest) = split_leading_spaces(s.prefix_buf)
+
+    // Newline while still buffering line-start characters.
+    if b == '\n' {
+        if indent.len() <= 3 && rest.len() >= 3 && is_all_byte(rest, '`') {
+            s.fence_len = rest.len()
+            s.prefix_buf = ""
+            s.in_code_block = true
+            s.in_fence_header = false
+            s.at_line_start = true
+            out.push_str("\x1b[2m──────────────\x1b[0m\n")
+            return
+        }
+        if is_hr_candidate(s.prefix_buf) {
+            let rule = repeat_rule(s.hr_width)
+            out.push_str("\x1b[2m$rule\x1b[0m\n")
+            s.prefix_buf = ""
+            s.at_line_start = true
+            return
+        }
+        if rest == ">" {
+            out.push_str("$indent\x1b[2;36m│\x1b[0m\n")
+            s.prefix_buf = ""
+            s.at_line_start = true
+            return
+        }
+        flush_prefix_inline(mut s, mut out)
+        push_inline_byte(mut s, '\n', mut out)
+        return
+    }
+
+    // Collect leading spaces (up to 6).
+    if rest.is_empty() && b == ' ' && indent.len() < 6 {
+        s.prefix_buf.push(" ")
+        return
+    }
+
+    // Table row starting with `|`.
+    if rest.is_empty() && b == '|' {
+        s.prefix_buf = ""
+        s.at_line_start = false
+        s.in_table_row = true
+        s.prev_byte = '|'
+        out.push_str("$indent\x1b[2m|\x1b[0m")
+        return
+    }
+
+    // Fenced code block opening (3+ backticks after 0..3 leading spaces).
+    if (rest.is_empty() || is_all_byte(rest, '`')) && indent.len() <= 3 {
+        if b == '`' && rest.len() < 16 {
+            s.prefix_buf.push("`")
+            return
+        }
+        if rest.len() >= 3 {
+            s.fence_len = rest.len()
+            s.prefix_buf = ""
+            s.at_line_start = false
+            s.in_code_block = true
+            s.in_fence_header = true
+            s.fence_header_buf = ""
+            if b >= 32u8 && b <= 126u8 {
+                let ch = std.bytes.Bytes.with_capacity(1)
+                ch.push_byte(b)
+                s.fence_header_buf.push(ch.to_str() ?? "")
+            }
+            return
+        }
+    }
+
+    // Headings (`# ` .. `###### `) at column 0.
+    if indent.is_empty() && (rest.is_empty() || is_all_byte(rest, '#')) {
+        if b == '#' && rest.len() < 6 {
+            s.prefix_buf.push("#")
+            return
+        }
+        if b == ' ' && !rest.is_empty() {
+            let level = rest.len()
+            s.prefix_buf = ""
+            s.at_line_start = false
+            s.in_heading = true
+            s.prev_byte = ' '
+            if level <= 2 {
+                out.push_str("\x1b[1;36m")
+            } else {
+                out.push_str(ESC_BOLD)
+            }
+            return
+        }
+    }
+
+    // Blockquote (`> `).
+    if rest.is_empty() && b == '>' {
+        s.prefix_buf.push(">")
+        return
+    }
+    if rest == ">" && b == ' ' {
+        s.prefix_buf = ""
+        s.at_line_start = false
+        s.in_quote = true
+        s.prev_byte = ' '
+        out.push_str("$indent\x1b[2;36m│\x1b[0m \x1b[2;3m")
+        return
+    }
+
+    // Bullet lists (`- `, `* `) and horizontal rule prefixes (`---`, `***`, `___`).
+    if rest.is_empty() && (b == '-' || b == '*' || b == '_') {
+        let ch = if b == '-' { "-" } else if b == '*' { "*" } else { "_" }
+        s.prefix_buf.push(ch)
+        return
+    }
+    if (rest == "-" || rest == "*") && b == ' ' {
+        s.prefix_buf = ""
+        s.at_line_start = false
+        s.prev_byte = ' '
+        out.push_str("$indent\x1b[36m•\x1b[0m ")
+        return
+    }
+    if (is_all_byte(rest, '-') && b == '-')
+        || (is_all_byte(rest, '*') && b == '*')
+        || (is_all_byte(rest, '_') && b == '_')
+    {
+        if rest.len() < 6 {
+            let ch = if b == '-' { "-" } else if b == '*' { "*" } else { "_" }
+            s.prefix_buf.push(ch)
+            return
+        }
+    }
+    if is_hr_candidate(s.prefix_buf) && b == ' ' && s.prefix_buf.len() < 12 {
+        s.prefix_buf.push(" ")
+        return
+    }
+
+    // Ordered lists (`1. ` .. `9999. `).
+    if (rest.is_empty() || is_digits_only(rest)) && is_ascii_digit_byte(b) && rest.len() < 4 {
+        let d_bytes = std.bytes.Bytes.with_capacity(1)
+        d_bytes.push_byte(b)
+        s.prefix_buf.push(d_bytes.to_str() ?? "")
+        return
+    }
+    if is_digits_only(rest) && b == '.' {
+        s.prefix_buf.push(".")
+        return
+    }
+    if rest.ends_with(".") && rest.len() >= 2 {
+        let num_v: view str = rest[0..(rest.len() - 1)]
+        let num_s = num_v.to_owned()
+        if is_digits_only(num_s) && b == ' ' {
+            s.prefix_buf = ""
+            s.at_line_start = false
+            s.prev_byte = ' '
+            out.push_str("$indent\x1b[36m$num_s.\x1b[0m ")
+            return
+        }
+    }
+
+    // Not a line-start construct: flush buffered prefix and process byte inline.
+    flush_prefix_inline(mut s, mut out)
+    push_inline_byte(mut s, b, mut out)
+}
+
+/// Feeds a sanitized streaming text chunk and returns ANSI-styled output.
+pub fn MarkdownStyler.push(mut s: MarkdownStyler, text: str) -> str {
+    if !s.enabled || text.is_empty() {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 32)
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if s.in_fence_header {
+            if b == '\n' {
+                let lang = s.fence_header_buf.trim()
+                s.fence_header_buf = ""
+                s.in_fence_header = false
+                s.at_line_start = true
+                if s.in_code_block && !lang.is_empty() {
+                    out.push_str("\x1b[2m─── $lang ───\x1b[0m\n")
+                } else {
+                    out.push_str("\x1b[2m──────────────\x1b[0m\n")
+                }
+            } else if s.fence_header_buf.len() < 48 && b >= 32u8 && b <= 126u8 {
+                let ch = std.bytes.Bytes.with_capacity(1)
+                ch.push_byte(b)
+                s.fence_header_buf.push(ch.to_str() ?? "")
+            }
+        } else if s.at_line_start {
+            push_line_start_byte(mut s, b, mut out)
+        } else if s.in_code_block {
+            if b == '\n' {
+                out.push_str(ESC_RESET)
+                out.push_byte('\n')
+                s.at_line_start = true
+            } else {
+                out.push_byte(b)
+            }
+        } else {
+            push_inline_byte(mut s, b, mut out)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Flushes any held-back characters and closes any open ANSI attributes cleanly.
+pub fn MarkdownStyler.flush(mut s: MarkdownStyler) -> str {
+    if !s.enabled {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    if s.in_fence_header {
+        let lang = s.fence_header_buf.trim()
+        s.fence_header_buf = ""
+        s.in_fence_header = false
+        if s.in_code_block && !lang.is_empty() {
+            out.push_str("\x1b[2m─── $lang ───\x1b[0m")
+        } else {
+            out.push_str("\x1b[2m──────────────\x1b[0m")
+        }
+    }
+    if !s.prefix_buf.is_empty() {
+        if s.in_code_block {
+            let buf = std.mem.take(mut s.prefix_buf)
+            let (_, rest) = split_leading_spaces(buf)
+            let rest_trim = rest.trim()
+            if !rest_trim.is_empty() && is_all_byte(rest_trim, '`') && rest_trim.len() >= s.fence_len {
+                s.in_code_block = false
+                s.fence_len = 0
+                out.push_str("\x1b[2m──────────────\x1b[0m")
+            } else {
+                out.push_str(ESC_CYAN)
+                out.push_str(buf)
+            }
+        } else {
+            flush_prefix_inline(mut s, mut out)
+        }
+    }
+    flush_inline_buf(mut s, mut out)
+    if s.in_code_block || s.in_heading || s.in_quote {
+        out.push_str(ESC_RESET)
+    }
+    s.in_code_block = false
+    s.fence_len = 0
+    s.in_heading = false
+    s.in_quote = false
+    s.in_table_row = false
+    s.prev_byte = '\n'
+    s.at_line_start = true
+    out.to_str() ?? ""
+}

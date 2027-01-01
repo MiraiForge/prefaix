@@ -73,8 +73,310 @@ test "Renderer splits stdout text and stderr chrome/footer cleanly" {
     }
     assert r.stdout_buf == "hello world\n"
     assert r.stderr_buf.contains("⏺ bash  $ echo hi")
-    assert r.stderr_buf.contains("── 0.1s · 1 tools · $0.012")
+    assert r.stderr_buf.contains("── 0.1s · 1 tool · $0.012")
     assert r.take_buffer() == "git status"
+}
+
+test "detect_caps honors PREFAIX_PLAIN, NO_COLOR, and TERM=dumb" {
+    let base: Map<str, str> = Map.new()
+    let c_tty = detect_caps(base, true, 100, 30)
+    assert c_tty.is_tty && c_tty.color && c_tty.in_place && c_tty.width == 100
+
+    let c_pipe = detect_caps(base, false, 100, 30)
+    assert !c_pipe.color && !c_pipe.in_place
+
+    let plain_on = base.clone()
+    plain_on.insert("PREFAIX_PLAIN", "1")
+    let c_plain = detect_caps(plain_on, true, 100, 30)
+    assert !c_plain.color && !c_plain.in_place
+
+    let plain_off = base.clone()
+    plain_off.insert("PREFAIX_PLAIN", "0")
+    let c_plain_off = detect_caps(plain_off, true, 100, 30)
+    assert c_plain_off.color && c_plain_off.in_place
+
+    let no_col = base.clone()
+    no_col.insert("NO_COLOR", "")
+    let c_nc = detect_caps(no_col, true, 100, 30)
+    assert !c_nc.color && !c_nc.in_place
+
+    let dumb = base.clone()
+    dumb.insert("TERM", "dumb")
+    let c_dumb = detect_caps(dumb, true, 100, 30)
+    assert !c_dumb.color && !c_dumb.in_place
+}
+
+test "display_width and truncate_display handle UTF-8, wide chars, and ANSI CSI" {
+    assert display_width("⏺ ✓ ──") == 6
+    assert display_width("\x1b[32m✓ 12ms\x1b[0m") == 6
+    assert display_width("日本語") == 6
+    assert truncate_display("hello world", 8) == "hello w…"
+    assert truncate_display("日本語テスト", 5) == "日本…"
+    assert truncate_display("short", 10) == "short"
+}
+
+test "MarkdownStyler streams headings, split bold, italic, code, lists, quotes, fences, tables, and rules" {
+    let md = MarkdownStyler.new(true, 80)
+    let out1 = md.push("# Heading\n\nBody **bo")
+    let out2 = md.push("ld** and *italic* and `code` and 2 * 3 = 6.\n")
+    let out3 = md.push("- one\n  - nested\n1. first\n> quote\n```ts\nconst x = 1;\n```\n| a | `b` |\n---\n")
+    let tail = md.flush()
+    let full = "$out1$out2$out3$tail"
+
+    assert full.contains("\x1b[1;36mHeading\x1b[0m")
+    assert full.contains("\x1b[1mbold\x1b[22m")
+    assert full.contains("\x1b[3mitalic\x1b[23m")
+    assert full.contains("\x1b[36mcode\x1b[39m")
+    assert full.contains("2 * 3 = 6.")
+    assert full.contains("\x1b[36m•\x1b[0m one")
+    assert full.contains("  \x1b[36m•\x1b[0m nested")
+    assert full.contains("\x1b[36m1.\x1b[0m first")
+    assert full.contains("\x1b[2;36m│\x1b[0m \x1b[2;3mquote\x1b[0m")
+    assert full.contains("─── ts ───")
+    assert full.contains("\x1b[36mconst x = 1;\x1b[0m")
+    assert full.contains("\x1b[2m|\x1b[0m \x1b[36mb\x1b[39m \x1b[2m|\x1b[0m")
+    assert full.contains("────────")
+
+    let plain = MarkdownStyler.new(false, 80)
+    let raw = "# Heading\n**bold** `code`\n"
+    assert plain.push(raw) == raw
+    assert plain.flush().is_empty()
+}
+
+test "MarkdownStyler matches closing code fence length for nested backtick blocks" {
+    let md = MarkdownStyler.new(true, 80)
+    let a = md.push("````md\n```ts\nconst x = **1**;\n```\n````\n")
+    let b = md.push("**after**\n")
+    let tail = md.flush()
+    let full = "$a$b$tail"
+    assert full.contains("─── md ───")
+    // Inner triple-backtick lines stay literal code (not closing the 4-backtick fence).
+    assert full.contains("\x1b[36m```ts\x1b[0m")
+    assert full.contains("\x1b[36mconst x = **1**;\x1b[0m")
+    assert full.contains("\x1b[36m```\x1b[0m")
+    // Markdown resumes after the matching 4-backtick closing fence.
+    assert full.contains("\x1b[1mafter\x1b[22m")
+}
+
+test "MarkdownStyler closes italics cleanly at newline and stream end without stray asterisk" {
+    let md = MarkdownStyler.new(true, 80)
+    let a = md.push("- note: *see below*\n")
+    let b = md.push("*trailing*")
+    let tail = md.flush()
+    let full = "$a$b$tail"
+    assert full.contains("\x1b[3msee below\x1b[23m\n")
+    assert !full.contains("see below*")
+    assert full.contains("\x1b[3mtrailing\x1b[23m")
+    assert !full.contains("trailing*")
+
+    // Unmatched emphasis markers, shell globs, nested bold+code/italic, curly quotes, and trailing slash in bold.
+    let md2 = MarkdownStyler.new(true, 80)
+    let g1 = md2.push("Files matching src/*.ts and tests/*.ts\n")
+    let g2 = md2.push("Run rm *.tmp and find **/*.blood and Ignore **/node_modules/** and **commit** it.\n")
+    let g3 = md2.push("**Run `git status` now** and **ignore `src/**` files** and **bold *italic* end**\n")
+    let g4 = md2.push("“*word*” and **src/** and **/etc/hosts** and **café** and *日本語* and unmatched *word")
+    let gt = md2.flush()
+    let globs = "$g1$g2$g3$g4$gt"
+    assert globs.contains("Files matching src/*.ts and tests/*.ts\n")
+    assert globs.contains("Run rm *.tmp and find **/*.blood and Ignore **/node_modules/** and \x1b[1mcommit\x1b[22m it.\n")
+    assert globs.contains("\x1b[1mRun \x1b[36mgit status\x1b[39m now\x1b[22m")
+    assert globs.contains("\x1b[1mignore \x1b[36msrc/**\x1b[39m files\x1b[22m")
+    assert globs.contains("\x1b[1mbold \x1b[3mitalic\x1b[23m end\x1b[22m")
+    assert globs.contains("“\x1b[3mword\x1b[23m”")
+    assert globs.contains("\x1b[1msrc/\x1b[22m")
+    assert globs.contains("\x1b[1m/etc/hosts\x1b[22m")
+    assert globs.contains("\x1b[1mcafé\x1b[22m")
+    assert globs.contains("\x1b[3m日本語\x1b[23m")
+    assert globs.contains("unmatched *word")
+}
+
+test "MarkdownStyler preserves embedded backticks in double-backtick inline code spans" {
+    let md = MarkdownStyler.new(true, 80)
+    let a = md.push("Run ``echo `da")
+    let b = md.push("te` `` now and `` `x` ``")
+    let tail = md.flush()
+    let full = "$a$b$tail"
+    assert full.contains("\x1b[36mecho `date` \x1b[39m now")
+    assert full.contains("\x1b[36m `x` \x1b[39m")
+
+    // Inline code ending right before newline must reset foreground color before the next line.
+    let md2 = MarkdownStyler.new(true, 80)
+    let line1 = md2.push("See `auth.ts`\nNext line\n")
+    let tail2 = md2.flush()
+    let full2 = "$line1$tail2"
+    assert full2 == "See \x1b[36mauth.ts\x1b[39m\nNext line\n"
+
+    // Unmatched backticks stay verbatim and never turn subsequent prose cyan.
+    let md3 = MarkdownStyler.new(true, 80)
+    let u1 = md3.push("Use the ` character here\nAnd ``unclosed at eof")
+    let u2 = md3.flush()
+    assert "$u1$u2" == "Use the ` character here\nAnd ``unclosed at eof"
+
+    // Closed inline code and bold+code flush eagerly mid-line without stalling until newline.
+    let md4 = MarkdownStyler.new(true, 80)
+    let s1 = md4.push("Run `git status` to check")
+    assert s1 == "Run \x1b[36mgit status\x1b[39m to check"
+    let s2 = md4.push(" and **Use `prefaix` now** more")
+    assert s2 == " and \x1b[1mUse \x1b[36mprefaix\x1b[39m now\x1b[22m more"
+}
+
+test "Renderer keeps spinner visible while leading Markdown prefix is buffered" {
+    let caps = detect_caps(Map.new(), true, 80, 24)
+    let r = Renderer.new(caps, ["time"], 1000, true)
+    provide { std.sys.Stdio.Capture } {
+        r.begin_turn("working…", false, 1000)
+        // First chunk opens a bold span without closing yet: spinner must remain visible.
+        r.handle(.TextDelta { block: 0, text: "**Important" }, 1050)
+        assert r.stdout_buf.is_empty()
+        assert r.phase == .Waiting
+        // Closing chunk flushes visible text, clearing the spinner cleanly.
+        r.handle(.TextDelta { block: 0, text: "** note\n" }, 1100)
+        assert r.stdout_buf == "\x1b[1mImportant\x1b[22m note\n"
+        assert r.phase == .Idle
+        r.handle(.Settled { stop_reason: .Stop }, 1150)
+    }
+}
+
+test "Renderer resets thinking timer across separate thinking phases and clips long tool names and select dialogs" {
+    let caps = detect_caps(Map.new(), true, 28, 20)
+    let r = Renderer.new(caps, ["time"], 1000, true)
+    r.thinking_mode = .Summary
+    provide { std.sys.Stdio.Capture } {
+        r.begin_turn("working…", false, 1000)
+        // Phase 1 thinking (0.5s).
+        r.handle(.ThinkingDelta { text: "First thought" }, 1000)
+        // Long tool name (> 28 cols) must never exceed terminal width.
+        r.handle(.ToolStart { id: "t1", name: "mcp__very_long_tool_name_that_exceeds_28_cols", summary: "arg" }, 1500)
+        assert display_width(r.last_spinner_line) < 28
+        // Tool takes 5 seconds (1500 -> 6500).
+        r.handle(.ToolEnd { id: "t1", ok: true, summary: .None, ms: .Some(5000) }, 6500)
+        // Phase 2 thinking starts at 6500 and ends at 7100 (0.6s, NOT 6.1s!).
+        r.handle(.ThinkingDelta { text: "Second thought" }, 6500)
+        r.handle(.TextDelta { block: 0, text: "Done.\n" }, 7100)
+        r.handle(.Settled { stop_reason: .Stop }, 7200)
+    }
+    assert r.stderr_buf.contains("thought for 0.5s")
+    assert r.stderr_buf.contains("thought for 0.6s")
+    assert !r.stderr_buf.contains("thought for 6.")
+
+    // Inline select dialog lines must stay under caps.width and total rows under caps.rows.
+    let short_caps = detect_caps(Map.new(), true, 28, 7)
+    let many_opts: Vec<str> = [
+        "opt-1", "opt-2", "opt-3", "opt-4", "opt-5", "opt-6", "opt-7", "opt-8", "opt-9", "opt-10",
+    ]
+    let dlg = render_select_dialog(
+        "A very long selection dialog title that exceeds width",
+        .Some("A very long descriptive message that also exceeds width"),
+        many_opts,
+        7,
+        short_caps,
+    )
+    let dlg_lines = dlg.lines()
+    assert dlg_lines.len() <= 6
+    assert dlg.contains("opt-8")
+    for line in dlg_lines {
+        assert display_width(line) < 28
+    }
+}
+
+test "format_picker_header always fits within target display width" {
+    let caps_color = detect_caps(Map.new(), true, 30, 20)
+    let caps_plain = detect_caps(Map.new(), false, 30, 20)
+    let widths: Vec<u64> = [80, 30, 20, 14, 8]
+    for w in widths {
+        let h1 = format_picker_header("Conversations", "project1", 10, 10, w, caps_color)
+        assert display_width(h1) <= w
+        let h2 = format_picker_header("Conversations", "", 10, 10, w, caps_color)
+        assert display_width(h2) <= w
+        let h3 = format_picker_header("Conversations", "project1", 10, 10, w, caps_plain)
+        assert display_width(h3) <= w
+    }
+    let h_30 = format_picker_header("Conversations", "project1", 10, 10, 30, caps_color)
+    assert display_width(h_30) <= 30
+    assert h_30.contains("Conversations")
+}
+
+test "Renderer live spinner animates, updates tools, handles thinking modes, and populates model footer" {
+    let caps = detect_caps(Map.new(), true, 80, 24)
+    let r = Renderer.new(caps, ["time", "tools", "cost", "context", "model"], 1000, true)
+    r.defer_footer = true
+    r.thinking_mode = .Summary
+
+    provide { std.sys.Stdio.Capture } {
+        r.begin_turn("working…", false, 1000)
+        assert r.stderr_buf.contains("⠋")
+        assert r.stderr_buf.contains("working…")
+
+        // Advance past 300ms so spinner animates and shows elapsed timer + key hints.
+        r.tick(1400)
+        assert r.stderr_buf.contains("0.4s · esc abort · ^z detach")
+
+        // Thinking in Summary mode shows live snippet and emits quiet summary when tool starts.
+        r.handle(.ThinkingDelta { text: "Checking " }, 1450)
+        r.handle(.ThinkingDelta { text: "auth middleware." }, 1520)
+        assert r.stderr_buf.contains("Checking auth middleware.")
+
+        // Live tool spinner with preview, then finalized aligned tool line on ToolEnd.
+        r.handle(.ToolStart { id: "t1", name: "bash", summary: "$ blood test" }, 1600)
+        assert r.stderr_buf.contains("thought for")
+        r.handle(.ToolUpdate { id: "t1", preview: .Some("running 4 tests") }, 1680)
+        assert r.stderr_buf.contains("running 4 tests")
+        r.handle(.ToolEnd { id: "t1", ok: true, summary: .Some("4 passed"), ms: .Some(180) }, 1780)
+        assert r.stderr_buf.contains("✓ 180ms")
+
+        // Assistant text clears spinner cleanly and never mixes spinner ANSI into stdout.
+        r.handle(.TextDelta { block: 0, text: "All **4 tests** passed.\n" }, 1850)
+        r.handle(.TextEnd { block: 0 }, 1860)
+        r.handle(.Settled { stop_reason: .Stop }, 1900)
+        // Footer is deferred until TurnEnd delivers final model/usage/context.
+        assert !r.footer_printed
+        r.finish_turn(
+            prefaix.core.TurnSummary {
+                turn_id: "t_01",
+                status: .Stop,
+                usage: .Some(prefaix.core.Usage { input: 500, output: 100, cost_usd: .Some(0.004) }),
+                context_pct: .Some(12.4),
+                model: .Some(prefaix.core.ModelRef { provider: "fake", id: "fake-fast" }),
+            },
+            1950,
+        )
+    }
+
+    assert r.footer_printed
+    assert !r.stdout_buf.contains("\x1b[2K")
+    assert !r.stdout_buf.contains("⠋")
+    assert r.stdout_buf.contains("\x1b[1m4 tests\x1b[22m")
+    assert r.stderr_buf.contains("\r\x1b[2K\x1b[?25h")
+    assert r.stderr_buf.contains("── 1.0s · 1 tool · $0.004 · ctx 12% · fake-fast")
+}
+
+test "Renderer ThinkingDisplay.Stream streams dimmed thoughts to stderr separately from stdout" {
+    let caps = detect_caps(Map.new(), true, 80, 24)
+    let r = Renderer.new(caps, ["time"], 1000, true)
+    r.thinking_mode = .Stream
+    provide { std.sys.Stdio.Capture } {
+        r.begin_turn("working…", false, 1000)
+        r.handle(.ThinkingDelta { text: "Step one.\nStep two." }, 1050)
+        r.handle(.TextDelta { block: 0, text: "Final answer.\n" }, 1100)
+        r.handle(.Settled { stop_reason: .Stop }, 1150)
+    }
+    assert r.stderr_buf.contains("\x1b[2;3mthinking\x1b[0m")
+    assert r.stderr_buf.contains("\x1b[2;3mStep one.\x1b[0m")
+    assert r.stderr_buf.contains("\x1b[2;3mStep two.\x1b[0m")
+    assert r.stdout_buf == "Final answer.\n"
+}
+
+test "Renderer spinner never wraps on narrow terminals" {
+    let caps = detect_caps(Map.new(), true, 36, 20)
+    let r = Renderer.new(caps, ["time"], 1000, true)
+    provide { std.sys.Stdio.Capture } {
+        r.begin_turn("working on a very long status message that would overflow", false, 1000)
+        r.tick(1500)
+        assert display_width(r.last_spinner_line) < 36
+        r.handle(.ToolStart { id: "t1", name: "bash", summary: "$ echo a very long command line that must truncate cleanly" }, 1600)
+        assert display_width(r.last_spinner_line) < 36
+        r.cleanup(1700)
+    }
 }
 
 test "Renderer sanitizes OSC 52, CSI, and C1 terminal escape sequences in TextDelta and Notice" {

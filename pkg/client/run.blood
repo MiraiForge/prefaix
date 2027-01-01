@@ -219,8 +219,21 @@ pub fn status_label(model_id: Option<str>, context_pct: Option<f64>, state: str)
     }
 }
 
-priv fn help_text() -> str {
-    r#"prefaix line grammar:
+priv fn help_row(caps: TermCaps, cmd: str, desc: str) -> str {
+    let pad = if cmd.len() < 20 { 20 - cmd.len() } else { 2 }
+    let sp = std.bytes.Bytes.with_capacity(pad)
+    for _ in 0..pad { sp.push_byte(' ') }
+    let gap = sp.to_str() ?? "  "
+    if caps.color {
+        "  ${paint(caps, ESC_CYAN, cmd)}$gap$desc"
+    } else {
+        "  $cmd$gap$desc"
+    }
+}
+
+priv fn help_text(caps: TermCaps) -> str {
+    if !caps.color {
+        return r#"prefaix line grammar:
   : <text>            prompt the active conversation
   :<command> [args]   a prefaix command
   :/<name> [args]     an agent command
@@ -247,6 +260,37 @@ commands:
 
 esc or ctrl+c aborts a turn; ctrl+z detaches run turns; typeahead returns here.
 "#
+    }
+    let lines: Vec<str> = [
+        paint(caps, ESC_BOLD, "prefaix line grammar:"),
+        help_row(caps, ": <text>", "prompt the active conversation"),
+        help_row(caps, ":<command> [args]", "a prefaix command"),
+        help_row(caps, ":/<name> [args]", "an agent command"),
+        help_row(caps, ":", "pass through the shell no-op"),
+        help_row(caps, "\\: <text>", "pass through to the shell"),
+        "",
+        paint(caps, ESC_BOLD, "commands:"),
+        help_row(caps, ":new [text]", "start a new conversation"),
+        help_row(caps, ":conversation [q]", "switch conversation (:c - for the last one)"),
+        help_row(caps, ":model [q]", "pick or set the model"),
+        help_row(caps, ":think <level>", "set the thinking level"),
+        help_row(caps, ":info", "what this conversation is doing"),
+        help_row(caps, ":copy", "copy the last answer"),
+        help_row(caps, ":suggest <want>", "suggest a command (:s); editable, never auto-runs; Enter to execute"),
+        help_row(caps, ":commit [hint]", "draft staged changes into the buffer; --run commits directly"),
+        help_row(caps, ":attach", "replay and follow the active conversation's detached turn"),
+        help_row(caps, ":abort", "stop the active conversation's detached turn"),
+        help_row(caps, ":ask <text>", "use read-only tools to answer"),
+        help_row(caps, ":plan <task>", "plan with read-only tools"),
+        help_row(caps, ":go", "execute the completed plan with normal tools"),
+        help_row(caps, ":<persona> <text>", "use a configured [personas.<name>] persona"),
+        help_row(caps, ":help", "this text"),
+        help_row(caps, ":doctor", "check the backend, shell, socket, and config"),
+        "",
+        paint(caps, ESC_DIM, "esc or ctrl+c aborts a turn · ctrl+z detaches run turns · typeahead returns here"),
+    ]
+    let body = std.text.join(lines, "\n")
+    "$body\n"
 }
 
 priv fn write_shell_info_json(mut w: std.json.Writer, args: RunArgs) {
@@ -299,7 +343,15 @@ priv fn run_inline_dialog(
             if opts.is_empty() || opts.len() > 20 { return .Cancelled }
             let sel: u64 = 0
             let rendered = render_select_dialog(title, message, opts, sel, caps)
-            let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(crlf_if_raw("$rendered\n", true))).ok()
+            let line_count = rendered.lines().len()
+            if caps.in_place && line_count > 1 {
+                let pad = std.bytes.Bytes.new()
+                for _ in 0..(line_count - 1) { pad.push_str("\r\n") }
+                let init_seq = "${pad.to_str() ?? ""}\x1b[${line_count - 1}A\r\x1b7$ESC_HIDE_CURSOR${crlf_if_raw(rendered, true)}"
+                let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(init_seq)).ok()
+            } else {
+                let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(crlf_if_raw("$rendered\n", true))).ok()
+            }
             let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
             let resp = prefaix.core.UiResponse.Cancelled
             let poller_opt = (try std.sys.Poll.open()).ok()
@@ -328,18 +380,32 @@ priv fn run_inline_dialog(
                     }
                     if !done {
                         let r2 = render_select_dialog(title, message, opts, sel, caps)
-                        let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(crlf_if_raw("\r\n$r2\n", true))).ok()
+                        if caps.in_place && line_count > 1 {
+                            let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe("\x1b8\r\x1b[J${crlf_if_raw(r2, true)}")).ok()
+                        } else {
+                            let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(crlf_if_raw("\r\n$r2\n", true))).ok()
+                        }
                     }
                 }
                 let _ = (try std.sys.Poll.close(mut poller)).ok()
             }
             let _ = std.os.into_raw(move stdin_fd)
+            if caps.in_place && line_count > 1 {
+                let clean_title = plain_text(title)
+                let summary = match resp {
+                    .Value { value } => "${paint(caps, ESC_GREEN, "✓")} ${paint(caps, ESC_DIM, "$clean_title:")} ${plain_text(value)}\r\n"
+                    _ => "${paint(caps, ESC_DIM, "· $clean_title: cancelled")}\r\n"
+                }
+                let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe("\x1b8\r\x1b[J$ESC_SHOW_CURSOR$summary")).ok()
+            }
             resp
         }
         .Confirm => {
+            let t_s = paint(caps, ESC_BOLD_CYAN, plain_text(title))
+            let yn = paint(caps, ESC_CYAN, "[y/N]")
             let prompt = match message {
-                .Some(m) if !m.is_empty() => "$title — $m [y/N] "
-                _ => "$title [y/N] "
+                .Some(m) if !m.is_empty() => "$t_s — ${paint(caps, ESC_DIM, plain_text(m))} $yn "
+                _ => "$t_s $yn "
             }
             let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(crlf_if_raw(prompt, true))).ok()
             let ans = read_raw_line()
@@ -347,9 +413,10 @@ priv fn run_inline_dialog(
             .Confirmed { confirmed: low == "y" || low == "yes" }
         }
         .Input => {
+            let t_s = paint(caps, ESC_BOLD_CYAN, plain_text(title))
             let prompt = match prefill {
-                .Some(pf) => "$title [$pf] "
-                .None => "$title "
+                .Some(pf) => "$t_s ${paint(caps, ESC_DIM, "[${plain_text(pf)}]")} "
+                .None => "$t_s "
             }
             let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe(crlf_if_raw(prompt, true))).ok()
             let ans = read_raw_line()
@@ -432,6 +499,27 @@ priv fn send_ui_response(mut client: Conn, turn_id: str, req_id: str, resp: pref
     let _ = (try client.send_request("ui.respond", w.finish())).ok()
 }
 
+priv fn initial_wait_label(
+    edit: Option<prefaix.core.EditKind>,
+    attach: bool,
+    execute_plan: bool,
+    persona: Option<str>,
+) -> str {
+    if attach { return "attaching…" }
+    match edit {
+        .Some(.Suggest) => return "drafting command…"
+        .Some(.Commit) => return "drafting commit…"
+        .None => ()
+    }
+    if execute_plan { return "executing plan…" }
+    match persona {
+        .Some("plan") => "planning…"
+        .Some("ask") => "asking…"
+        .Some(p) if !p.is_empty() => "working ($p)…"
+        _ => "working…"
+    }
+}
+
 priv fn stream_turn(
     mut client: Conn,
     mut renderer: Renderer,
@@ -444,9 +532,13 @@ priv fn stream_turn(
     execute_plan: bool,
     edit: Option<prefaix.core.EditKind>,
     attach: bool,
-) -> TurnOutcome needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { prefaix.core.PrefaixError } {
+) -> TurnOutcome needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Tty } fails { prefaix.core.PrefaixError } {
+    renderer.defer_footer = true
     let conv_id = args.conversation_id.clone()
-    let start_req_id = if attach {
+    let wait_label = initial_wait_label(edit, attach, execute_plan, persona)
+    let start_now_ms = std.sys.Clock.now() / 1_000_000
+    renderer.begin_turn(wait_label, edit is .Some(_), start_now_ms)
+    let start_req_res = if attach {
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("conversationId", conv_id)
@@ -454,7 +546,7 @@ priv fn stream_turn(
         w.field_bool("follow", true)
         write_shell_info_json(mut w, args)
         w.end_object()
-        client.send_request("turn.attach", w.finish())?
+        try client.send_request("turn.attach", w.finish())
     } else {
         let built = prefaix.context.build_context(
             env,
@@ -502,7 +594,14 @@ priv fn stream_turn(
             }
         }
         w.end_object()
-        client.send_request(op, w.finish())?
+        try client.send_request(op, w.finish())
+    }
+    let start_req_id = match start_req_res {
+        .Ok(rid) => rid
+        .Err(e) => {
+            renderer.cleanup(std.sys.Clock.now() / 1_000_000)
+            fail e
+        }
     }
 
     let turn_id: Option<str> = .None
@@ -515,6 +614,7 @@ priv fn stream_turn(
     let poller_res = try std.sys.Poll.open()
     let .Ok(poller) = move poller_res else {
         let _ = std.os.into_raw(move stdin_fd)
+        renderer.cleanup(std.sys.Clock.now() / 1_000_000)
         fail prefaix.core.PrefaixError.new(.Internal, "failed to open client poller")
     }
     let _ = (try std.sys.Poll.register_fd(mut poller, client.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).ok()
@@ -537,6 +637,7 @@ priv fn stream_turn(
     let events: Vec<std.sys.PollEvent> = []
     let outcome: Option<TurnOutcome> = .None
     let fail_err: Option<prefaix.core.PrefaixError> = .None
+    let last_resize_check_ms = start_now_ms
 
     while outcome is .None && fail_err is .None {
         events.clear()
@@ -580,7 +681,7 @@ priv fn stream_turn(
                         .Esc | .CtrlC | .CtrlD => {
                             if !aborted {
                                 aborted = true
-                                renderer.notice("aborting…", .Info)
+                                renderer.set_aborting(std.sys.Clock.now() / 1_000_000)
                             }
                             if !abort_sent {
                                 let aw = std.json.Writer.new()
@@ -626,6 +727,11 @@ priv fn stream_turn(
         let fresh = client.read_available()
         for m in fresh { msgs.push(m.clone()) }
         let now_ms = std.sys.Clock.now() / 1_000_000
+        if renderer.caps.in_place && now_ms >= last_resize_check_ms + 500 {
+            last_resize_check_ms = now_ms
+            let (wcols, _) = term_size(env)
+            renderer.set_width(wcols)
+        }
 
         for msg in msgs {
             match msg {
@@ -642,6 +748,11 @@ priv fn stream_turn(
                         if c_opt_str(c, "turnId") is .Some(tid) { turn_id = .Some(tid) }
                         if c_opt_str(c, "conversationId") is .Some(cid) {
                             if !cid.is_empty() { conv_id = cid }
+                        }
+                        if c_opt_str(c, "model") is .Some(mid) {
+                            if !mid.is_empty() && renderer.model is .None {
+                                renderer.model = .Some(mid)
+                            }
                         }
                         if aborted && !abort_sent {
                             if turn_id is .Some(tid) {
@@ -701,13 +812,16 @@ priv fn stream_turn(
                     }
                     last_seq = seq
                     if event is .UiRequest { id: uid, kind, title, message, options, prefill, .. } {
+                        renderer.suspend_spinner()
                         let resp = run_inline_dialog(kind, title, message, options, prefill, renderer.caps, tty.raw)
                         send_ui_response(mut client, ev_tid, uid, resp)
+                        renderer.resume_waiting(std.sys.Clock.now() / 1_000_000)
                     } else if (edit is .None && !attach) || !(event is .SetBuffer { .. }) {
                         renderer.handle(event, now_ms)
                     }
                 }
                 .TurnEnd { summary, .. } => {
+                    renderer.finish_turn(summary, now_ms)
                     let out_buf: Option<str> = if (edit is .Some(_) || attach) && summary.status == .Stop {
                         summary.buffer.clone()
                     } else { .None }
@@ -724,6 +838,9 @@ priv fn stream_turn(
                 .Hello { .. } => ()
             }
         }
+        if outcome is .None && fail_err is .None {
+            renderer.tick(now_ms)
+        }
         if client.closed && outcome is .None && fail_err is .None {
             fail_err = .Some(prefaix.core.PrefaixError.with_hint(
                 .DaemonUnavailable,
@@ -733,6 +850,7 @@ priv fn stream_turn(
         }
     }
 
+    renderer.cleanup(std.sys.Clock.now() / 1_000_000)
     let _ = (try std.sys.Poll.close(mut poller)).ok()
     let _ = std.os.into_raw(move stdin_fd)
 
@@ -753,6 +871,29 @@ priv fn stream_turn(
 
 priv fn write_err_line(text: str) needs { std.sys.Stdio } {
     let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe("$text\n")).ok()
+}
+
+priv fn write_err_styled(caps: TermCaps, message: str, hint: Option<str>) needs { std.sys.Stdio } {
+    let clean_msg = sanitize_terminal_text(message)
+    if caps.color {
+        write_err_line("${ESC_RED}✗$ESC_RESET $clean_msg")
+        if hint is .Some(h) {
+            write_err_line(paint(caps, ESC_DIM, "  ${sanitize_terminal_text(h)}"))
+        }
+    } else {
+        write_err_line(clean_msg)
+        if hint is .Some(h) {
+            write_err_line(sanitize_terminal_text(h))
+        }
+    }
+}
+
+priv fn info_line(mut renderer: Renderer, key: str, value: str) needs { std.sys.Stdio } {
+    if renderer.caps.color {
+        renderer.line("${paint(renderer.caps, ESC_DIM, "$key:")} $value")
+    } else {
+        renderer.line("$key: $value")
+    }
 }
 
 priv fn write_out_text(text: str) needs { std.sys.Stdio } {
@@ -781,28 +922,32 @@ pub fn run_client(
         }
     }
 
+    let is_tty = std.sys.Stdio.is_tty(1i32)
+    let (cols, rows) = term_size(env)
+    let caps = detect_caps(env, is_tty, cols, rows)
+
     // Fast offline checks before loading config or touching the daemon.
     let local = prefaix.shells.parse_line(args.line, prefaix.shells.GrammarOptions {})
     if local is .Command { name, args: cargs, .. } {
         if !cargs.trim().is_empty() && !prefaix.shells.command_takes_args(name) {
-            write_err_line("prefaix: :$name does not take arguments. Use ': <text>' to send a prompt.")
+            write_err_styled(caps, "prefaix: :$name does not take arguments. Use ': <text>' to send a prompt.", .None)
             write_directives(args.directives, prefaix.shells.Directives { nonce: args.nonce })
             return .Exit { code: prefaix.core.EXIT_USAGE }
         }
         if name == "help" || name == "?" {
-            write_out_text(help_text())
+            write_out_text(help_text(caps))
             let cached = read_cached_commands(paths, args.conversation_id)
             if !cached.is_empty() {
-                write_out_text("\nagent commands (cached for this conversation):\n")
+                write_out_text("\n${paint(caps, ESC_BOLD, "agent commands (cached for this conversation):")}\n")
                 for cmd in cached {
                     let al = command_alias(cmd)
                     match cmd.description {
-                        .Some(d) => write_out_text("  :$al — ${plain_text(d)}\n")
-                        .None => write_out_text("  :$al\n")
+                        .Some(d) => write_out_text("  ${paint(caps, ESC_CYAN, ":$al")} — ${plain_text(d)}\n")
+                        .None => write_out_text("  ${paint(caps, ESC_CYAN, ":$al")}\n")
                     }
                 }
             } else {
-                write_out_text("\nAgent commands: use :/<name> [args]; run a turn to cache this conversation's available commands.\n")
+                write_out_text("\n${paint(caps, ESC_DIM, "Agent commands: use :/<name> [args]; run a turn to cache this conversation's available commands.")}\n")
             }
             write_directives(args.directives, prefaix.shells.Directives { nonce: args.nonce })
             return .Exit { code: prefaix.core.EXIT_OK }
@@ -822,7 +967,7 @@ pub fn run_client(
     let home = match env.get_view("HOME") { .Some(v) => v.to_owned(), .None => "/" }
     let resolved = prefaix.core.resolve_config(cfg_text, env, home)
     if !resolved.diagnostics.is_empty() {
-        write_err_line("Invalid config: ${resolved.diagnostics[0].path}: ${resolved.diagnostics[0].message}")
+        write_err_styled(caps, "Invalid config: ${resolved.diagnostics[0].path}: ${resolved.diagnostics[0].message}", .None)
         return .Exit { code: prefaix.core.EXIT_USAGE }
     }
     let config = resolved.config
@@ -837,21 +982,18 @@ pub fn run_client(
         },
     )
     if parsed is .Pass {
-        write_err_line("prefaix: \"${args.line}\" is not a prefaix line")
+        write_err_styled(caps, "prefaix: \"${args.line}\" is not a prefaix line", .None)
         return .Exit { code: prefaix.core.EXIT_OK }
     }
 
-    let is_tty = std.sys.Stdio.is_tty(1i32)
-    let (cols, rows) = term_size(env)
-    let caps = detect_caps(env, is_tty, cols, rows)
     let renderer = Renderer.new(caps, config.ui.footer, std.sys.Clock.now() / 1_000_000, false)
+    renderer.thinking_mode = config.ui.thinking
 
-    let conn_res = try connect_daemon(paths, version, env, true)
+    let conn_res = try connect_daemon_with_ui(paths, version, env, true, caps)
     let client = match move conn_res {
         .Ok(c) => move c
         .Err(e) => {
-            write_err_line(e.message)
-            if e.hint is .Some(h) { write_err_line(h) }
+            write_err_styled(caps, e.message, e.hint)
             let d = prefaix.shells.Directives { nonce: args.nonce, status: .Some("prefaix · error") }
             let _ = (try prefaix.context.write_shell_status(paths, args.shell_id, "prefaix · error")).ok()
             write_directives(args.directives, d)
@@ -921,20 +1063,20 @@ pub fn run_client(
                         for pn in persona_names { all_names.push(pn.clone()) }
                         for cmd in cmds { all_names.push(command_alias(cmd)) }
                         let sug = prefaix.shells.suggestions(name, all_names)
-                        if sug.is_empty() {
-                            write_err_line("prefaix: :$name is not a command. Use :help to see commands, or ': <text>' (with a space) to send a prompt.")
+                        let pj = std.text.join(persona_names, ", ")
+                        let err_msg = if sug.is_empty() {
+                            "prefaix: :$name is not a command. Use :help to see commands, or ': <text>' (with a space) to send a prompt."
                         } else {
                             let pref: Vec<str> = []
                             for s in sug { pref.push(":$s") }
                             let joined = std.text.join(pref, ", ")
-                            write_err_line("prefaix: :$name is not a command. Did you mean $joined? Use ': <text>' (with a space) to send a prompt.")
+                            "prefaix: :$name is not a command. Did you mean $joined? Use ': <text>' (with a space) to send a prompt."
                         }
-                        let pj = std.text.join(persona_names, ", ")
-                        write_err_line("Known personas: $pj. Use :<persona> <text>.")
+                        write_err_styled(caps, err_msg, .Some("Known personas: $pj. Use :<persona> <text>."))
                         exit_code = prefaix.core.EXIT_USAGE
                     }
                 } else if !known {
-                    write_err_line("prefaix: :$name arrives in the $milestone milestone, not this one.")
+                    write_err_styled(caps, "prefaix: :$name arrives in the $milestone milestone, not this one.", .None)
                     exit_code = prefaix.core.EXIT_USAGE
                 } else {
                     match name {
@@ -1036,7 +1178,7 @@ pub fn run_client(
                                 } else {
                                     let chosen: Option<str> = match exact_id {
                                         .Some(eid) => .Some(eid)
-                                        .None => pick(items, "Conversations", config.ui.picker, env, rows, cols)?
+                                        .None => pick(items, "Conversations", config.ui.picker, env, caps)?
                                     }
                                     if chosen is .Some(cid) {
                                         let gw = std.json.Writer.new()
@@ -1091,7 +1233,7 @@ pub fn run_client(
                             }
                             let chosen: Option<str> = match exact {
                                 .Some(ex) => .Some(ex)
-                                .None => if items.is_empty() { .None } else { pick(items, "Models", config.ui.picker, env, rows, cols)? }
+                                .None => if items.is_empty() { .None } else { pick(items, "Models", config.ui.picker, env, caps)? }
                             }
                             match chosen {
                                 .None => {
@@ -1142,7 +1284,7 @@ pub fn run_client(
                                 }
                             }
                             let chosen: Option<str> = if cargs.is_empty() {
-                                pick(items, "Thinking level", config.ui.picker, env, rows, cols)?
+                                pick(items, "Thinking level", config.ui.picker, env, caps)?
                             } else {
                                 .Some(cargs)
                             }
@@ -1193,26 +1335,26 @@ pub fn run_client(
                                     let turns = c_opt_u64(cc, "turns") ?? 0
                                     let root = c_opt_str(cc, "root") ?? ""
                                     let pers = c_opt_str(cc, "persona") ?? "default"
-                                    renderer.line("conversation: $t ($cid) · $turns turns")
-                                    renderer.line("root: $root")
-                                    renderer.line("persona: $pers")
+                                    info_line(mut renderer, "conversation", "${paint(caps, ESC_BOLD, t)} ${paint(caps, ESC_DIM, "($cid) · $turns turns")}")
+                                    info_line(mut renderer, "root", root)
+                                    info_line(mut renderer, "persona", pers)
                                 }
-                                .None => renderer.line("conversation: none yet")
+                                .None => info_line(mut renderer, "conversation", "none yet")
                             }
                             let backend = c_opt_str(rc, "backend") ?? "unknown"
-                            renderer.line("backend: $backend")
+                            info_line(mut renderer, "backend", backend)
                             if c_opt_field(rc, "usage") is .Some(uc) {
                                 let inp = c_opt_u64(uc, "input") ?? 0
                                 let outp = c_opt_u64(uc, "output") ?? 0
-                                renderer.line("tokens: $inp in · $outp out")
+                                info_line(mut renderer, "tokens", "$inp in · $outp out")
                             }
                             let m_label = match c_opt_field(rc, "model") {
                                 .Some(mc) => "${c_opt_str(mc, "provider") ?? ""}/${c_opt_str(mc, "id") ?? ""}"
                                 .None => "backend default"
                             }
-                            renderer.line("model: $m_label")
+                            info_line(mut renderer, "model", paint(caps, ESC_CYAN, m_label))
                             if c_opt_str(rc, "thinking") is .Some(th) {
-                                renderer.line("thinking: $th")
+                                info_line(mut renderer, "thinking", th)
                             }
                             let cost_opt: Option<f64> = match c_opt_field(rc, "conversation") {
                                 .Some(cc) => match c_opt_f64(cc, "costUsd") {
@@ -1223,15 +1365,15 @@ pub fn run_client(
                             }
                             if cost_opt is .Some(c) {
                                 let cs = format_f64_3(c)
-                                renderer.line("cost: $$$cs")
+                                info_line(mut renderer, "cost", "$$$cs")
                             }
                             if c_opt_f64(rc, "contextPct") is .Some(p) {
                                 let pct: u64 = if p <= 0.0 { 0 } else { (p + 0.5).to_u64() }
-                                renderer.line("context: ${pct}%")
+                                info_line(mut renderer, "context", "${pct}%")
                             }
                             let dpid = c_opt_u64(rc, "pid") ?? 0
                             let dver = c_opt_str(rc, "version") ?? version
-                            renderer.line("daemon: pid $dpid · prefaix $dver")
+                            info_line(mut renderer, "daemon", "pid $dpid · prefaix $dver")
                         }
                         _ => {
                             exit_code = prefaix.core.EXIT_USAGE
@@ -1271,6 +1413,7 @@ pub fn run_client(
                 edit,
                 attach,
             )
+            renderer.cleanup(std.sys.Clock.now() / 1_000_000)
             tty.restore()
             renderer.raw_mode = false
             captured_typeahead = tty.take_captured()
@@ -1334,8 +1477,7 @@ pub fn run_client(
     if exec_res is .Err(e) {
         exit_code = e.exit_code()
         dir_status = .Some("prefaix · error")
-        write_err_line(e.message)
-        if e.hint is .Some(h) { write_err_line(h) }
+        write_err_styled(caps, e.message, e.hint)
     }
 
     // Apply edit buffer or run direct commit (--run) only on clean exit.

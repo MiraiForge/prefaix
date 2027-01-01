@@ -1206,10 +1206,17 @@ priv fn start_turn(
     }
     core.turns.register(move turn)
 
+    let initial_model: Option<str> = match rec.model {
+        .Some(m) => .Some(m.id.clone())
+        .None => .None
+    }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("turnId", turn_id)
     w.field_str("conversationId", rec.id)
+    if initial_model is .Some(mid) {
+        w.field_str("model", mid)
+    }
     w.end_object()
     w.finish()
 }
@@ -1361,6 +1368,9 @@ priv fn finalize_turn(mut core: Core, move t: TurnState, mut out: Vec<Outbound>)
             } else if st.thinking is .Some(th) {
                 rec.thinking = .Some(th)
             }
+        }
+        if rec.model is .Some(m) {
+            summary.model = .Some(m.clone())
         }
         rec.native = prefaix.core.AgentDriver.native_ref(t.session)
         let non_empty_last = match last_txt {
