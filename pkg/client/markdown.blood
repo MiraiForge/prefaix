@@ -206,9 +206,20 @@ priv fn find_matching_backticks(b: [u8], start: u64, end: u64, run_len: u64) -> 
     .None
 }
 
-priv fn has_backtick(v: [u8]) -> bool {
-    for i in 0..v.len() {
-        if v[i] == '`' { return true }
+priv fn has_unclosed_backtick(v: [u8]) -> bool {
+    let n = v.len()
+    let j: u64 = 0
+    while j < n {
+        if v[j] == '`' {
+            let k: u64 = 0
+            while j + k < n && v[j + k] == '`' { k += 1 }
+            match find_matching_backticks(v, j + k, n, k) {
+                .Some(cpos) => { j = cpos + k }
+                .None => return true
+            }
+        } else {
+            j += 1
+        }
     }
     false
 }
@@ -226,7 +237,10 @@ priv fn find_closing_bold(b: [u8], start: u64, end: u64) -> Option<u64> {
             }
         } else if j + 1 < end && b[j] == '*' && b[j + 1] == '*' {
             let ends_slash = j > start && b[j - 1] == '/'
-            if j > start && b[j - 1] != ' ' && b[j - 1] != '\t' && b[j - 1] != '*' && !(starts_slash && ends_slash) {
+            if starts_slash && ends_slash {
+                return .None
+            }
+            if j > start && b[j - 1] != ' ' && b[j - 1] != '\t' && b[j - 1] != '*' {
                 return .Some(j)
             }
             j += 2
@@ -411,7 +425,7 @@ priv fn inline_buf_ready_to_flush(v: [u8], next_b: u8, in_table: bool) -> bool {
         return false
     }
     if !in_table && n >= 4 && v[0] == '*' && v[1] == '*' {
-        if next_b == '*' || has_backtick(v) { return false }
+        if next_b == '*' || has_unclosed_backtick(v) { return false }
         if v[2] != ' ' && v[2] != '\t' && v[2] != '*' {
             if find_closing_bold(v, 2, n) is .Some(cpos) {
                 return cpos + 2 == n
@@ -420,7 +434,7 @@ priv fn inline_buf_ready_to_flush(v: [u8], next_b: u8, in_table: bool) -> bool {
         return false
     }
     if !in_table && n >= 3 && v[0] == '*' && v[1] != '*' {
-        if next_b == '*' || is_ascii_alnum(next_b) || has_backtick(v) { return false }
+        if next_b == '*' || is_ascii_alnum(next_b) || has_unclosed_backtick(v) { return false }
         if v[1] != ' ' && v[1] != '\t' {
             if find_closing_italic(v, 1, n) is .Some(cpos) {
                 return cpos + 1 == n

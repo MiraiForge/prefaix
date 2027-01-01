@@ -172,13 +172,13 @@ test "MarkdownStyler closes italics cleanly at newline and stream end without st
     // Unmatched emphasis markers, shell globs, nested bold+code/italic, curly quotes, and trailing slash in bold.
     let md2 = MarkdownStyler.new(true, 80)
     let g1 = md2.push("Files matching src/*.ts and tests/*.ts\n")
-    let g2 = md2.push("Run rm *.tmp and find **/*.blood and **/node_modules/**\n")
+    let g2 = md2.push("Run rm *.tmp and find **/*.blood and Ignore **/node_modules/** and **commit** it.\n")
     let g3 = md2.push("**Run `git status` now** and **ignore `src/**` files** and **bold *italic* end**\n")
     let g4 = md2.push("“*word*” and **src/** and **/etc/hosts** and **café** and *日本語* and unmatched *word")
     let gt = md2.flush()
     let globs = "$g1$g2$g3$g4$gt"
     assert globs.contains("Files matching src/*.ts and tests/*.ts\n")
-    assert globs.contains("Run rm *.tmp and find **/*.blood and **/node_modules/**\n")
+    assert globs.contains("Run rm *.tmp and find **/*.blood and Ignore **/node_modules/** and \x1b[1mcommit\x1b[22m it.\n")
     assert globs.contains("\x1b[1mRun \x1b[36mgit status\x1b[39m now\x1b[22m")
     assert globs.contains("\x1b[1mignore \x1b[36msrc/**\x1b[39m files\x1b[22m")
     assert globs.contains("\x1b[1mbold \x1b[3mitalic\x1b[23m end\x1b[22m")
@@ -212,12 +212,12 @@ test "MarkdownStyler preserves embedded backticks in double-backtick inline code
     let u2 = md3.flush()
     assert "$u1$u2" == "Use the ` character here\nAnd ``unclosed at eof"
 
-    // Closed inline code flushes eagerly mid-line without stalling until newline.
+    // Closed inline code and bold+code flush eagerly mid-line without stalling until newline.
     let md4 = MarkdownStyler.new(true, 80)
     let s1 = md4.push("Run `git status` to check")
     assert s1 == "Run \x1b[36mgit status\x1b[39m to check"
-    let s2 = md4.push(" the tree.")
-    assert s2 == " the tree."
+    let s2 = md4.push(" and **Use `prefaix` now** more")
+    assert s2 == " and \x1b[1mUse \x1b[36mprefaix\x1b[39m now\x1b[22m more"
 }
 
 test "Renderer keeps spinner visible while leading Markdown prefix is buffered" {
