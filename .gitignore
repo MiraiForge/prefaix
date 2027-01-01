@@ -1,6 +1,7 @@
 build/
 .blood/
 .cloudflare/
+__pycache__/
 .DS_Store
 *.log
 .env

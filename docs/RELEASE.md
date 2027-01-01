@@ -52,22 +52,32 @@ smoke) passes.
 
 ### 1. Stable and beta versioned releases (`.github/workflows/release.yml`)
 
-- Triggered intentionally via **Actions → Release → Run workflow**
-  (`workflow_dispatch`, from `main` with `version` such as `0.1.0-beta.1` or
-  `0.1.0`) or by pushing a `v*` semver tag.
-- Enforces three release safety gates before building or publishing:
-  - Explicit admin approval: the repository variable `APPROVED_RELEASE_VERSION`
-    must match the exact release version (verified in both `plan` and
-    `publish-release`; delete/clear the variable after publishing).
-  - Branch integrity: the target commit must be reachable from `main`
+- Triggered via **Actions → Release → Run workflow** (`workflow_dispatch` on
+  `main`) by picking `release_type` (`beta`, `rc`, `patch`, `minor`, `major`,
+  or `custom`), or via one CLI command:
+  - `gh workflow run release.yml -f release_type=beta` (`v0.1.0-beta.1` → `v0.1.0-beta.2`)
+  - `gh workflow run release.yml -f release_type=patch` (graduates `v0.1.0-beta.N` → `v0.1.0`, or bumps `v0.1.0` → `v0.1.1`)
+  - `gh workflow run release.yml -f release_type=minor` / `major`
+  - Add `-f dry_run=true` to preview the computed version, changelog, and multi-arch build without publishing.
+  - Direct `v*` tag pushes on commits reachable from `main` also work.
+- `scripts/next-version.py` computes the next SemVer 2.0 tag monotonically from
+  existing `v*` tags (ignoring `canary`), and the `plan` job posts a Release
+  Plan & auto-generated changelog preview (categorized via `.github/release.yml`)
+  to the workflow Job Summary.
+- Enforces three release safety gates before publishing:
+  - **Protected GitHub Environment (`release`):** `publish-release` requires
+    explicit reviewer approval (`aditzel`, `can_admins_bypass: false`) and is
+    restricted to `main` and `v*` tags — one-click **Approve and deploy** in
+    GitHub replaces manual repository-variable juggling.
+  - **Branch integrity:** the target commit must be reachable from `main`
     (`identical` or `ahead` when comparing `target_sha...main`).
-  - SemVer immutability: refuses to overwrite an existing tag or GitHub Release.
+  - **SemVer immutability:** refuses to overwrite an existing tag or GitHub Release.
 - Stamps `VERSION` in `app/prefaix/main.blood` during the CI build so
-  `prefaix --version` reports the exact release version, creates the release as
-  a draft with all archives + `SHA256SUMS.txt` attached, and publishes
-  atomically (`--draft=false`, `--prerelease` for hyphenated versions like
-  `v0.1.0-beta.1`, `--latest` for stable `vX.Y.Z`) so an interrupted upload
-  never leaves an orphan tag or partial public release.
+  `prefaix --version` reports the exact release version, creates a draft
+  release by ID with all archives + `SHA256SUMS.txt` attached, and publishes
+  atomically (`draft: false`, `--prerelease` for hyphenated versions like
+  `v0.1.0-beta.2`, `make_latest: "true"` for stable `vX.Y.Z`) so an interrupted
+  upload never leaves an orphan tag or partial public release.
 - Used by default by `scripts/install.sh` and `scripts/install.ps1` (which
   prefer `/releases/latest` and fall back to the newest versioned `v*` release,
   skipping `canary`).
@@ -79,10 +89,12 @@ smoke) passes.
 - Automatically skips only when `main` has no new commits since the previous
   `canary` tag **and** all 4 expected release assets are present on the
   `canary` release.
-- Runs full CI, stamps `VERSION` as `<base>-canary.YYYYMMDD+<short-sha>`,
-  updates the rolling `canary` GitHub prerelease in place (uploading tarballs
-  before `SHA256SUMS.txt`), and advances the `canary` tag only after every
-  upload and metadata update succeeds.
+- Derives its base version automatically from the latest `v*` tag via
+  `scripts/next-version.py --type canary-base` (so nightlies track `0.1.0-canary.*`
+  during `0.1.0` betas and advance automatically to `0.1.1-canary.*` once
+  `v0.1.0` ships), runs full CI, updates the rolling `canary` prerelease in
+  place, and advances the `canary` tag only after every upload and metadata
+  update succeeds.
 - Opt-in via `scripts/install.sh --canary` (`--channel canary`) or
   `scripts/install.ps1 -Canary` (`PREFAIX_CHANNEL=canary`).
 
