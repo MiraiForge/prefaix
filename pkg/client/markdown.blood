@@ -186,6 +186,7 @@ pub struct MarkdownStyler {
     at_line_start: bool
     prefix_buf: str
     in_code_block: bool
+    fence_len: u64
     in_fence_header: bool
     fence_header_buf: str
     in_heading: bool
@@ -205,6 +206,7 @@ pub fn MarkdownStyler.new(enabled: bool, width: u64) -> MarkdownStyler {
         at_line_start: true,
         prefix_buf: "",
         in_code_block: false,
+        fence_len: 0,
         in_fence_header: false,
         fence_header_buf: "",
         in_heading: false,
@@ -224,7 +226,9 @@ pub fn MarkdownStyler.set_width(mut s: MarkdownStyler, width: u64) {
 priv fn push_inline_byte(mut s: MarkdownStyler, b: u8, mut out: std.bytes.Bytes) {
     if b == '\n' {
         if s.pending_star {
-            out.push_byte('*')
+            if !s.in_italic {
+                out.push_byte('*')
+            }
             s.pending_star = false
         }
         if s.in_heading || s.in_quote || s.in_inline_code || s.in_bold || s.in_italic {
@@ -324,39 +328,46 @@ priv fn flush_prefix_inline(mut s: MarkdownStyler, mut out: std.bytes.Bytes) {
 priv fn push_line_start_byte(mut s: MarkdownStyler, b: u8, mut out: std.bytes.Bytes) {
     if s.in_code_block {
         let (indent, rest) = split_leading_spaces(s.prefix_buf)
+        let rest_trim = rest.trim()
+        if b == '\n' {
+            if !rest_trim.is_empty() && is_all_byte(rest_trim, '`') && rest_trim.len() >= s.fence_len {
+                s.prefix_buf = ""
+                s.at_line_start = true
+                s.in_code_block = false
+                s.fence_len = 0
+                out.push_str("\x1b[2m──────────────\x1b[0m\n")
+                return
+            }
+            let buf = std.mem.take(mut s.prefix_buf)
+            s.at_line_start = true
+            if buf.is_empty() {
+                out.push_byte('\n')
+            } else {
+                out.push_str(ESC_CYAN)
+                out.push_str(buf)
+                out.push_str(ESC_RESET)
+                out.push_byte('\n')
+            }
+            return
+        }
         if b == ' ' && rest.is_empty() && indent.len() < 3 {
             s.prefix_buf.push(" ")
             return
         }
-        if b == '`' && (rest.is_empty() || is_all_byte(rest, '`')) {
+        if b == '`' && (rest.is_empty() || is_all_byte(rest, '`')) && rest.len() < 16 {
             s.prefix_buf.push("`")
-            let (_, r2) = split_leading_spaces(s.prefix_buf)
-            if r2.len() == 3 {
-                s.prefix_buf = ""
-                s.at_line_start = false
-                s.in_code_block = false
-                s.in_fence_header = true
-                s.fence_header_buf = ""
-            }
             return
         }
-        // Normal code block line.
+        if b == ' ' && !rest_trim.is_empty() && is_all_byte(rest_trim, '`') && rest.len() < 24 {
+            s.prefix_buf.push(" ")
+            return
+        }
+        // Not a valid closing fence: emit as a normal code block line.
         let buf = std.mem.take(mut s.prefix_buf)
         s.at_line_start = false
-        if buf.is_empty() && b == '\n' {
-            out.push_byte('\n')
-            s.at_line_start = true
-        } else {
-            out.push_str(ESC_CYAN)
-            out.push_str(buf)
-            if b == '\n' {
-                out.push_str(ESC_RESET)
-                out.push_byte('\n')
-                s.at_line_start = true
-            } else {
-                out.push_byte(b)
-            }
-        }
+        out.push_str(ESC_CYAN)
+        out.push_str(buf)
+        out.push_byte(b)
         return
     }
 
@@ -364,6 +375,15 @@ priv fn push_line_start_byte(mut s: MarkdownStyler, b: u8, mut out: std.bytes.By
 
     // Newline while still buffering line-start characters.
     if b == '\n' {
+        if indent.len() <= 3 && rest.len() >= 3 && is_all_byte(rest, '`') {
+            s.fence_len = rest.len()
+            s.prefix_buf = ""
+            s.in_code_block = true
+            s.in_fence_header = false
+            s.at_line_start = true
+            out.push_str("\x1b[2m──────────────\x1b[0m\n")
+            return
+        }
         if is_hr_candidate(s.prefix_buf) {
             let rule = repeat_rule(s.hr_width)
             out.push_str("\x1b[2m$rule\x1b[0m\n")
@@ -397,17 +417,26 @@ priv fn push_line_start_byte(mut s: MarkdownStyler, b: u8, mut out: std.bytes.By
         return
     }
 
-    // Fenced code block opening (` ``` `).
-    if (rest.is_empty() || is_all_byte(rest, '`')) && b == '`' && indent.len() <= 3 && rest.len() < 3 {
-        s.prefix_buf.push("`")
-        if rest.len() + 1 == 3 {
+    // Fenced code block opening (3+ backticks after 0..3 leading spaces).
+    if (rest.is_empty() || is_all_byte(rest, '`')) && indent.len() <= 3 {
+        if b == '`' && rest.len() < 16 {
+            s.prefix_buf.push("`")
+            return
+        }
+        if rest.len() >= 3 {
+            s.fence_len = rest.len()
             s.prefix_buf = ""
             s.at_line_start = false
             s.in_code_block = true
             s.in_fence_header = true
             s.fence_header_buf = ""
+            if b >= 32u8 && b <= 126u8 {
+                let ch = std.bytes.Bytes.with_capacity(1)
+                ch.push_byte(b)
+                s.fence_header_buf.push(ch.to_str() ?? "")
+            }
+            return
         }
-        return
     }
 
     // Headings (`# ` .. `###### `) at column 0.
@@ -560,20 +589,31 @@ pub fn MarkdownStyler.flush(mut s: MarkdownStyler) -> str {
     if !s.prefix_buf.is_empty() {
         if s.in_code_block {
             let buf = std.mem.take(mut s.prefix_buf)
-            out.push_str(ESC_CYAN)
-            out.push_str(buf)
+            let (_, rest) = split_leading_spaces(buf)
+            let rest_trim = rest.trim()
+            if !rest_trim.is_empty() && is_all_byte(rest_trim, '`') && rest_trim.len() >= s.fence_len {
+                s.in_code_block = false
+                s.fence_len = 0
+                out.push_str("\x1b[2m──────────────\x1b[0m")
+            } else {
+                out.push_str(ESC_CYAN)
+                out.push_str(buf)
+            }
         } else {
             flush_prefix_inline(mut s, mut out)
         }
     }
     if s.pending_star {
-        out.push_byte('*')
+        if !s.in_italic {
+            out.push_byte('*')
+        }
         s.pending_star = false
     }
     if s.in_code_block || s.in_heading || s.in_quote || s.in_inline_code || s.in_bold || s.in_italic {
         out.push_str(ESC_RESET)
     }
     s.in_code_block = false
+    s.fence_len = 0
     s.in_heading = false
     s.in_quote = false
     s.in_table_row = false

@@ -537,7 +537,7 @@ priv fn stream_turn(
     let wait_label = initial_wait_label(edit, attach, execute_plan, persona)
     let start_now_ms = std.sys.Clock.now() / 1_000_000
     renderer.begin_turn(wait_label, edit is .Some(_), start_now_ms)
-    let start_req_id = if attach {
+    let start_req_res = if attach {
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("conversationId", conv_id)
@@ -545,7 +545,7 @@ priv fn stream_turn(
         w.field_bool("follow", true)
         write_shell_info_json(mut w, args)
         w.end_object()
-        client.send_request("turn.attach", w.finish())?
+        try client.send_request("turn.attach", w.finish())
     } else {
         let built = prefaix.context.build_context(
             env,
@@ -593,7 +593,14 @@ priv fn stream_turn(
             }
         }
         w.end_object()
-        client.send_request(op, w.finish())?
+        try client.send_request(op, w.finish())
+    }
+    let start_req_id = match start_req_res {
+        .Ok(rid) => rid
+        .Err(e) => {
+            renderer.cleanup(std.sys.Clock.now() / 1_000_000)
+            fail e
+        }
     }
 
     let turn_id: Option<str> = .None
@@ -606,6 +613,7 @@ priv fn stream_turn(
     let poller_res = try std.sys.Poll.open()
     let .Ok(poller) = move poller_res else {
         let _ = std.os.into_raw(move stdin_fd)
+        renderer.cleanup(std.sys.Clock.now() / 1_000_000)
         fail prefaix.core.PrefaixError.new(.Internal, "failed to open client poller")
     }
     let _ = (try std.sys.Poll.register_fd(mut poller, client.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).ok()
@@ -1404,6 +1412,7 @@ pub fn run_client(
                 edit,
                 attach,
             )
+            renderer.cleanup(std.sys.Clock.now() / 1_000_000)
             tty.restore()
             renderer.raw_mode = false
             captured_typeahead = tty.take_captured()

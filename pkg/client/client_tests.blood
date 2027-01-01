@@ -143,6 +143,85 @@ test "MarkdownStyler streams headings, split bold, italic, code, lists, quotes, 
     assert plain.flush().is_empty()
 }
 
+test "MarkdownStyler matches closing code fence length for nested backtick blocks" {
+    let md = MarkdownStyler.new(true, 80)
+    let a = md.push("````md\n```ts\nconst x = **1**;\n```\n````\n")
+    let b = md.push("**after**\n")
+    let tail = md.flush()
+    let full = "$a$b$tail"
+    assert full.contains("─── md ───")
+    // Inner triple-backtick lines stay literal code (not closing the 4-backtick fence).
+    assert full.contains("\x1b[36m```ts\x1b[0m")
+    assert full.contains("\x1b[36mconst x = **1**;\x1b[0m")
+    assert full.contains("\x1b[36m```\x1b[0m")
+    // Markdown resumes after the matching 4-backtick closing fence.
+    assert full.contains("\x1b[1mafter\x1b[22m")
+}
+
+test "MarkdownStyler closes italics cleanly at newline and stream end without stray asterisk" {
+    let md = MarkdownStyler.new(true, 80)
+    let a = md.push("- note: *see below*\n")
+    let b = md.push("*trailing*")
+    let tail = md.flush()
+    let full = "$a$b$tail"
+    assert full.contains("\x1b[3msee below\x1b[0m\n")
+    assert !full.contains("see below*")
+    assert full.contains("\x1b[3mtrailing\x1b[0m")
+    assert !full.contains("trailing*")
+}
+
+test "Renderer resets thinking timer across separate thinking phases and clips long tool names and select dialogs" {
+    let caps = detect_caps(Map.new(), true, 28, 20)
+    let r = Renderer.new(caps, ["time"], 1000, true)
+    r.thinking_mode = .Summary
+    provide { std.sys.Stdio.Capture } {
+        r.begin_turn("working…", false, 1000)
+        // Phase 1 thinking (0.5s).
+        r.handle(.ThinkingDelta { text: "First thought" }, 1000)
+        // Long tool name (> 28 cols) must never exceed terminal width.
+        r.handle(.ToolStart { id: "t1", name: "mcp__very_long_tool_name_that_exceeds_28_cols", summary: "arg" }, 1500)
+        assert display_width(r.last_spinner_line) < 28
+        // Tool takes 5 seconds (1500 -> 6500).
+        r.handle(.ToolEnd { id: "t1", ok: true, summary: .None, ms: .Some(5000) }, 6500)
+        // Phase 2 thinking starts at 6500 and ends at 7100 (0.6s, NOT 6.1s!).
+        r.handle(.ThinkingDelta { text: "Second thought" }, 6500)
+        r.handle(.TextDelta { block: 0, text: "Done.\n" }, 7100)
+        r.handle(.Settled { stop_reason: .Stop }, 7200)
+    }
+    assert r.stderr_buf.contains("thought for 0.5s")
+    assert r.stderr_buf.contains("thought for 0.6s")
+    assert !r.stderr_buf.contains("thought for 6.")
+
+    // Inline select dialog lines must also stay under caps.width.
+    let dlg = render_select_dialog(
+        "A very long selection dialog title that exceeds width",
+        .Some("A very long descriptive message that also exceeds width"),
+        ["a-very-long-branch-name-that-would-wrap-at-28-cols"],
+        0,
+        caps,
+    )
+    for line in dlg.lines() {
+        assert display_width(line) < 28
+    }
+}
+
+test "format_picker_header always fits within target display width" {
+    let caps_color = detect_caps(Map.new(), true, 30, 20)
+    let caps_plain = detect_caps(Map.new(), false, 30, 20)
+    let widths: Vec<u64> = [80, 30, 20, 14, 8]
+    for w in widths {
+        let h1 = format_picker_header("Conversations", "project1", 10, 10, w, caps_color)
+        assert display_width(h1) <= w
+        let h2 = format_picker_header("Conversations", "", 10, 10, w, caps_color)
+        assert display_width(h2) <= w
+        let h3 = format_picker_header("Conversations", "project1", 10, 10, w, caps_plain)
+        assert display_width(h3) <= w
+    }
+    let h_30 = format_picker_header("Conversations", "project1", 10, 10, 30, caps_color)
+    assert display_width(h_30) <= 30
+    assert h_30.contains("Conversations")
+}
+
 test "Renderer live spinner animates, updates tools, handles thinking modes, and populates model footer" {
     let caps = detect_caps(Map.new(), true, 80, 24)
     let r = Renderer.new(caps, ["time", "tools", "cost", "context", "model"], 1000, true)

@@ -171,7 +171,7 @@ pub struct Renderer {
     spinner_dirty: bool
     last_spinner_line: str
     thinking_started_ms: u64
-    saw_thinking: bool
+    in_thinking_phase: bool
     thinking_summary_emitted: bool
     thinking_tail_raw: str
     thinking_snippet: str
@@ -216,7 +216,7 @@ pub fn Renderer.new(caps: TermCaps, footer_fields: Vec<str>, started_at_ms: u64,
         spinner_dirty: false,
         last_spinner_line: "",
         thinking_started_ms: started_at_ms,
-        saw_thinking: false,
+        in_thinking_phase: false,
         thinking_summary_emitted: false,
         thinking_tail_raw: "",
         thinking_snippet: "",
@@ -276,10 +276,11 @@ priv fn end_thinking_block(mut r: Renderer, now_ms: u64, add_gap: bool) needs { 
             write_err(mut r, "\n")
         }
         r.in_thinking_stream = false
+        r.in_thinking_phase = false
         r.thinking_summary_emitted = true
         return
     }
-    if r.thinking_mode == .Summary && r.saw_thinking && !r.thinking_summary_emitted {
+    if r.thinking_mode == .Summary && r.in_thinking_phase && !r.thinking_summary_emitted {
         clear_spinner(mut r)
         let dur_ms = if now_ms >= r.thinking_started_ms { now_ms - r.thinking_started_ms } else { 0 }
         let label = "thought for ${format_elapsed_secs(dur_ms)}"
@@ -287,6 +288,7 @@ priv fn end_thinking_block(mut r: Renderer, now_ms: u64, add_gap: bool) needs { 
         write_err(mut r, "$rendered\n")
         r.thinking_summary_emitted = true
     }
+    r.in_thinking_phase = false
 }
 
 priv fn update_thinking_snippet(mut r: Renderer, safe: str) {
@@ -535,15 +537,26 @@ priv fn format_spinner_line(r: Renderer, frame: u64, now_ms: u64) -> str {
         if active_tool_index(r.tools) is .Some(idx) {
             let t = r.tools[idx]
             let extra = active_tool_count(r.tools)
-            let name_clean = collapse_single_line(sanitize_terminal_text(t.name))
-            let badge = if extra > 1 { " (+${extra - 1})" } else { "" }
+            let raw_name = collapse_single_line(sanitize_terminal_text(t.name))
+            let raw_badge = if extra > 1 { " (+${extra - 1})" } else { "" }
             let sum_clean = collapse_single_line(sanitize_terminal_text(t.summary))
             let prev_clean = match t.preview {
                 .Some(p) => collapse_single_line(sanitize_terminal_text(p))
                 .None => ""
             }
+            // Guarantee tool name + badge fit strictly within max_cols even on narrow terminals.
+            let name_budget = if max_cols > 2 { max_cols - 2 } else { 0 }
+            let badge = if !raw_badge.is_empty() && display_width(raw_badge) + 4 <= name_budget {
+                raw_badge
+            } else {
+                ""
+            }
+            let badge_w = display_width(badge)
+            let max_name_w = if name_budget > badge_w { name_budget - badge_w } else { 0 }
+            let name_clean = if max_name_w > 0 { truncate_display(raw_name, max_name_w) } else { "" }
+
             // Pick widest metadata suffix that leaves comfortable room for tool name + summary.
-            let prefix_cols = 2 + display_width(name_clean) + display_width(badge)
+            let prefix_cols = 2 + display_width(name_clean) + badge_w
             let chosen_meta = if !meta_short.is_empty() && prefix_cols + 20 + 2 + display_width(meta_short) <= max_cols {
                 meta_short.clone()
             } else if !meta_min.is_empty() && prefix_cols + 12 + 2 + display_width(meta_min) <= max_cols {
@@ -700,6 +713,10 @@ priv fn render_tool_line(caps: TermCaps, t: ToolLine) -> str {
 
     let target_w = if caps.width > MAX_TOOL_ALIGN_WIDTH { MAX_TOOL_ALIGN_WIDTH } else { caps.width }
     let status_cols = display_width(status_plain)
+    let max_name_cols = if target_w > status_cols + 3 { target_w - status_cols - 3 } else { 1 }
+    if display_width(name_clean) > max_name_cols {
+        name_clean = truncate_display(name_clean, max_name_cols)
+    }
     let marker_name_cols = 2 + display_width(name_clean) // "⏺ " + name
     let avail_for_details = if target_w > marker_name_cols + status_cols + 2 {
         target_w - marker_name_cols - status_cols - 2
@@ -911,9 +928,12 @@ pub fn Renderer.handle(mut r: Renderer, event: prefaix.core.AgentEvent, now_ms: 
         .ThinkingDelta { text } => {
             let safe = sanitize_terminal_text(text)
             if !safe.is_empty() {
-                if !r.saw_thinking {
-                    r.saw_thinking = true
+                if !r.in_thinking_phase {
+                    r.in_thinking_phase = true
                     r.thinking_started_ms = now_ms
+                    r.thinking_summary_emitted = false
+                    r.thinking_tail_raw = ""
+                    r.thinking_snippet = ""
                 }
                 match r.thinking_mode {
                     .Hidden => {
@@ -1072,24 +1092,27 @@ pub fn Renderer.handle(mut r: Renderer, event: prefaix.core.AgentEvent, now_ms: 
 }
 
 pub fn render_select_dialog(title: str, message: Option<str>, options: Vec<str>, selected: u64, caps: TermCaps) -> str {
+    let max_w = if caps.width > 1 { caps.width - 1 } else { 1 }
+    let opt_w = if max_w > 2 { max_w - 2 } else { 1 }
     let lines: Vec<str> = []
     if !title.is_empty() {
-        lines.push(paint(caps, ESC_BOLD_CYAN, title))
+        lines.push(paint(caps, ESC_BOLD_CYAN, truncate_display(plain_text(title), max_w)))
     }
     if message is .Some(m) {
         if !m.is_empty() {
-            lines.push(paint(caps, ESC_DIM, m))
+            lines.push(paint(caps, ESC_DIM, truncate_display(plain_text(m), max_w)))
         }
     }
     for i in 0..options.len() {
+        let opt_fit = truncate_display(plain_text(options[i]), opt_w)
         if i == selected {
             let marker = paint(caps, ESC_BOLD_CYAN, "❯")
-            let label = paint(caps, ESC_BOLD, options[i])
+            let label = paint(caps, ESC_BOLD, opt_fit)
             lines.push("$marker $label")
         } else {
-            lines.push("  ${options[i]}")
+            lines.push("  $opt_fit")
         }
     }
-    lines.push(paint(caps, ESC_DIM, "↑/↓ choose · enter accept · esc cancel"))
+    lines.push(paint(caps, ESC_DIM, truncate_display("↑/↓ choose · enter accept · esc cancel", max_w)))
     std.text.join(lines, "\n")
 }

@@ -19,6 +19,57 @@ priv fn filter_items(items: Vec<PickItem>, query: str) -> Vec<PickItem> {
     out
 }
 
+/// Formats the picker header strictly within `width` display columns (both plain and colored).
+pub fn format_picker_header(
+    title: str,
+    query: str,
+    matched: u64,
+    total_count: u64,
+    width: u64,
+    caps: TermCaps,
+) -> str {
+    let title_clean = plain_text(title)
+    let query_clean = plain_text(query)
+    let count_str = "($matched/$total_count)"
+    if width <= 2 {
+        return truncate_display(title_clean, width)
+    }
+    let title_w = display_width(title_clean)
+    let count_w = display_width(count_str)
+
+    if query_clean.is_empty() {
+        if title_w + 2 + count_w <= width {
+            return "${paint(caps, ESC_BOLD_CYAN, title_clean)}  ${paint(caps, ESC_DIM, count_str)}"
+        }
+        if count_w + 4 <= width {
+            let t_fit = truncate_display(title_clean, width - count_w - 2)
+            return "${paint(caps, ESC_BOLD_CYAN, t_fit)}  ${paint(caps, ESC_DIM, count_str)}"
+        }
+        let t_fit = truncate_display(title_clean, width)
+        return paint(caps, ESC_BOLD_CYAN, t_fit)
+    }
+
+    // With query: prefer `Title: query  (m/n)`, shrinking query, then dropping count, then truncating title.
+    if title_w + 2 + 3 + 2 + count_w <= width {
+        let q_budget = width - title_w - 4 - count_w
+        let q_fit = truncate_display(query_clean, q_budget)
+        return "${paint(caps, ESC_BOLD_CYAN, title_clean)}: $q_fit  ${paint(caps, ESC_DIM, count_str)}"
+    }
+    if title_w + 2 + 3 <= width {
+        let q_budget = width - title_w - 2
+        let q_fit = truncate_display(query_clean, q_budget)
+        return "${paint(caps, ESC_BOLD_CYAN, title_clean)}: $q_fit"
+    }
+    if width > 6 {
+        let t_budget = width / 2
+        let t_fit = truncate_display(title_clean, t_budget)
+        let q_budget = width - display_width(t_fit) - 2
+        let q_fit = truncate_display(query_clean, q_budget)
+        return "${paint(caps, ESC_BOLD_CYAN, t_fit)}: $q_fit"
+    }
+    truncate_display("$title_clean: $query_clean", width)
+}
+
 priv fn draw_picker(
     title: str,
     query: str,
@@ -43,24 +94,7 @@ priv fn draw_picker(
     let list_rows = if height > preview_rows + sep_rows + 2 { height - preview_rows - sep_rows - 2 } else { 1 }
     let from = if selected + 1 > list_rows { selected + 1 - list_rows } else { 0 }
 
-    let title_clean = plain_text(title)
-    let query_clean = plain_text(query)
-    let count_str = "(${matches.len()}/$total_count)"
-    let header_plain = if query_clean.is_empty() {
-        "$title_clean  $count_str"
-    } else {
-        "$title_clean: $query_clean  $count_str"
-    }
-    let header = if caps.color {
-        let q_part = if query_clean.is_empty() {
-            ""
-        } else {
-            ": ${truncate_display(query_clean, if width > 24 { width - 20 } else { 8 })}"
-        }
-        "${paint(caps, ESC_BOLD_CYAN, title_clean)}$q_part  ${paint(caps, ESC_DIM, count_str)}"
-    } else {
-        truncate_display(header_plain, width)
-    }
+    let header = format_picker_header(title, query, matches.len(), total_count, width, caps)
 
     let lines: Vec<str> = [header]
     let item_budget = if width > 3 { width - 2 } else { 1 }
