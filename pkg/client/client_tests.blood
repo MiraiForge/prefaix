@@ -169,15 +169,20 @@ test "MarkdownStyler closes italics cleanly at newline and stream end without st
     assert full.contains("\x1b[3mtrailing\x1b[23m")
     assert !full.contains("trailing*")
 
-    // Unmatched emphasis markers, shell globs, and UTF-8 emphasis must render cleanly.
+    // Unmatched emphasis markers, shell globs, nested bold+code/italic, curly quotes, and trailing slash in bold.
     let md2 = MarkdownStyler.new(true, 80)
     let g1 = md2.push("Files matching src/*.ts and tests/*.ts\n")
     let g2 = md2.push("Run rm *.tmp and find **/*.blood\n")
-    let g3 = md2.push("**café** and *日本語* and unmatched *word")
+    let g3 = md2.push("**Run `git status` now** and **bold *italic* end**\n")
+    let g4 = md2.push("“*word*” and **src/** and **café** and *日本語* and unmatched *word")
     let gt = md2.flush()
-    let globs = "$g1$g2$g3$gt"
+    let globs = "$g1$g2$g3$g4$gt"
     assert globs.contains("Files matching src/*.ts and tests/*.ts\n")
     assert globs.contains("Run rm *.tmp and find **/*.blood\n")
+    assert globs.contains("\x1b[1mRun \x1b[36mgit status\x1b[39m now\x1b[22m")
+    assert globs.contains("\x1b[1mbold \x1b[3mitalic\x1b[23m end\x1b[22m")
+    assert globs.contains("“\x1b[3mword\x1b[23m”")
+    assert globs.contains("\x1b[1msrc/\x1b[22m")
     assert globs.contains("\x1b[1mcafé\x1b[22m")
     assert globs.contains("\x1b[3m日本語\x1b[23m")
     assert globs.contains("unmatched *word")
@@ -190,14 +195,37 @@ test "MarkdownStyler preserves embedded backticks in double-backtick inline code
     let tail = md.flush()
     let full = "$a$b$tail"
     assert full.contains("\x1b[36mecho `date` \x1b[39m now")
-    assert full.contains("\x1b[36m `x` \x1b[0m")
+    assert full.contains("\x1b[36m `x` \x1b[39m")
 
     // Inline code ending right before newline must reset foreground color before the next line.
     let md2 = MarkdownStyler.new(true, 80)
     let line1 = md2.push("See `auth.ts`\nNext line\n")
     let tail2 = md2.flush()
     let full2 = "$line1$tail2"
-    assert full2 == "See \x1b[36mauth.ts\x1b[0m\nNext line\n"
+    assert full2 == "See \x1b[36mauth.ts\x1b[39m\nNext line\n"
+
+    // Unmatched backticks stay verbatim and never turn subsequent prose cyan.
+    let md3 = MarkdownStyler.new(true, 80)
+    let u1 = md3.push("Use the ` character here\nAnd ``unclosed at eof")
+    let u2 = md3.flush()
+    assert "$u1$u2" == "Use the ` character here\nAnd ``unclosed at eof"
+}
+
+test "Renderer keeps spinner visible while leading Markdown prefix is buffered" {
+    let caps = detect_caps(Map.new(), true, 80, 24)
+    let r = Renderer.new(caps, ["time"], 1000, true)
+    provide { std.sys.Stdio.Capture } {
+        r.begin_turn("working…", false, 1000)
+        // First chunk opens a bold span without closing yet: spinner must remain visible.
+        r.handle(.TextDelta { block: 0, text: "**Important" }, 1050)
+        assert r.stdout_buf.is_empty()
+        assert r.phase == .Waiting
+        // Closing chunk flushes visible text, clearing the spinner cleanly.
+        r.handle(.TextDelta { block: 0, text: "** note\n" }, 1100)
+        assert r.stdout_buf == "\x1b[1mImportant\x1b[22m note\n"
+        assert r.phase == .Idle
+        r.handle(.Settled { stop_reason: .Stop }, 1150)
+    }
 }
 
 test "Renderer resets thinking timer across separate thinking phases and clips long tool names and select dialogs" {

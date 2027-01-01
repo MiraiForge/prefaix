@@ -259,10 +259,23 @@ priv fn clear_spinner(mut r: Renderer) needs { std.sys.Stdio } {
     r.last_spinner_line = ""
 }
 
-priv fn flush_markdown_out(mut r: Renderer) needs { std.sys.Stdio } {
+priv fn emit_styled_stdout(mut r: Renderer, styled: str, now_ms: u64) needs { std.sys.Stdio } {
+    if styled.is_empty() { return }
+    end_thinking_block(mut r, now_ms, true)
+    clear_spinner(mut r)
+    if r.wrote_tool_block && !r.wrote_text_since_tools && r.caps.is_tty {
+        write_err(mut r, "\n")
+    }
+    write_out(mut r, styled)
+    r.mid_line = !styled.ends_with("\n")
+    r.wrote_text_since_tools = true
+    r.phase = .Idle
+}
+
+priv fn flush_markdown_out(mut r: Renderer, now_ms: u64) needs { std.sys.Stdio } {
     let tail = r.md.flush()
     if !tail.is_empty() {
-        write_out(mut r, tail)
+        emit_styled_stdout(mut r, tail, now_ms)
     }
 }
 
@@ -676,7 +689,7 @@ pub fn Renderer.notice(mut r: Renderer, text: str, level: prefaix.core.NoticeLev
         r.in_thinking_stream = false
     }
     if r.mid_line {
-        flush_markdown_out(mut r)
+        flush_markdown_out(mut r, r.started_at_ms)
         write_out(mut r, "\n")
         r.mid_line = false
     }
@@ -880,7 +893,7 @@ pub fn Renderer.cleanup(mut r: Renderer, now_ms: u64) needs { std.sys.Stdio } {
         r.thinking_mid_line = false
         r.in_thinking_stream = false
     }
-    flush_markdown_out(mut r)
+    flush_markdown_out(mut r, now_ms)
     if r.mid_line {
         write_out(mut r, "\n")
         r.mid_line = false
@@ -905,21 +918,13 @@ pub fn Renderer.handle(mut r: Renderer, event: prefaix.core.AgentEvent, now_ms: 
         .TextDelta { text, .. } => {
             let safe = sanitize_terminal_text(text)
             if !safe.is_empty() {
-                end_thinking_block(mut r, now_ms, true)
-                clear_spinner(mut r)
-                if r.wrote_tool_block && !r.wrote_text_since_tools && r.caps.is_tty {
-                    write_err(mut r, "\n")
-                }
-                let styled = r.md.push(safe)
-                write_out(mut r, styled)
                 r.last_text = "${r.last_text}$safe"
-                r.mid_line = !safe.ends_with("\n")
-                r.wrote_text_since_tools = true
-                r.phase = .Idle
+                let styled = r.md.push(safe)
+                emit_styled_stdout(mut r, styled, now_ms)
             }
         }
         .TextEnd { .. } => {
-            flush_markdown_out(mut r)
+            flush_markdown_out(mut r, now_ms)
             if r.mid_line {
                 write_out(mut r, "\n")
                 r.mid_line = false
@@ -957,7 +962,7 @@ pub fn Renderer.handle(mut r: Renderer, event: prefaix.core.AgentEvent, now_ms: 
         }
         .ToolStart { id, name, summary } => {
             end_thinking_block(mut r, now_ms, false)
-            flush_markdown_out(mut r)
+            flush_markdown_out(mut r, now_ms)
             if r.mid_line {
                 write_out(mut r, "\n")
                 r.mid_line = false
@@ -1071,7 +1076,7 @@ pub fn Renderer.handle(mut r: Renderer, event: prefaix.core.AgentEvent, now_ms: 
                 r.phase = .Idle
                 clear_spinner(mut r)
                 end_thinking_block(mut r, now_ms, false)
-                flush_markdown_out(mut r)
+                flush_markdown_out(mut r, now_ms)
                 if r.mid_line {
                     write_out(mut r, "\n")
                     r.mid_line = false
