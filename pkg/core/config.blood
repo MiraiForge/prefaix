@@ -231,6 +231,32 @@ pub struct CommandsConfig {
     pub commit: CommitCommandConfig = CommitCommandConfig {}
 }
 
+@derive(Copy, Eq, Show)
+pub enum UpdateChannel {
+    Stable
+    Canary
+}
+
+pub fn UpdateChannel.as_str(c: UpdateChannel) -> str {
+    match c {
+        .Stable => "stable"
+        .Canary => "canary"
+    }
+}
+
+pub fn update_channel_from_str(s: str) -> Option<UpdateChannel> {
+    match std.text.ascii_lower_str(s.trim()) {
+        "stable" => .Some(.Stable)
+        "canary" => .Some(.Canary)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct UpdateConfig {
+    pub channel: Option<UpdateChannel> = .None
+}
+
 @derive(Eq, Show)
 pub struct PrefaixConfig {
     pub agent: AgentConfig
@@ -242,6 +268,7 @@ pub struct PrefaixConfig {
     pub grammar: GrammarConfig
     pub personas: Map<str, PersonaEntry>
     pub commands: CommandsConfig
+    pub update: UpdateConfig = UpdateConfig {}
 }
 
 pub fn default_config() -> PrefaixConfig {
@@ -274,6 +301,7 @@ pub fn default_config() -> PrefaixConfig {
         grammar: GrammarConfig {},
         personas,
         commands: CommandsConfig {},
+        update: UpdateConfig {},
     }
 }
 
@@ -533,6 +561,7 @@ priv fn apply_toml_table(
             "grammar" => apply_grammar_toml(entry.value, mut cfg.grammar, mut diags, mut from_file)
             "personas" => apply_personas_toml(entry.value, mut cfg.personas, mut diags, mut from_file)
             "commands" => apply_commands_toml(entry.value, mut cfg.commands, mut diags, mut from_file)
+            "update" => apply_update_toml(entry.value, mut cfg.update, mut diags, mut from_file)
             other => add_file_diag(mut diags, other, "unknown key")
         }
     }
@@ -959,6 +988,37 @@ priv fn apply_commands_toml(val: toml.Value, mut cmds: CommandsConfig, mut diags
     }
 }
 
+priv fn apply_update_toml(
+    val: toml.Value,
+    mut upd: UpdateConfig,
+    mut diags: Vec<ConfigDiagnostic>,
+    mut from_file: Vec<str>,
+) {
+    let .Table { entries } = val else {
+        add_file_diag(mut diags, "update", "expected a table")
+        return
+    }
+    for e in entries {
+        match e.key {
+            "channel" => match e.value {
+                .Str { v } => {
+                    if v.trim().is_empty() {
+                        upd.channel = .None
+                        from_file.push("update.channel")
+                    } else if update_channel_from_str(v) is .Some(ch) {
+                        upd.channel = .Some(ch)
+                        from_file.push("update.channel")
+                    } else {
+                        add_file_diag(mut diags, "update.channel", "must be one of (stable, canary), got \"$v\"")
+                    }
+                }
+                _ => add_file_diag(mut diags, "update.channel", "expected a string")
+            }
+            other => add_file_diag(mut diags, "update.$other", "unknown key")
+        }
+    }
+}
+
 priv fn env_opt(env: Map<str, str>, primary: str, alias: Option<str>) -> Option<(str, str)> {
     if env.get_view(primary) is .Some(v) {
         return .Some((primary.clone(), v.to_owned()))
@@ -1174,6 +1234,17 @@ priv fn apply_env_overrides(
     if env_opt(env, "PREFAIX_COMMANDS_COMMIT_STYLE", .None) is .Some((name, raw)) {
         if raw.is_empty() { add_env_diag(mut diags, "commands.commit.style", name, "must not be empty") }
         else { cfg.commands.commit.style = raw; applied.push(AppliedOverride { env: name, path: "commands.commit.style" }) }
+    }
+    if env_opt(env, "PREFAIX_UPDATE_CHANNEL", .None) is .Some((name, raw)) {
+        if raw.trim().is_empty() {
+            cfg.update.channel = .None
+            applied.push(AppliedOverride { env: name, path: "update.channel" })
+        } else if update_channel_from_str(raw) is .Some(ch) {
+            cfg.update.channel = .Some(ch)
+            applied.push(AppliedOverride { env: name, path: "update.channel" })
+        } else {
+            add_env_diag(mut diags, "update.channel", name, "must be one of (stable, canary), got \"$raw\"")
+        }
     }
 }
 

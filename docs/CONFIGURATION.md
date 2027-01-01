@@ -42,6 +42,7 @@ lists use JSON arrays, and paths expand a leading `~`. Unknown keys are errors.
 | `commands.suggest.model` | optionalString | `null` | `PREFAIX_COMMANDS_SUGGEST_MODEL` |
 | `commands.commit.max_diff_bytes` | integer (minimum 0) | `100000` | `PREFAIX_COMMANDS_COMMIT_MAX_DIFF_BYTES` |
 | `commands.commit.style` | string | `"Short imperative subject; explain non-obvious rationale in the body."` | `PREFAIX_COMMANDS_COMMIT_STYLE` |
+| `update.channel` | optional (`stable` / `canary`) | `null` (inferred from binary) | `PREFAIX_UPDATE_CHANNEL` |
 
 `personas.<name>` is an extensible table. The default `ask` and `plan` personas
 allow `read`, `grep`, `find`, and `ls`; ask answers without editing, and plan

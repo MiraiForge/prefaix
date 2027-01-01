@@ -78,6 +78,23 @@ $env:PREFAIX_CHANNEL = 'canary'; irm https://raw.githubusercontent.com/MiraiForg
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/MiraiForge/prefaix/main/scripts/install.ps1))) -Distro Ubuntu -Setup
 ```
 
+### Updating
+
+Update an existing installation in place (SHA-256 verified, atomic binary swap):
+
+```sh
+prefaix update                  # update on your current channel (stable or canary)
+prefaix update --check          # check for an update without installing
+prefaix update --canary         # switch to (or update on) the canary channel
+prefaix update --channel stable # switch back to the stable/beta channel
+```
+
+Prefaix automatically infers your subscribed channel from the installed binary's
+version (`-canary.` vs stable/beta), or you can pin it in
+`~/.config/prefaix/config.toml` under `[update] channel = "canary"` (or
+`PREFAIX_UPDATE_CHANNEL`). After updating, open a new shell (or run `exec $SHELL`)
+to reload the shell integration.
+
 ### Build from source
 
 Requires [Blood `0.0.26`](https://github.com/anomalyco/blood) and `clang`:

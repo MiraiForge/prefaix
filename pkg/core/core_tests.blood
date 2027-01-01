@@ -158,6 +158,32 @@ test "PREFAIX_ENV_DENY and PREFAIX_CONTEXT_EXTRA_REDACT_PATTERNS env overrides a
     let bad_toml = resolve_config("[context]\nextra_redact_patterns = [\"tok-[0-9]+(?=;)\"]\n", Map.new(), "/home/alice")
     assert bad_toml.diagnostics.len() == 1
     assert bad_toml.diagnostics[0].path == "context.extra_redact_patterns"
+}
+
+test "update.channel config and PREFAIX_UPDATE_CHANNEL env override validate cleanly" {
+    let def = resolve_config("", Map.new(), "/home/alice")
+    assert def.diagnostics.is_empty()
+    assert def.config.update.channel is .None
+
+    let c_toml = resolve_config("[update]\nchannel = \"canary\"\n", Map.new(), "/home/alice")
+    assert c_toml.diagnostics.is_empty()
+    assert c_toml.config.update.channel == .Some(.Canary)
+
+    let env: Map<str, str> = Map.new()
+    env.insert("PREFAIX_UPDATE_CHANNEL", "stable")
+    let c_env = resolve_config("[update]\nchannel = \"canary\"\n", env, "/home/alice")
+    assert c_env.diagnostics.is_empty()
+    assert c_env.config.update.channel == .Some(.Stable)
+
+    let bad_toml = resolve_config("[update]\nchannel = \"nightly\"\n", Map.new(), "/home/alice")
+    assert bad_toml.diagnostics.len() == 1
+    assert bad_toml.diagnostics[0].path == "update.channel"
+
+    let bad_env: Map<str, str> = Map.new()
+    bad_env.insert("PREFAIX_UPDATE_CHANNEL", "nightly")
+    let bad_env_res = resolve_config("", bad_env, "/home/alice")
+    assert bad_env_res.diagnostics.len() == 1
+    assert bad_env_res.diagnostics[0].path == "update.channel"
 
     // Blank env overrides clear TOML-configured lists cleanly.
     let clear_env: Map<str, str> = Map.new()
