@@ -42,34 +42,50 @@ throughput, valid measurements, and the original memory budget on every other
 Node major remain enforced. This exception does not approve publishing or
 satisfy the other release gates.
 
-## Publishing mechanism
+## Publishing mechanism (GitHub Releases — two channels)
 
-The prepared `release.yml` workflow is tag-triggered. It first runs the full CI
-workflow, including the 50-rerun stability gate. The publish job uses the `npm`
-GitHub environment and refuses to proceed unless all of these are true:
+Prefaix ships standalone native Blood `0.0.26` archives (`linux-x86_64`,
+`linux-arm64`, `macos-arm64`) plus `SHA256SUMS.txt` via GitHub Releases, built
+by the reusable workflow `.github/workflows/build-release-assets.yml` after
+`.github/workflows/ci.yml` (`M3 required checks` + real `pi 1.0.4` no-model
+smoke) passes.
 
-- The manifest has `private: false` and a stable version other than `0.0.0`.
-- A push event names exactly `v<package version>`.
-- The `APPROVED_RELEASE_VERSION` environment/repository variable equals that
-  exact version.
+### 1. Stable and beta versioned releases (`.github/workflows/release.yml`)
 
-Those settings remain absent/private during implementation. Configure an
-approval reviewer on the `npm` environment before authorizing a release.
+- Triggered intentionally via **Actions → Release → Run workflow**
+  (`workflow_dispatch`, from `main` with `version` such as `0.1.0-beta.1` or
+  `0.1.0`) or by pushing a `v*` semver tag.
+- Enforces three release safety gates before building or publishing:
+  - Explicit admin approval: the repository variable `APPROVED_RELEASE_VERSION`
+    must match the exact release version (verified in both `plan` and
+    `publish-release`; delete/clear the variable after publishing).
+  - Branch integrity: the target commit must be reachable from `main`
+    (`identical` or `ahead` when comparing `target_sha...main`).
+  - SemVer immutability: refuses to overwrite an existing tag or GitHub Release.
+- Stamps `VERSION` in `app/prefaix/main.blood` during the CI build so
+  `prefaix --version` reports the exact release version, creates the release as
+  a draft with all archives + `SHA256SUMS.txt` attached, and publishes
+  atomically (`--draft=false`, `--prerelease` for hyphenated versions like
+  `v0.1.0-beta.1`, `--latest` for stable `vX.Y.Z`) so an interrupted upload
+  never leaves an orphan tag or partial public release.
+- Used by default by `scripts/install.sh` and `scripts/install.ps1` (which
+  prefer `/releases/latest` and fall back to the newest versioned `v*` release,
+  skipping `canary`).
 
-npm trusted publishing must be configured for GitHub organization `MiraiForge`,
-repository `prefaix`, workflow **`release.yml`**, and environment **`npm`**.
-Enable the direct `npm publish` action in that trusted publisher. The workflow
-uses Node 24, npm 11.5.1, `id-token: write`, and `npm publish --provenance` on a
-GitHub-hosted runner. See npm's [trusted-publisher documentation](https://docs.npmjs.com/trusted-publishers/).
-Trusted-publisher configuration and initial package availability must be checked
-in the npm account at release time; neither is asserted complete by this code.
+### 2. Canary nightlies (`.github/workflows/canary.yml`)
 
-After explicit approval, set the package version to `0.1.0`, flip `private`,
-set `APPROVED_RELEASE_VERSION=0.1.0`, commit the reviewed release state, and push
-its `v0.1.0` tag. These are release actions and require the same approval.
+- Runs nightly at `05:00 UTC` (and via `workflow_dispatch`, with an optional
+  `force` flag) from `main`.
+- Automatically skips only when `main` has no new commits since the previous
+  `canary` tag **and** all 4 expected release assets are present on the
+  `canary` release.
+- Runs full CI, stamps `VERSION` as `<base>-canary.YYYYMMDD+<short-sha>`,
+  updates the rolling `canary` GitHub prerelease in place (uploading tarballs
+  before `SHA256SUMS.txt`), and advances the `canary` tag only after every
+  upload and metadata update succeeds.
+- Opt-in via `scripts/install.sh --canary` (`--channel canary`) or
+  `scripts/install.ps1 -Canary` (`PREFAIX_CHANNEL=canary`).
 
-The workflow publishes, installs the exact registry version into a clean
-prefix, checks the CLI and all init outputs, and creates a GitHub release from
-`docs/releases/0.1.0.md`. Inspect the npm provenance and complete the README
-walkthrough on a clean machine. Confirm that the prefaix.dev landing page links
-to the README. Record URLs and results before closing M3.
+*(Historical note: prior to the Blood native port in PR #24, Prefaix targeted
+npm publishing with OIDC trusted publishing. Release binaries now ship directly
+via GitHub Releases with zero runtime dependencies.)*

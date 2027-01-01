@@ -1,0 +1,153 @@
+name: Build Release Assets
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0-beta.1, v0.1.0, or canary)"
+        required: true
+        type: string
+      version_string:
+        description: "Version string stamped into prefaix --version"
+        required: true
+        type: string
+      ref:
+        description: "Optional git ref or commit SHA to build"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build release archive (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-latest
+            target: macos-arm64
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Validate release inputs
+        env:
+          TAG: ${{ inputs.tag }}
+          VERSION_STRING: ${{ inputs.version_string }}
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^(canary|v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.+-]+)?)$'; then
+            echo "Invalid release tag: ${TAG}" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$VERSION_STRING" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.+-]+)?$'; then
+            echo "Invalid version string: ${VERSION_STRING}" >&2
+            exit 1
+          fi
+
+      - name: Install C linker and pinned Blood 0.0.26 (SHA-256 verified)
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ] && ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+
+          BLOOD_VERSION="0.0.26"
+          BLOOD_DIR="${HOME}/.local/blood"
+          os="$(uname -s)"
+          arch="$(uname -m)"
+          case "${os}:${arch}" in
+            Linux:x86_64)
+              asset="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+              sha="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+              ;;
+            Linux:aarch64 | Linux:arm64)
+              asset="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
+              sha="5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"
+              ;;
+            Darwin:arm64)
+              asset="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+              sha="d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+              ;;
+            *)
+              echo "Unsupported runner platform: ${os}/${arch}" >&2
+              exit 1
+              ;;
+          esac
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${asset}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --proto '=https' --tlsv1.2 -o "${tmp}/${asset}" "$url"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "${tmp}/${asset}" | awk '{print $1}')"
+          else
+            actual="$(shasum -a 256 "${tmp}/${asset}" | awk '{print $1}')"
+          fi
+          test "$actual" = "$sha"
+          mkdir -p "$BLOOD_DIR"
+          tar -xzf "${tmp}/${asset}" -C "$BLOOD_DIR"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          "${BLOOD_DIR}/blood" --version
+
+      - name: Stamp version and build release archive
+        env:
+          TAG: ${{ inputs.tag }}
+          VERSION_STRING: ${{ inputs.version_string }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          version = os.environ["VERSION_STRING"]
+          path = Path("app/prefaix/main.blood")
+          src = path.read_text(encoding="utf-8")
+          updated, count = re.subn(
+              r'^pub const VERSION: str = "[^"]*"$',
+              f'pub const VERSION: str = "{version}"',
+              src,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if count != 1:
+              raise SystemExit(f"Expected 1 VERSION constant in {path}, found {count}")
+          path.write_text(updated, encoding="utf-8")
+          PY
+
+          mkdir -p build dist
+          blood pkg fetch
+          blood build --release prefaix.main -o build/prefaix
+          actual_ver="$(./build/prefaix --version)"
+          test "$actual_ver" = "$VERSION_STRING"
+
+          archive="prefaix-${TAG}-${TARGET}.tar.gz"
+          staging="dist/prefaix-${TAG}-${TARGET}"
+          mkdir -p "$staging"
+          cp -f build/prefaix "$staging/prefaix"
+          cp -f LICENSE README.md "$staging/"
+          chmod 0755 "$staging/prefaix"
+          tar -C "$staging" -czf "dist/${archive}" prefaix LICENSE README.md
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+          else
+            (cd dist && shasum -a 256 "${archive}" > "${archive}.sha256")
+          fi
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: prefaix-${{ matrix.target }}
+          retention-days: 1
+          path: |
+            dist/prefaix-*.tar.gz
+            dist/prefaix-*.tar.gz.sha256

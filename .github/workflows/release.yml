@@ -1,111 +1,229 @@
 name: Release
 
 on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0-beta.1 or 0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as GitHub prerelease (auto marks versions with a hyphen)"
+        required: false
+        type: choice
+        default: auto
+        options:
+          - auto
+          - "true"
+          - "false"
   push:
     tags: ["v*"]
 
 permissions:
   contents: read
 
+concurrency:
+  group: versioned-release
+  cancel-in-progress: false
+
 jobs:
+  plan:
+    name: Validate versioned release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      version: ${{ steps.validate.outputs.version }}
+      is_prerelease: ${{ steps.validate.outputs.is_prerelease }}
+      target_sha: ${{ steps.validate.outputs.target_sha }}
+      prev_version_tag: ${{ steps.validate.outputs.prev_version_tag }}
+    steps:
+      - name: Validate approval, main reachability, and semver immutability
+        id: validate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease || 'auto' }}
+          APPROVED_RELEASE_VERSION: ${{ vars.APPROVED_RELEASE_VERSION }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "Manual releases must be dispatched from main (got ${GITHUB_REF})." >&2
+              exit 1
+            fi
+            raw="${INPUT_VERSION#v}"
+            check_tag_absent="true"
+          else
+            raw="${GITHUB_REF_NAME#v}"
+            check_tag_absent="false"
+          fi
+
+          # Standard SemVer 2.0 (allows hyphens inside prerelease identifiers such as 0.1.0-rc-1).
+          if ! printf '%s' "$raw" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
+            echo "Invalid semver release version: '${raw}'" >&2
+            exit 1
+          fi
+
+          tag="v${raw}"
+
+          # Require explicit admin approval for the exact release version.
+          approved="${APPROVED_RELEASE_VERSION#v}"
+          if [ -z "$approved" ] || [ "$raw" != "$approved" ]; then
+            echo "Release ${tag} is not explicitly approved via repository variable APPROVED_RELEASE_VERSION." >&2
+            exit 1
+          fi
+
+          # Ensure only reviewed commits reachable from main can ever be released.
+          cmp_status="$(gh api "repos/${GH_REPO}/compare/${TARGET_SHA}...main" --jq '.status' 2>/dev/null || true)"
+          if [ "$cmp_status" != "identical" ] && [ "$cmp_status" != "ahead" ]; then
+            echo "Commit ${TARGET_SHA} is not reachable from main (compare status: ${cmp_status:-unknown})." >&2
+            exit 1
+          fi
+
+          if [ "$check_tag_absent" = "true" ] && gh api "repos/${GH_REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+            echo "Tag ${tag} already exists. Choose a new version or push the tag directly." >&2
+            exit 1
+          fi
+
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "GitHub Release ${tag} already exists." >&2
+            exit 1
+          fi
+
+          case "$INPUT_PRERELEASE" in
+            true) is_prerelease="true" ;;
+            false) is_prerelease="false" ;;
+            auto|"")
+              case "$raw" in
+                *-*) is_prerelease="true" ;;
+                *) is_prerelease="false" ;;
+              esac
+              ;;
+            *)
+              echo "Invalid prerelease option: ${INPUT_PRERELEASE}" >&2
+              exit 1
+              ;;
+          esac
+
+          prev_version_tag="$(gh api "repos/${GH_REPO}/releases?per_page=30" 2>/dev/null | jq -r --arg cur "$tag" '[.[] | select(.draft == false and .tag_name != $cur and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+")))][0].tag_name // empty' || true)"
+
+          {
+            echo "tag=${tag}"
+            echo "version=${raw}"
+            echo "is_prerelease=${is_prerelease}"
+            echo "target_sha=${TARGET_SHA}"
+            echo "prev_version_tag=${prev_version_tag}"
+          } >> "$GITHUB_OUTPUT"
+
   verify:
+    needs: plan
     uses: ./.github/workflows/ci.yml
 
   build:
-    needs: verify
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: linux-x86_64
-          - os: ubuntu-24.04-arm
-            target: linux-arm64
-          - os: macos-latest
-            target: macos-arm64
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Verify explicit approval for this version
-        env:
-          APPROVED_RELEASE_VERSION: ${{ vars.APPROVED_RELEASE_VERSION }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          expected="v${APPROVED_RELEASE_VERSION}"
-          if [ -z "$APPROVED_RELEASE_VERSION" ] || [ "$TAG" != "$expected" ]; then
-            echo "Release tag ${TAG} is not explicitly approved via APPROVED_RELEASE_VERSION." >&2
-            exit 1
-          fi
-      - name: Install Blood 0.0.26 and build release archive
-        env:
-          TAG: ${{ github.ref_name }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          bash .agents/install.sh
-          export PATH="${HOME}/.local/blood:${PATH}"
-          mkdir -p build dist
-          blood build --release prefaix.main -o build/prefaix
-          ./build/prefaix --version
-          archive="prefaix-${TAG}-${TARGET}.tar.gz"
-          staging="dist/prefaix-${TAG}-${TARGET}"
-          mkdir -p "$staging"
-          cp -f build/prefaix "$staging/prefaix"
-          cp -f LICENSE README.md "$staging/"
-          chmod 0755 "$staging/prefaix"
-          tar -C "$staging" -czf "dist/${archive}" prefaix LICENSE README.md
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd dist && sha256sum "${archive}" > "${archive}.sha256")
-          else
-            (cd dist && shasum -a 256 "${archive}" > "${archive}.sha256")
-          fi
-      - name: Upload release archive
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: prefaix-${{ matrix.target }}
-          path: |
-            dist/prefaix-*.tar.gz
-            dist/prefaix-*.tar.gz.sha256
+    needs: [plan, verify]
+    uses: ./.github/workflows/build-release-assets.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      version_string: ${{ needs.plan.outputs.version }}
+      ref: ${{ needs.plan.outputs.target_sha }}
 
   publish-release:
-    needs: build
+    name: Publish GitHub Release
+    needs: [plan, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Verify explicit approval for this version
+      - name: Re-verify explicit release approval
         env:
           APPROVED_RELEASE_VERSION: ${{ vars.APPROVED_RELEASE_VERSION }}
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
-          expected="v${APPROVED_RELEASE_VERSION}"
-          if [ -z "$APPROVED_RELEASE_VERSION" ] || [ "$TAG" != "$expected" ]; then
-            echo "Release tag ${TAG} is not explicitly approved via APPROVED_RELEASE_VERSION." >&2
+          approved="${APPROVED_RELEASE_VERSION#v}"
+          if [ -z "$approved" ] || [ "$VERSION" != "$approved" ]; then
+            echo "Release ${TAG} is not explicitly approved via repository variable APPROVED_RELEASE_VERSION." >&2
             exit 1
           fi
+
       - name: Download release archives
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           path: release-assets
           merge-multiple: true
-      - name: Assemble SHA256SUMS.txt and publish GitHub Release
+
+      - name: Assemble SHA256SUMS.txt and atomically publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+          IS_PRERELEASE: ${{ needs.plan.outputs.is_prerelease }}
+          PREV_VERSION_TAG: ${{ needs.plan.outputs.prev_version_tag }}
         run: |
           cd release-assets
           cat prefaix-*.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-          prerelease_flag=""
-          case "$TAG" in
-            *-*) prerelease_flag="--prerelease" ;;
-          esac
-          gh release create "$TAG" \
-            --repo "$GH_REPO" \
-            prefaix-*.tar.gz SHA256SUMS.txt \
-            --title "prefaix ${TAG}" \
-            --generate-notes \
-            $prerelease_flag
+
+          # Create a draft release via REST API to get its exact database ID so
+          # failure cleanup can only ever delete this run's draft, never an
+          # existing published release.
+          notes_payload="$(jq -cn \
+            --arg tag "$TAG" \
+            --arg target "$TARGET_SHA" \
+            --arg prev "$PREV_VERSION_TAG" \
+            'if $prev != "" then {tag_name: $tag, target_commitish: $target, previous_tag_name: $prev} else {tag_name: $tag, target_commitish: $target} end')"
+          notes_body="$(printf '%s' "$notes_payload" | gh api -X POST "repos/${GH_REPO}/releases/generate-notes" --input - --jq '.body')"
+
+          draft_prerelease=false
+          make_latest="true"
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            draft_prerelease=true
+            make_latest="false"
+          fi
+
+          draft_id="$(jq -cn \
+            --arg tag "$TAG" \
+            --arg target "$TARGET_SHA" \
+            --arg name "prefaix ${TAG}" \
+            --arg body "$notes_body" \
+            --argjson pre "$draft_prerelease" \
+            '{tag_name: $tag, target_commitish: $target, name: $name, body: $body, draft: true, prerelease: $pre}' \
+            | gh api -X POST "repos/${GH_REPO}/releases" --input - --jq '.id')"
+
+          cleanup_draft() {
+            if [ -n "${draft_id:-}" ]; then
+              gh api -X DELETE "repos/${GH_REPO}/releases/${draft_id}" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_draft EXIT
+
+          upload_url="https://uploads.github.com/repos/${GH_REPO}/releases/${draft_id}/assets"
+          for asset in prefaix-*.tar.gz SHA256SUMS.txt; do
+            name="$(basename "$asset")"
+            ctype="application/gzip"
+            if [ "$name" = "SHA256SUMS.txt" ]; then
+              ctype="text/plain"
+            fi
+            curl -fsSL \
+              -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: ${ctype}" \
+              --data-binary "@${asset}" \
+              "${upload_url}?name=${name}" >/dev/null
+          done
+
+          # Publish the draft atomically once all assets are uploaded.
+          jq -cn \
+            --argjson pre "$draft_prerelease" \
+            --arg latest "$make_latest" \
+            '{draft: false, prerelease: $pre, make_latest: $latest}' \
+            | gh api -X PATCH "repos/${GH_REPO}/releases/${draft_id}" --input - >/dev/null
+          draft_id=""
+          trap - EXIT

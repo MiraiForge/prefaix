@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#0a1115" />
-    <meta name="description" content="Talk to the pi coding agent at your normal zsh, fish, or bash prompt. See Prefaix in action, build it from source, and set up your shell." />
+    <meta name="description" content="Talk to the pi coding agent at your normal zsh, fish, or bash prompt. See Prefaix in action, install a pre-built binary or build from source, and set up your shell." />
     <title>Prefaix — A coding agent in your shell</title>
     <link rel="stylesheet" href="style.css" />
     <script src="page.js" defer></script>
@@ -77,8 +77,8 @@
       <section class="guide" id="setup">
         <div>
           <h2>Get started</h2>
-          <p>Prefaix is in development. Build it from source on Linux or macOS.</p>
-          <p>You’ll need Git, <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26">Blood 0.0.26</a>, and Clang.</p>
+          <p>Install a pre-built native binary on Linux, macOS, or Windows (WSL), or build from source.</p>
+          <p>Pre-built binaries have zero runtime dependencies. Building from source needs Git, <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26">Blood 0.0.26</a>, and Clang.</p>
         </div>
         <ol>
           <li>
@@ -86,14 +86,25 @@
             <p><a href="https://github.com/earendil-works/pi#getting-started">Install pi</a> (0.87.1 or newer), sign in to your provider, and choose a model. Prefaix uses your existing pi settings. Your provider may charge for model use.</p>
           </li>
           <li>
-            <h3>Build and install Prefaix</h3>
-            <p>Install the binary in <code>~/.local/bin</code>. If your shell can’t find <code>prefaix</code>, add that directory to your <code>PATH</code> before continuing.</p>
-            <pre class="build"><code>git clone https://github.com/MiraiForge/prefaix.git
+            <h3>Install Prefaix</h3>
+            <p>Installs a SHA-256-verified release binary into <code>~/.local/bin</code> (or builds from source if your platform has no pre-built archive). Add <code>~/.local/bin</code> to your <code>PATH</code> if needed.</p>
+            <fieldset class="install-method">
+              <legend>Choose an install method</legend>
+              <input type="radio" name="install" id="install-unix" checked /><label for="install-unix">macOS / Linux</label>
+              <input type="radio" name="install" id="install-wsl" /><label for="install-wsl">Windows (WSL)</label>
+              <input type="radio" name="install" id="install-source" /><label for="install-source">From source</label>
+              <pre class="install-unix"><code>curl -fsSL https://raw.githubusercontent.com/MiraiForge/prefaix/main/scripts/install.sh | sh</code></pre>
+              <p class="install-unix">Installs the latest stable or beta release. Add <code>-s -- --canary</code> for nightly builds from <code>main</code>, or <code>-s -- --version v0.1.0-beta.1</code> for a pinned tag.</p>
+              <pre class="install-wsl"><code>irm https://raw.githubusercontent.com/MiraiForge/prefaix/main/scripts/install.ps1 | iex</code></pre>
+              <p class="install-wsl">Detects your WSL distribution and installs the verified Linux binary inside WSL. For nightlies, set <code>$env:PREFAIX_CHANNEL = 'canary'</code> first.</p>
+              <pre class="install-source build"><code>git clone https://github.com/MiraiForge/prefaix.git
 cd prefaix
 blood pkg fetch
 mkdir -p build ~/.local/bin
 blood build --release prefaix.main -o build/prefaix
 install -m 0755 build/prefaix ~/.local/bin/prefaix</code></pre>
+              <p class="install-source">Requires Git, <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26">Blood 0.0.26</a>, and Clang.</p>
+            </fieldset>
           </li>
           <li>
             <h3>Connect your shell</h3>

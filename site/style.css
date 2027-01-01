@@ -191,7 +191,8 @@ legend, input[type=radio] { position: absolute; clip-path: inset(50%); width: 1p
 label { display: inline-block; padding: .55em .75em; border-radius: 6px; font: .9rem var(--mono); color: var(--muted); }
 input:checked + label { color: var(--mint); background: #20332f; }
 input:focus-visible + label { outline: 2px solid var(--mint); outline-offset: 2px; }
-#zsh:not(:checked) ~ .zsh, #fish:not(:checked) ~ .fish, #bash:not(:checked) ~ .bash { display: none; }
+#zsh:not(:checked) ~ .zsh, #fish:not(:checked) ~ .fish, #bash:not(:checked) ~ .bash,
+#install-unix:not(:checked) ~ .install-unix, #install-wsl:not(:checked) ~ .install-wsl, #install-source:not(:checked) ~ .install-source { display: none; }
 dl > div { display: grid; grid-template-columns: 10rem 1fr; gap: 1rem; }
 dl > div, details { padding-block: 1.05rem; border-bottom: 1px solid var(--line); }
 dl > div:first-child, details:first-child { padding-top: .35rem; }

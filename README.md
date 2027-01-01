@@ -6,9 +6,11 @@ answer below your prompt, and returns your terminal when the turn ends.
 
 Prefaix compiles to a single standalone native binary written in **Blood `0.0.26`**
 (zero runtime dependencies, pure Blood runtime packages with zero C FFI).
-Prebuilt release archives will be published to GitHub Releases once tagged;
-see the [release gate](docs/RELEASE.md), [design](docs/DESIGN.md), and
-[roadmap](docs/ROADMAP.md).
+Prebuilt release archives (`linux-x86_64`, `linux-arm64`, `macos-arm64`) are
+published to [GitHub Releases](https://github.com/MiraiForge/prefaix/releases)
+across two channels — versioned stable/beta releases and rolling nightly
+`canary` builds; see the [release guide](docs/RELEASE.md), [design](docs/DESIGN.md),
+and [roadmap](docs/ROADMAP.md).
 
 ## Native Blood build & validation snapshot
 
@@ -31,14 +33,49 @@ RPC probes (**no paid model requests**). Full methods and evidence limits are in
 Full interception requires **zsh 5.8+**, **fish 3.6+**, or **bash 4.4+**.
 macOS `/bin/bash` 3.2 provides the `pfx` fallback.
 
-### Prebuilt release binary (once a version tag is published)
+### Quick install
 
-Supports `linux-x86_64`, `linux-arm64`, and `macos-arm64` with SHA-256 verification:
+**macOS & Linux:**
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/MiraiForge/prefaix/main/scripts/install.sh | sh
+```
+
+**Windows (PowerShell — installs into WSL):**
+
+```powershell
+irm https://raw.githubusercontent.com/MiraiForge/prefaix/main/scripts/install.ps1 | iex
+```
+
+The installer downloads the latest SHA-256-verified stable/beta release binary
+(`linux-x86_64`, `linux-arm64`, or `macos-arm64`) into `~/.local/bin`, skipping
+rolling `canary` nightlies unless explicitly requested. On platforms without a
+prebuilt archive (or if no versioned release exists yet), it falls back to
+building from source (bootstrapping a temporary SHA-256-verified Blood `0.0.26`
+toolchain if needed; requires `clang` and `git`). On Windows, Prefaix runs
+inside WSL (zsh, fish, or bash); `install.ps1` detects your WSL distribution
+and delegates installation there.
+
+Optional flags and environment overrides:
+
+```sh
+# Install rolling canary nightly builds from main:
+curl -fsSL https://raw.githubusercontent.com/MiraiForge/prefaix/main/scripts/install.sh | sh -s -- --canary
+
+# Install a specific release tag, custom directory, or run shell setup automatically:
+curl -fsSL https://raw.githubusercontent.com/MiraiForge/prefaix/main/scripts/install.sh | sh -s -- --version v0.1.0-beta.1
+curl -fsSL https://raw.githubusercontent.com/MiraiForge/prefaix/main/scripts/install.sh | sh -s -- --dir /usr/local/bin --setup
+
+# Or run locally from a checkout:
+./scripts/install.sh --canary
 ./scripts/install.sh v0.1.0-beta.1
-# or specify an install directory:
-PREFAIX_INSTALL_DIR=/usr/local/bin ./scripts/install.sh v0.1.0-beta.1
+PREFAIX_INSTALL_DIR=/usr/local/bin ./scripts/install.sh --from-source
+```
+
+```powershell
+# Windows PowerShell options (canary nightly, specific WSL distro, or run setup):
+$env:PREFAIX_CHANNEL = 'canary'; irm https://raw.githubusercontent.com/MiraiForge/prefaix/main/scripts/install.ps1 | iex
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/MiraiForge/prefaix/main/scripts/install.ps1))) -Distro Ubuntu -Setup
 ```
 
 ### Build from source
