@@ -346,7 +346,7 @@ detect_platform() {
 
 normalize_version() {
   case "$1" in
-    canary) printf 'canary\n' ;;
+    canary|canary-*) printf '%s\n' "$1" ;;
     v*) printf '%s\n' "$1" ;;
     *) printf 'v%s\n' "$1" ;;
   esac
@@ -412,12 +412,60 @@ resolve_stable_tag() {
   fi
 
   # Fall back to the GitHub Releases API to discover beta/prerelease versioned
-  # tags (e.g. v0.1.0-beta.1) while skipping rolling `canary` builds.
+  # tags (e.g. v0.1.0-beta.1) while skipping canary builds.
   if [ -z "$_tag" ]; then
-    _api_json="$(fetch_api "https://api.github.com/repos/${REPO}/releases?per_page=30" 2>/dev/null || true)"
+    _api_json="$(fetch_api "https://api.github.com/repos/${REPO}/releases?per_page=50" 2>/dev/null || true)"
     if [ -n "$_api_json" ]; then
       _tag="$(printf '%s\n' "$_api_json" | pick_stable_release_tag | head -n 1)"
     fi
+  fi
+
+  case "$_tag" in
+    ""|*/*|*..*|*" "*) return 1 ;;
+  esac
+
+  printf '%s\n' "$_tag"
+}
+
+# Picks the newest non-draft canary release tag (immutable `canary-YYYYMMDD-<sha>`
+# or legacy `canary`) from a GitHub /releases JSON array.
+pick_canary_release_tag() {
+  awk '
+    {
+      line = $0
+      while (match(line, /(^|[[:space:],{])("tag_name"[[:space:]]*:[[:space:]]*"[^"]*"|"draft"[[:space:]]*:[[:space:]]*(true|false))/)) {
+        tok = substr(line, RSTART, RLENGTH)
+        line = substr(line, RSTART + RLENGTH)
+        sub(/^[[:space:],{]+/, "", tok)
+        if (tok ~ /^"tag_name"/) {
+          sub(/^"tag_name"[[:space:]]*:[[:space:]]*"/, "", tok)
+          sub(/"$/, "", tok)
+          if (cur_tag != "" && cur_draft != "true" && cur_tag ~ /^canary(-[0-9]+-[0-9a-f]+(-[0-9]+)?)?$/) {
+            print cur_tag
+            found = 1
+            exit
+          }
+          cur_tag = tok
+          cur_draft = "false"
+        } else {
+          sub(/^"draft"[[:space:]]*:[[:space:]]*/, "", tok)
+          cur_draft = tok
+        }
+      }
+    }
+    END {
+      if (!found && cur_tag != "" && cur_draft != "true" && cur_tag ~ /^canary(-[0-9]+-[0-9a-f]+(-[0-9]+)?)?$/) {
+        print cur_tag
+      }
+    }
+  '
+}
+
+resolve_canary_tag() {
+  _tag=""
+  _api_json="$(fetch_api "https://api.github.com/repos/${REPO}/releases?per_page=50" 2>/dev/null || true)"
+  if [ -n "$_api_json" ]; then
+    _tag="$(printf '%s\n' "$_api_json" | pick_canary_release_tag | head -n 1)"
   fi
 
   case "$_tag" in
@@ -714,19 +762,23 @@ main() {
 
   if is_truthy "$FROM_SOURCE"; then
     install_from_source
-  elif [ -n "$VERSION" ]; then
+  elif [ -n "$VERSION" ] && [ "$VERSION" != "canary" ]; then
     _tag="$(normalize_version "$VERSION")"
     if [ -z "$PREBUILT_TARGET" ]; then
       die "No prebuilt prefaix binary is available for ${PLATFORM_OS}/${PLATFORM_ARCH}. Re-run with --from-source to build locally."
     fi
     require_downloader
     install_from_release "$_tag" "1"
-  elif [ "$CHANNEL" = "canary" ]; then
+  elif [ "$CHANNEL" = "canary" ] || [ "$VERSION" = "canary" ]; then
     if [ -z "$PREBUILT_TARGET" ]; then
       die "No prebuilt canary binary is available for ${PLATFORM_OS}/${PLATFORM_ARCH}. Re-run with --from-source to build locally."
     fi
     require_downloader
-    install_from_release "canary" "1"
+    _canary_tag="$(resolve_canary_tag || true)"
+    if [ -z "$_canary_tag" ]; then
+      die "Could not find a published canary release for ${REPO}."
+    fi
+    install_from_release "$_canary_tag" "1"
   else
     require_downloader
     _installed_prebuilt="0"

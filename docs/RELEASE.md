@@ -88,15 +88,19 @@ smoke) passes.
 
 - Runs nightly at `05:00 UTC` (and via `workflow_dispatch`, with an optional
   `force` flag) from `main`.
-- Automatically skips only when `main` has no new commits since the previous
-  `canary` tag **and** all 4 expected release assets are present on the
-  `canary` release.
+- Publishes each canary build as an **immutable prerelease** tagged
+  `canary-YYYYMMDD-<shortsha>` (compatible with GitHub Immutable Releases, with
+  no asset clobbering or tag force-pushes; forced same-day rebuilds append the
+  run number).
+- Automatically skips only when `main` has no new commits since the latest
+  published canary release **and** all 4 expected release assets are present on
+  that release.
 - Derives its base version automatically from the latest `v*` tag via
   `scripts/next-version.py --type canary-base` (so nightlies track `0.1.0-canary.*`
   during `0.1.0` betas and advance automatically to `0.1.1-canary.*` once
-  `v0.1.0` ships), runs full CI, updates the rolling `canary` prerelease in
-  place, and advances the `canary` tag only after every upload and metadata
-  update succeeds.
+  `v0.1.0` ships), runs full CI, uploads archives + `SHA256SUMS.txt` into a
+  draft release, and publishes atomically (`draft: false, prerelease: true,
+  make_latest: "false"`).
 - Opt-in via `scripts/install.sh --canary` (`--channel canary`) or
   `scripts/install.ps1 -Canary` (`PREFAIX_CHANNEL=canary`).
 

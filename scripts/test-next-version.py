@@ -23,8 +23,8 @@ def assert_eq(got, want, msg):
 
 
 def run_tests() -> None:
-    # SemVer sorting and ignoring rolling/non-semver tags
-    tags = ["canary", "v0.1.0-beta.2", "v0.1.0-beta.10", "v0.1.0-beta.1", "notes"]
+    # SemVer sorting and ignoring rolling/canary/non-semver tags
+    tags = ["canary", "canary-20270101-9b608b2", "v0.1.0-beta.2", "v0.1.0-beta.10", "v0.1.0-beta.1", "notes"]
     assert_eq(nv.compute_next("beta", tags)["version"], "0.1.0-beta.11", "numeric beta bump")
     assert_eq(nv.compute_next("beta", tags)["prev_tag"], "v0.1.0-beta.10", "highest numeric beta")
     assert_eq(nv.compute_next("rc", tags)["version"], "0.1.0-rc.1", "promote beta to rc.1")

@@ -50,6 +50,7 @@ assert_eq "$(normalize_version "0.1.0-beta.1")" "v0.1.0-beta.1" "normalize semve
 assert_eq "$(normalize_version "0.1.0-rc-1")" "v0.1.0-rc-1" "normalize semver with hyphenated prerelease"
 assert_eq "$(normalize_version "v0.1.0")" "v0.1.0" "normalize semver with v"
 assert_eq "$(normalize_version "canary")" "canary" "normalize canary tag verbatim"
+assert_eq "$(normalize_version "canary-20270101-9b608b2")" "canary-20270101-9b608b2" "normalize immutable canary tag verbatim"
 
 # Stable channel selection skips canary and draft releases (both compact and pretty JSON)
 _json_canary_first='[{"tag_name":"canary","draft":false,"prerelease":true},{"tag_name":"v0.1.0-beta.1","draft":false,"prerelease":true}]'
@@ -82,8 +83,24 @@ _json_draft_first='[
 ]'
 assert_eq "$(printf '%s\n' "$_json_draft_first" | pick_stable_release_tag)" "v0.1.0-beta.2" "skip drafts and canary in multiline JSON"
 
-_json_only_canary='[{"tag_name":"canary","draft":false,"prerelease":true,"body":"Example \\\"tag_name\\\":\\\"v9.9.9\\\" in notes"}]'
-assert_eq "$(printf '%s\n' "$_json_only_canary" | pick_stable_release_tag)" "" "return empty when only canary exists (ignoring escaped quotes in body)"
+_json_only_canary='[{"tag_name":"canary-20270101-9b608b2","draft":false,"prerelease":true,"body":"Example \\\"tag_name\\\":\\\"v9.9.9\\\" in notes"},{"tag_name":"canary","draft":false,"prerelease":true}]'
+assert_eq "$(printf '%s\n' "$_json_only_canary" | pick_stable_release_tag)" "" "return empty when only canary releases exist (ignoring escaped quotes in body)"
+
+# Canary channel selection picks newest non-draft immutable canary-* or legacy canary
+_json_canary_mix='[
+  {"tag_name":"canary-20270102-aaaaaaa","draft":true,"prerelease":true},
+  {"tag_name":"v0.1.0-beta.2","draft":false,"prerelease":true},
+  {"tag_name":"canary-20270101-9b608b2","draft":false,"prerelease":true},
+  {"tag_name":"canary","draft":false,"prerelease":true}
+]'
+assert_eq "$(printf '%s\n' "$_json_canary_mix" | pick_canary_release_tag)" "canary-20270101-9b608b2" "pick newest non-draft immutable canary tag"
+assert_eq "$(printf '%s\n' "$_json_canary_mix" | pick_stable_release_tag)" "v0.1.0-beta.2" "stable skips immutable canary tags"
+
+_json_legacy_canary='[{"tag_name":"v0.1.0-beta.1","draft":false,"prerelease":true},{"tag_name":"canary","draft":false,"prerelease":true}]'
+assert_eq "$(printf '%s\n' "$_json_legacy_canary" | pick_canary_release_tag)" "canary" "fall back to legacy canary tag when no dated canary exists"
+
+_json_no_canary='[{"tag_name":"v0.1.0-beta.1","draft":false,"prerelease":true,"body":"See \\\"tag_name\\\":\\\"canary-20270101-9b608b2\\\""}]'
+assert_eq "$(printf '%s\n' "$_json_no_canary" | pick_canary_release_tag)" "" "return empty when no canary release exists"
 
 # Checksum extraction and verification
 _tmp="$(mktemp -d "${TMPDIR:-/tmp}/prefaix-install-test.XXXXXX")"
