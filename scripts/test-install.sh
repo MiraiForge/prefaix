@@ -50,6 +50,7 @@ assert_eq "$(normalize_version "0.1.0-beta.1")" "v0.1.0-beta.1" "normalize semve
 assert_eq "$(normalize_version "0.1.0-rc-1")" "v0.1.0-rc-1" "normalize semver with hyphenated prerelease"
 assert_eq "$(normalize_version "v0.1.0")" "v0.1.0" "normalize semver with v"
 assert_eq "$(normalize_version "canary")" "canary" "normalize canary tag verbatim"
+assert_eq "$(normalize_version "canary-20270101-9b608b2")" "canary-20270101-9b608b2" "normalize immutable canary tag verbatim"
 
 # Stable channel selection skips canary and draft releases (both compact and pretty JSON)
 _json_canary_first='[{"tag_name":"canary","draft":false,"prerelease":true},{"tag_name":"v0.1.0-beta.1","draft":false,"prerelease":true}]'
@@ -82,8 +83,64 @@ _json_draft_first='[
 ]'
 assert_eq "$(printf '%s\n' "$_json_draft_first" | pick_stable_release_tag)" "v0.1.0-beta.2" "skip drafts and canary in multiline JSON"
 
-_json_only_canary='[{"tag_name":"canary","draft":false,"prerelease":true,"body":"Example \\\"tag_name\\\":\\\"v9.9.9\\\" in notes"}]'
-assert_eq "$(printf '%s\n' "$_json_only_canary" | pick_stable_release_tag)" "" "return empty when only canary exists (ignoring escaped quotes in body)"
+_json_only_canary='[{"tag_name":"canary-20270101-9b608b2","draft":false,"prerelease":true,"body":"Example \\\"tag_name\\\":\\\"v9.9.9\\\" in notes"},{"tag_name":"canary","draft":false,"prerelease":true}]'
+assert_eq "$(printf '%s\n' "$_json_only_canary" | pick_stable_release_tag)" "" "return empty when only canary releases exist (ignoring escaped quotes in body)"
+
+# Canary channel selection picks newest non-draft immutable canary-* or legacy canary
+_json_canary_mix='[
+  {"tag_name":"canary-20270102-aaaaaaa","draft":true,"prerelease":true},
+  {"tag_name":"v0.1.0-beta.2","draft":false,"prerelease":true},
+  {"tag_name":"canary-20270101-9b608b2","draft":false,"prerelease":true},
+  {"tag_name":"canary","draft":false,"prerelease":true}
+]'
+assert_eq "$(printf '%s\n' "$_json_canary_mix" | pick_canary_release_tag)" "canary-20270101-9b608b2" "pick newest non-draft immutable canary tag"
+assert_eq "$(printf '%s\n' "$_json_canary_mix" | pick_stable_release_tag)" "v0.1.0-beta.2" "stable skips immutable canary tags"
+
+_json_legacy_canary='[{"tag_name":"v0.1.0-beta.1","draft":false,"prerelease":true},{"tag_name":"canary","draft":false,"prerelease":true}]'
+assert_eq "$(printf '%s\n' "$_json_legacy_canary" | pick_canary_release_tag)" "canary" "fall back to legacy canary tag when no dated canary exists"
+
+_json_no_canary='[{"tag_name":"v0.1.0-beta.1","draft":false,"prerelease":true,"body":"See \\\"tag_name\\\":\\\"canary-20270101-9b608b2\\\""}]'
+assert_eq "$(printf '%s\n' "$_json_no_canary" | pick_canary_release_tag)" "" "return empty when no canary release exists"
+
+# Atom feed tag extraction (zero API rate limit path)
+_atom_sample='<?xml version="1.0" encoding="UTF-8"?>
+<feed>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/MiraiForge/prefaix/releases/tag/canary-20270101-9b608b2"/>
+    <content type="html">&lt;a href=&quot;https://github.com/MiraiForge/prefaix/releases/tag/v9.9.9&quot;&gt;fake&lt;/a&gt;</content>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/MiraiForge/prefaix/releases/tag/v0.1.0-beta.1"/>
+  </entry>
+</feed>'
+assert_eq "$(printf '%s\n' "$_atom_sample" | pick_atom_release_tag canary)" "canary-20270101-9b608b2" "pick canary tag from Atom feed"
+assert_eq "$(printf '%s\n' "$_atom_sample" | pick_atom_release_tag stable)" "v0.1.0-beta.1" "pick stable/beta tag from Atom feed ignoring escaped content"
+
+# Pinned dated canary tag is allowed with PREFAIX_CHANNEL=canary
+CHANNEL="canary"
+VERSION="canary-20270101-9b608b2"
+INSTALL_DIR="/tmp/pfx-test"
+REPO="MiraiForge/prefaix"
+validate_inputs
+
+# Pagination test via stubbed fetch_url / fetch_api (beta on page 2 behind canaries)
+DOWNLOADER="stub"
+fetch_url() { return 1; }
+fetch_api() {
+  case "$1" in
+    *"&page=1") printf '[{"tag_name":"canary-20270102-aaaaaaa","draft":false}]\n' ;;
+    *"&page=2") printf '[{"tag_name":"v0.1.0-beta.1","draft":false}]\n' ;;
+    *) printf '[]\n' ;;
+  esac
+}
+assert_eq "$(resolve_stable_tag)" "v0.1.0-beta.1" "resolve_stable_tag paginates past canaries to page 2"
+assert_eq "$(resolve_canary_tag)" "canary-20270102-aaaaaaa" "resolve_canary_tag falls back to paginated API when Atom unavailable"
+
+# Rate-limited API error distinguishes rc=2 from empty rc=1
+fetch_api() { return 1; }
+_rc=0
+resolve_canary_tag >/dev/null || _rc=$?
+assert_eq "$_rc" "2" "resolve_canary_tag returns 2 when both Atom and API fail"
 
 # Checksum extraction and verification
 _tmp="$(mktemp -d "${TMPDIR:-/tmp}/prefaix-install-test.XXXXXX")"
