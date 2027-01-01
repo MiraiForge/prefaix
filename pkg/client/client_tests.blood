@@ -170,6 +170,16 @@ test "MarkdownStyler closes italics cleanly at newline and stream end without st
     assert !full.contains("trailing*")
 }
 
+test "MarkdownStyler preserves embedded backticks in double-backtick inline code spans" {
+    let md = MarkdownStyler.new(true, 80)
+    let a = md.push("Run ``echo `da")
+    let b = md.push("te` `` now and `` `x` ``")
+    let tail = md.flush()
+    let full = "$a$b$tail"
+    assert full.contains("\x1b[36mecho `date` \x1b[39m now")
+    assert full.contains("\x1b[36m `x` \x1b[0m")
+}
+
 test "Renderer resets thinking timer across separate thinking phases and clips long tool names and select dialogs" {
     let caps = detect_caps(Map.new(), true, 28, 20)
     let r = Renderer.new(caps, ["time"], 1000, true)
@@ -192,15 +202,22 @@ test "Renderer resets thinking timer across separate thinking phases and clips l
     assert r.stderr_buf.contains("thought for 0.6s")
     assert !r.stderr_buf.contains("thought for 6.")
 
-    // Inline select dialog lines must also stay under caps.width.
+    // Inline select dialog lines must stay under caps.width and total rows under caps.rows.
+    let short_caps = detect_caps(Map.new(), true, 28, 7)
+    let many_opts: Vec<str> = [
+        "opt-1", "opt-2", "opt-3", "opt-4", "opt-5", "opt-6", "opt-7", "opt-8", "opt-9", "opt-10",
+    ]
     let dlg = render_select_dialog(
         "A very long selection dialog title that exceeds width",
         .Some("A very long descriptive message that also exceeds width"),
-        ["a-very-long-branch-name-that-would-wrap-at-28-cols"],
-        0,
-        caps,
+        many_opts,
+        7,
+        short_caps,
     )
-    for line in dlg.lines() {
+    let dlg_lines = dlg.lines()
+    assert dlg_lines.len() <= 6
+    assert dlg.contains("opt-8")
+    for line in dlg_lines {
         assert display_width(line) < 28
     }
 }

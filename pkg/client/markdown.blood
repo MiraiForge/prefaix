@@ -192,7 +192,9 @@ pub struct MarkdownStyler {
     in_heading: bool
     in_quote: bool
     in_table_row: bool
-    in_inline_code: bool
+    inline_code_ticks: u64
+    open_tick_run: u64
+    close_tick_run: u64
     in_bold: bool
     in_italic: bool
     pending_star: bool
@@ -212,7 +214,9 @@ pub fn MarkdownStyler.new(enabled: bool, width: u64) -> MarkdownStyler {
         in_heading: false,
         in_quote: false,
         in_table_row: false,
-        in_inline_code: false,
+        inline_code_ticks: 0,
+        open_tick_run: 0,
+        close_tick_run: 0,
         in_bold: false,
         in_italic: false,
         pending_star: false,
@@ -223,7 +227,82 @@ pub fn MarkdownStyler.set_width(mut s: MarkdownStyler, width: u64) {
     s.hr_width = if width > 42 { 40 } else if width > 10 { width - 2 } else { 8 }
 }
 
+priv fn push_ticks(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count {
+        out.push_byte('`')
+    }
+}
+
+priv fn restore_after_inline_code(s: MarkdownStyler, mut out: std.bytes.Bytes) {
+    if s.in_heading {
+        out.push_str("\x1b[1;36m")
+    } else if s.in_quote {
+        out.push_str("\x1b[0;2;3m")
+    } else {
+        out.push_str("\x1b[39m")
+    }
+}
+
 priv fn push_inline_byte(mut s: MarkdownStyler, b: u8, mut out: std.bytes.Bytes) {
+    // Accumulate consecutive opening backticks outside inline code.
+    if s.open_tick_run > 0 {
+        if b == '`' {
+            s.open_tick_run += 1
+            return
+        }
+        if b == '\n' {
+            push_ticks(mut out, s.open_tick_run)
+            s.open_tick_run = 0
+            // Fall through to newline reset below.
+        } else {
+            s.inline_code_ticks = s.open_tick_run
+            s.open_tick_run = 0
+            out.push_str(ESC_CYAN)
+            // Fall through into inline-code handling for `b`.
+        }
+    }
+
+    // Inside an inline code span: match closing backtick run length strictly.
+    if s.inline_code_ticks > 0 {
+        if b == '`' {
+            s.close_tick_run += 1
+            return
+        }
+        if s.close_tick_run == s.inline_code_ticks {
+            s.inline_code_ticks = 0
+            s.close_tick_run = 0
+            if b != '\n' {
+                restore_after_inline_code(s, mut out)
+            }
+            // Fall through to normal inline handling for `b` (including `\n` or `|`).
+        } else {
+            if s.close_tick_run > 0 {
+                push_ticks(mut out, s.close_tick_run)
+                s.close_tick_run = 0
+            }
+            if b == '\n' {
+                out.push_str(ESC_RESET)
+                s.in_heading = false
+                s.in_quote = false
+                s.in_table_row = false
+                s.inline_code_ticks = 0
+                s.in_bold = false
+                s.in_italic = false
+                s.at_line_start = true
+                out.push_byte('\n')
+                return
+            }
+            if s.in_table_row && b == '|' {
+                out.push_str(ESC_RESET)
+                s.inline_code_ticks = 0
+                out.push_str("\x1b[2m|\x1b[0m")
+                return
+            }
+            out.push_byte(b)
+            return
+        }
+    }
+
     if b == '\n' {
         if s.pending_star {
             if !s.in_italic {
@@ -231,13 +310,15 @@ priv fn push_inline_byte(mut s: MarkdownStyler, b: u8, mut out: std.bytes.Bytes)
             }
             s.pending_star = false
         }
-        if s.in_heading || s.in_quote || s.in_inline_code || s.in_bold || s.in_italic {
+        if s.in_heading || s.in_quote || s.inline_code_ticks > 0 || s.in_bold || s.in_italic {
             out.push_str(ESC_RESET)
         }
         s.in_heading = false
         s.in_quote = false
         s.in_table_row = false
-        s.in_inline_code = false
+        s.inline_code_ticks = 0
+        s.open_tick_run = 0
+        s.close_tick_run = 0
         s.in_bold = false
         s.in_italic = false
         s.at_line_start = true
@@ -247,35 +328,9 @@ priv fn push_inline_byte(mut s: MarkdownStyler, b: u8, mut out: std.bytes.Bytes)
 
     if s.in_table_row {
         if b == '|' {
-            if s.in_inline_code {
-                out.push_str(ESC_RESET)
-                s.in_inline_code = false
-            }
             out.push_str("\x1b[2m|\x1b[0m")
         } else if b == '`' {
-            if s.in_inline_code {
-                s.in_inline_code = false
-                out.push_str("\x1b[39m")
-            } else {
-                s.in_inline_code = true
-                out.push_str(ESC_CYAN)
-            }
-        } else {
-            out.push_byte(b)
-        }
-        return
-    }
-
-    if s.in_inline_code {
-        if b == '`' {
-            s.in_inline_code = false
-            if s.in_heading {
-                out.push_str("\x1b[1;36m")
-            } else if s.in_quote {
-                out.push_str("\x1b[0;2;3m")
-            } else {
-                out.push_str("\x1b[39m")
-            }
+            s.open_tick_run = 1
         } else {
             out.push_byte(b)
         }
@@ -310,8 +365,7 @@ priv fn push_inline_byte(mut s: MarkdownStyler, b: u8, mut out: std.bytes.Bytes)
     if b == '*' {
         s.pending_star = true
     } else if b == '`' {
-        s.in_inline_code = true
-        out.push_str(ESC_CYAN)
+        s.open_tick_run = 1
     } else {
         out.push_byte(b)
     }
@@ -603,13 +657,23 @@ pub fn MarkdownStyler.flush(mut s: MarkdownStyler) -> str {
             flush_prefix_inline(mut s, mut out)
         }
     }
+    if s.open_tick_run > 0 {
+        push_ticks(mut out, s.open_tick_run)
+        s.open_tick_run = 0
+    }
+    if s.inline_code_ticks > 0 && s.close_tick_run > 0 {
+        if s.close_tick_run != s.inline_code_ticks {
+            push_ticks(mut out, s.close_tick_run)
+        }
+        s.close_tick_run = 0
+    }
     if s.pending_star {
         if !s.in_italic {
             out.push_byte('*')
         }
         s.pending_star = false
     }
-    if s.in_code_block || s.in_heading || s.in_quote || s.in_inline_code || s.in_bold || s.in_italic {
+    if s.in_code_block || s.in_heading || s.in_quote || s.inline_code_ticks > 0 || s.in_bold || s.in_italic {
         out.push_str(ESC_RESET)
     }
     s.in_code_block = false
@@ -617,7 +681,9 @@ pub fn MarkdownStyler.flush(mut s: MarkdownStyler) -> str {
     s.in_heading = false
     s.in_quote = false
     s.in_table_row = false
-    s.in_inline_code = false
+    s.inline_code_ticks = 0
+    s.open_tick_run = 0
+    s.close_tick_run = 0
     s.in_bold = false
     s.in_italic = false
     s.at_line_start = true
