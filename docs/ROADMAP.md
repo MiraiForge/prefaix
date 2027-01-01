@@ -138,7 +138,7 @@ that basis.
 | M3-10 | CI e2e matrix: install zsh, fish 3.6 and 4.x, and bash 4.4 and 5.2 on ubuntu (apt plus Docker for old bash) and macOS (brew). Optional job: install pi and run the no-model smoke. | Required checks on `main`. Flake rate < 1% over 50 reruns. | M3-1..4 | 1 d |
 | M3-11 | Docs: README quickstart (install, one rc line, 5 examples), a "Coming from Forge" command map, troubleshooting, config reference (generated from the schema). | A fresh-machine walkthrough by Allan succeeds using only the README. | M3-5..9 | 0.75 d |
 | M3-12 | Performance check: budgets from DESIGN §9 are asserted in a perf test (fake backend) and recorded in the release notes. | p50 client start < 60 ms on macOS (M-series) and Linux CI. | S8, M2-11 | 0.25 d |
-| **M3-13** | **Release 0.1.0 (needs Allan's explicit go).** Flip `private`, set up an npm trusted publisher (GitHub OIDC), tag-triggered publish with `--provenance`, a GitHub release with notes, verify `npm i -g @miraiforge/prefaix` on a clean machine. | The package is live with provenance, the install walkthrough passes, and the prefaix.dev placeholder links to the README. | all M3 | 0.5 d |
+| **M3-13** | **Release 0.1.0 (needs Allan's explicit go).** Flip `private`, set up an npm trusted publisher (GitHub OIDC), tag-triggered publish with `--provenance`, a GitHub release with notes, verify `npm i -g @miraiforge/prefaix` on a clean machine. | The package is live with provenance, the install walkthrough passes, and the prefaix.dev landing page links to the README. | all M3 | 0.5 d |
 
 **M3 release gate (all required):**
 
@@ -232,7 +232,7 @@ acceptance stays separate.
 | M5-2 | `:backend` switching per shell plus `agent.backend` config. | Needs M5-1. |
 | M5-3 | Compiled client if S8/M3-12 budgets are at risk (Node SEA or `bun build --compile`), shipped via optional platform packages. | Keep the pure-Node fallback. |
 | M5-4 | Security review: directives, socket/dir perms, env handling, redaction, bridge extension surface. Fuzz the grammar and directives. | Write `SECURITY.md`. |
-| M5-5 | Distribution: Homebrew tap `miraiforge/tap/prefaix`, fisher-compatible layout, prefaix.dev docs site (Cloudflare Pages). | |
+| M5-5 | Distribution: Homebrew tap `miraiforge/tap/prefaix`, fisher-compatible layout, prefaix.dev docs site (Cloudflare Workers Static Assets). | |
 | M5-6 | WSL validation, and Linux terminals (GNOME Terminal, Konsole, foot). | |
 | M5-7 | ble.sh support investigation (ble widgets). | Only if there's demand. |
 

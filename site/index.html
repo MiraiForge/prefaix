@@ -3,201 +3,182 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#111510" />
-    <meta
-      name="description"
-      content="Prefaix brings a pi coding-agent conversation to zsh, fish, and bash. Prefix a prompt with a colon and keep working in your shell."
-    />
+    <meta name="theme-color" content="#0a1115" />
+    <meta name="description" content="Talk to the pi coding agent at your normal zsh, fish, or bash prompt. See Prefaix in action, build it from source, and set up your shell." />
     <title>Prefaix — A coding agent in your shell</title>
-    <style>
-      :root {
-        color-scheme: dark;
-        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-        color: #edf0e8;
-        background: #111510;
-      }
-      * {
-        box-sizing: border-box;
-      }
-      body {
-        margin: 0;
-      }
-      main {
-        max-width: 1000px;
-        min-height: 100svh;
-        margin: auto;
-        padding: 48px 40px 32px;
-        display: flex;
-        flex-direction: column;
-      }
-      header,
-      footer {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 24px;
-      }
-      .wordmark {
-        font-size: 22px;
-        font-weight: 700;
-        letter-spacing: -1px;
-      }
-      .colon {
-        color: #c8ee9e;
-      }
-      .stage {
-        color: #a3ac9b;
-        font-size: 12px;
-      }
-      section {
-        padding: 84px 0 72px;
-      }
-      .eyebrow {
-        color: #c8ee9e;
-        font-size: 12px;
-        letter-spacing: 2px;
-        text-transform: uppercase;
-      }
-      h1 {
-        margin: 24px 0;
-        max-width: 800px;
-        font-size: clamp(38px, 6vw, 70px);
-        line-height: 1.13;
-        letter-spacing: -3px;
-        font-weight: 500;
-      }
-      .intro {
-        max-width: 630px;
-        margin: 0;
-        color: #b2bbab;
-        font-size: 16px;
-        line-height: 1.8;
-      }
-      code {
-        color: #edf0e8;
-        font-family: inherit;
-      }
-      .terminal {
-        margin: 40px 0 32px;
-        padding: 26px;
-        border: 1px solid #35402d;
-        border-radius: 8px;
-        background: #182015;
-      }
-      .terminal p {
-        margin: 0;
-        font-size: clamp(12px, 2.5vw, 16px);
-        line-height: 1.7;
-        overflow-wrap: anywhere;
-      }
-      .prompt {
-        color: #c8ee9e;
-      }
-      .terminal .hint {
-        margin-top: 14px;
-        color: #a3ac9b;
-        font-size: 12px;
-      }
-      .links {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 16px 28px;
-      }
-      a {
-        color: #c8ee9e;
-        text-underline-offset: 4px;
-      }
-      a:hover {
-        color: #edf0e8;
-      }
-      a:focus-visible {
-        outline: 2px solid #c8ee9e;
-        outline-offset: 6px;
-      }
-      .primary {
-        display: inline-block;
-        padding: 15px 20px;
-        background: #c8ee9e;
-        color: #111510;
-        border-radius: 4px;
-        text-decoration: none;
-        font-size: 14px;
-        font-weight: 700;
-      }
-      .primary:hover {
-        background: #def9c0;
-        color: #111510;
-      }
-      .secondary {
-        font-size: 13px;
-      }
-      footer {
-        margin-top: auto;
-        padding-top: 24px;
-        border-top: 1px solid #30392a;
-        color: #a3ac9b;
-        font-size: 11px;
-      }
-      @media (max-width: 600px) {
-        main {
-          padding: 28px 24px;
-        }
-        header {
-          gap: 16px;
-        }
-        section {
-          padding: 60px 0;
-        }
-        h1 {
-          letter-spacing: -2px;
-        }
-        .intro {
-          font-size: 14px;
-        }
-        .terminal {
-          padding: 20px 16px;
-        }
-        footer {
-          align-items: flex-start;
-          flex-direction: column;
-          gap: 12px;
-        }
-      }
-    </style>
+    <link rel="stylesheet" href="style.css" />
+    <script src="page.js" defer></script>
   </head>
-  <body>
+  <body id="top">
+    <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13" /></symbol>
+      <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2" /><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1" /></symbol>
+      <symbol id="prompt" viewBox="0 0 24 24"><path d="m5 5 7 7-7 7" /></symbol>
+    </svg>
+    <a class="skip" href="#setup">Skip to setup</a>
+    <header>
+      <a class="wordmark" href="#top">prefaix</a>
+      <nav aria-label="Main">
+        <a href="#setup">Setup</a>
+        <a href="#commands">Commands</a>
+        <a href="#faq">FAQ</a>
+        <a class="github" href="https://github.com/MiraiForge/prefaix" aria-label="GitHub repository">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor" stroke="none"><path d="M12 .5a12 12 0 0 0-3.8 23.39c.6.11.82-.26.82-.58v-2.24c-3.34.72-4.04-1.42-4.04-1.42-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.21.08 1.85 1.24 1.85 1.24 1.07 1.84 2.81 1.31 3.5 1 .1-.78.41-1.31.76-1.61-2.67-.31-5.47-1.34-5.47-5.94 0-1.31.47-2.38 1.24-3.22-.12-.31-.54-1.53.12-3.18 0 0 1.01-.32 3.3 1.23a11.56 11.56 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.65.24 2.87.12 3.18a4.6 4.6 0 0 1 1.24 3.22c0 4.61-2.81 5.63-5.49 5.93.43.38.82 1.11.82 2.24v3.29c0 .32.22.7.83.58A12 12 0 0 0 12 .5Z"/></svg>
+          <span>GitHub</span>
+        </a>
+      </nav>
+    </header>
     <main>
-      <header>
-        <span class="wordmark"><span class="colon">:</span> prefaix</span>
-        <span class="stage">Under development</span>
-      </header>
-      <section aria-labelledby="title">
-        <p class="eyebrow">zsh / fish / bash</p>
-        <h1 id="title">A coding agent.<br />In your shell.</h1>
-        <p class="intro">
-          Prefix a prompt with <code>:</code> to talk to pi. Read its answer
-          below your prompt, then keep working where you already are.
-        </p>
-        <div class="terminal" aria-label="Example Prefaix prompt">
-          <p>
-            <span class="prompt">❯ : </span>explain how this repository starts
-          </p>
-          <p class="hint">One colon starts the conversation.</p>
+      <section class="hero" aria-labelledby="title">
+        <h1 id="title">A coding agent <br />in your shell</h1>
+        <p>Type <kbd>:</kbd> and a space to talk to <a href="https://pi.dev">pi</a> from your usual prompt.<br /> Prefaix streams the answer right there in zsh, fish, or bash.</p>
+        <div class="actions">
+          <a class="button primary" href="#setup">Get started <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v17m-7-7 7 7 7-7" /></svg></a>
+          <a class="button" href="https://github.com/MiraiForge/prefaix#readme"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14" /></svg>Read the docs</a>
         </div>
-        <nav class="links" aria-label="Project resources">
-          <a class="primary" href="https://github.com/MiraiForge/prefaix#readme"
-            >Read the README ↗</a
-          >
-          <a class="secondary" href="https://github.com/MiraiForge/prefaix"
-            >View the source</a
-          >
-        </nav>
+
+        <div class="terminal" role="group" aria-label="Example shell sessions">
+          <div class="titlebar">
+            <span class="lights" aria-hidden="true"></span>
+            <span>zsh — ~/projects/atlas</span>
+            <button type="button" id="replay" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8" /></svg>Replay
+            </button>
+          </div>
+          <div class="screen" aria-live="polite">
+            <div id="ask">
+              <p><svg aria-hidden="true"><use href="#prompt" /></svg>git status --short</p>
+              <samp> <em>M</em> src/auth.ts<br /> <em>M</em> tests/auth.test.ts</samp>
+              <p><svg aria-hidden="true"><use href="#prompt" /></svg><b>:</b> what changed in the auth code?</p>
+              <samp>Expired tokens now return <strong>401</strong> instead of <strong>500</strong>.<br />There’s a new test for that case in <strong>tests/auth.test.ts</strong>.</samp>
+              <p><svg aria-hidden="true"><use href="#prompt" /></svg><span class="cursor"></span></p>
+            </div>
+            <div id="suggest" aria-hidden="true">
+              <p><svg aria-hidden="true"><use href="#prompt" /></svg><b>:suggest</b> list files changed in the last commit</p>
+              <p><svg aria-hidden="true"><use href="#prompt" /></svg>git diff --name-only HEAD~1 HEAD<span class="cursor"></span></p>
+              <p class="note">The suggestion is in your shell’s input line. Edit it, press Enter to run it, or clear it with Ctrl+C.</p>
+            </div>
+            <div id="commit" aria-hidden="true">
+              <p><svg aria-hidden="true"><use href="#prompt" /></svg>git add src/auth.ts tests/auth.test.ts</p>
+              <p><svg aria-hidden="true"><use href="#prompt" /></svg><b>:commit</b></p>
+              <p><svg aria-hidden="true"><use href="#prompt" /></svg>git commit -m <strong>'Return 401 for expired tokens.'</strong><span class="cursor"></span></p>
+              <p class="note">Prefaix sends the staged diff to your model. Review the draft before pressing Enter to commit.</p>
+            </div>
+          </div>
+          <div class="examples" role="group" aria-label="Choose an example" hidden>
+            <button aria-controls="ask" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 3H4a2 2 0 0 0-2 2v16l5-4h13a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2Z" /></svg>Ask a question</button>
+            <button aria-controls="suggest" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 5 7 7-7 7m10-1h8" /></svg>Suggest a command</button>
+            <button aria-controls="commit" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5"/><path d="M2 12h5m10 0h5" /></svg>Draft a commit</button>
+          </div>
+        </div>
+        <p class="license">Free and open source <span>·</span> <a href="https://github.com/MiraiForge/prefaix/blob/main/LICENSE">Apache 2.0</a></p>
       </section>
-      <footer>
-        <span>Built for your terminal.</span>
-        <span>Prefaix · MiraiForge</span>
-      </footer>
+
+      <section class="guide" id="setup">
+        <div>
+          <h2>Get started</h2>
+          <p>Prefaix is in development. Build it from source on Linux or macOS.</p>
+          <p>You’ll need Git, <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26">Blood 0.0.26</a>, and Clang.</p>
+        </div>
+        <ol>
+          <li>
+            <h3>Configure pi</h3>
+            <p><a href="https://github.com/earendil-works/pi#getting-started">Install pi</a> (0.87.1 or newer), sign in to your provider, and choose a model. Prefaix uses your existing pi settings. Your provider may charge for model use.</p>
+          </li>
+          <li>
+            <h3>Build and install Prefaix</h3>
+            <p>Install the binary in <code>~/.local/bin</code>. If your shell can’t find <code>prefaix</code>, add that directory to your <code>PATH</code> before continuing.</p>
+            <pre class="build"><code>git clone https://github.com/MiraiForge/prefaix.git
+cd prefaix
+blood pkg fetch
+mkdir -p build ~/.local/bin
+blood build --release prefaix.main -o build/prefaix
+install -m 0755 build/prefaix ~/.local/bin/prefaix</code></pre>
+          </li>
+          <li>
+            <h3>Connect your shell</h3>
+            <p>Setup previews the change to your shell’s startup file, asks before writing, and saves a backup. If you use Forge, remove its shell plugin first.</p>
+            <fieldset>
+              <legend>Choose your shell</legend>
+              <input type="radio" name="shell" id="zsh" checked /><label for="zsh">zsh 5.8+</label>
+              <input type="radio" name="shell" id="fish" /><label for="fish">fish 3.6+</label>
+              <input type="radio" name="shell" id="bash" /><label for="bash">bash 4.4+</label>
+              <pre class="zsh"><code>prefaix setup --shell zsh</code></pre>
+              <pre class="fish"><code>prefaix setup --shell fish</code></pre>
+              <pre class="bash"><code>prefaix setup --shell bash</code></pre>
+              <p class="bash">For login shells and the older bash bundled with macOS, see the <a href="https://github.com/MiraiForge/prefaix#install">bash setup notes</a>.</p>
+            </fieldset>
+          </li>
+          <li>
+            <h3>Open a new shell</h3>
+            <p>Run the diagnostic first. It checks the installation without sending a prompt to a model.</p>
+            <pre><code>prefaix doctor</code></pre>
+            <p>Then, from a project directory, try a question with read-only tools:</p>
+            <pre><code>:ask how do I run tests?</code></pre>
+          </li>
+        </ol>
+      </section>
+
+      <section class="guide" id="commands">
+        <div>
+          <h2>Commands</h2>
+          <p>A space after <code>:</code> starts a prompt. Leave out the space for a command. Everything else runs in your shell as usual.</p>
+          <a href="https://github.com/MiraiForge/prefaix#commands-and-coming-from-forge">Full command reference <svg aria-hidden="true"><use href="#external" /></svg></a>
+        </div>
+        <dl>
+          <div><dt>: &lt;text&gt;</dt><dd>Continue the current conversation.</dd></div>
+          <div><dt>:new</dt><dd>Start a fresh conversation.</dd></div>
+          <div><dt>:c</dt><dd>Switch conversations. Use <code>:c -</code> to switch back.</dd></div>
+          <div><dt>:model</dt><dd>Choose from the models configured in pi.</dd></div>
+          <div><dt>:plan &lt;task&gt;</dt><dd>Ask for a plan without editing files. Use <code>:go</code> to carry it out after review.</dd></div>
+          <div><dt>:suggest &lt;goal&gt;</dt><dd>Put a suggested command on the input line for you to edit or run.</dd></div>
+          <div><dt>:commit</dt><dd>Send the staged diff to your model and review an editable commit command.</dd></div>
+          <div><dt>:help</dt><dd>List available commands.</dd></div>
+        </dl>
+      </section>
+
+      <section class="guide" id="faq">
+        <div>
+          <h2>Common questions</h2>
+          <a href="https://github.com/MiraiForge/prefaix#configuration-and-troubleshooting">Troubleshooting <svg aria-hidden="true"><use href="#external" /></svg></a>
+        </div>
+        <div>
+          <details>
+            <summary>Why use Prefaix if I already have pi?</summary>
+            <p>You can ask about a failing test, run a few commands yourself, then ask a follow-up in the same conversation without leaving your shell. Prefaix uses the models, skills, and extensions you already have in pi.</p>
+          </details>
+          <details>
+            <summary>Can I try Prefaix without paying for a model?</summary>
+            <p>Yes. The examples above run entirely in this page. To try the shell integration locally without sending anything to a model, follow the <a href="https://github.com/MiraiForge/prefaix#development">fake backend instructions</a> in the README.</p>
+          </details>
+          <details>
+            <summary>Can I keep working while pi runs?</summary>
+            <p>Press <kbd>Ctrl+Z</kbd> during a normal request to return to your shell. Use <code>:attach</code> to catch up or <code>:abort</code> to stop the background task. To cancel a foreground request, press <kbd>Esc</kbd> or <kbd>Ctrl+C</kbd>.</p>
+          </details>
+          <details>
+            <summary>Does Prefaix run commands automatically?</summary>
+            <p><code>:suggest</code> and plain <code>:commit</code> wait for you to press Enter. Normal agent requests can run tools and change files using pi’s permissions. <code>:ask</code> and <code>:plan</code> use read-only tools by default, but they aren’t a sandbox.</p>
+          </details>
+          <details>
+            <summary>What if I already use the shell’s colon command?</summary>
+            <p>Bare <code>:</code> and forms like <code>: &gt;file</code> still use the shell builtin. Start the line with a space to bypass Prefaix. In a prompt, pipes, quotes, and dollar signs pass to pi as literal text.</p>
+          </details>
+          <details>
+            <summary>Why isn’t my shell picking up the prefix?</summary>
+            <p>Run <code>prefaix doctor</code>, check that your shell reads the startup file that setup edited, and open a fresh shell. On macOS with bash 3.2, use <code>pfx 'explain this repo'</code> or install bash 4.4 or newer.</p>
+          </details>
+          <details>
+            <summary>How do I undo setup?</summary>
+            <p>Run <code>prefaix uninstall --shell zsh</code>, substituting <code>fish</code> or <code>bash</code> if needed. This removes the managed startup lines and leaves your conversations and pi installation intact.</p>
+          </details>
+        </div>
+      </section>
     </main>
+    <footer>
+      <a class="wordmark" href="#top">prefaix</a>
+      <a href="https://github.com/MiraiForge/prefaix/blob/main/docs/CONFIGURATION.md">Configuration</a>
+      <a href="https://github.com/MiraiForge/prefaix/issues">Issues</a>
+      <a href="https://github.com/MiraiForge/prefaix">GitHub <svg aria-hidden="true"><use href="#external" /></svg></a>
+    </footer>
   </body>
 </html>
