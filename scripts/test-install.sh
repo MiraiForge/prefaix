@@ -102,6 +102,46 @@ assert_eq "$(printf '%s\n' "$_json_legacy_canary" | pick_canary_release_tag)" "c
 _json_no_canary='[{"tag_name":"v0.1.0-beta.1","draft":false,"prerelease":true,"body":"See \\\"tag_name\\\":\\\"canary-20270101-9b608b2\\\""}]'
 assert_eq "$(printf '%s\n' "$_json_no_canary" | pick_canary_release_tag)" "" "return empty when no canary release exists"
 
+# Atom feed tag extraction (zero API rate limit path)
+_atom_sample='<?xml version="1.0" encoding="UTF-8"?>
+<feed>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/MiraiForge/prefaix/releases/tag/canary-20270101-9b608b2"/>
+    <content type="html">&lt;a href=&quot;https://github.com/MiraiForge/prefaix/releases/tag/v9.9.9&quot;&gt;fake&lt;/a&gt;</content>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/MiraiForge/prefaix/releases/tag/v0.1.0-beta.1"/>
+  </entry>
+</feed>'
+assert_eq "$(printf '%s\n' "$_atom_sample" | pick_atom_release_tag canary)" "canary-20270101-9b608b2" "pick canary tag from Atom feed"
+assert_eq "$(printf '%s\n' "$_atom_sample" | pick_atom_release_tag stable)" "v0.1.0-beta.1" "pick stable/beta tag from Atom feed ignoring escaped content"
+
+# Pinned dated canary tag is allowed with PREFAIX_CHANNEL=canary
+CHANNEL="canary"
+VERSION="canary-20270101-9b608b2"
+INSTALL_DIR="/tmp/pfx-test"
+REPO="MiraiForge/prefaix"
+validate_inputs
+
+# Pagination test via stubbed fetch_url / fetch_api (beta on page 2 behind canaries)
+DOWNLOADER="stub"
+fetch_url() { return 1; }
+fetch_api() {
+  case "$1" in
+    *"&page=1") printf '[{"tag_name":"canary-20270102-aaaaaaa","draft":false}]\n' ;;
+    *"&page=2") printf '[{"tag_name":"v0.1.0-beta.1","draft":false}]\n' ;;
+    *) printf '[]\n' ;;
+  esac
+}
+assert_eq "$(resolve_stable_tag)" "v0.1.0-beta.1" "resolve_stable_tag paginates past canaries to page 2"
+assert_eq "$(resolve_canary_tag)" "canary-20270102-aaaaaaa" "resolve_canary_tag falls back to paginated API when Atom unavailable"
+
+# Rate-limited API error distinguishes rc=2 from empty rc=1
+fetch_api() { return 1; }
+_rc=0
+resolve_canary_tag >/dev/null || _rc=$?
+assert_eq "$_rc" "2" "resolve_canary_tag returns 2 when both Atom and API fail"
+
 # Checksum extraction and verification
 _tmp="$(mktemp -d "${TMPDIR:-/tmp}/prefaix-install-test.XXXXXX")"
 trap 'rm -rf "$_tmp"' EXIT INT TERM

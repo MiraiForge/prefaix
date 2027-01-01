@@ -230,8 +230,11 @@ validate_inputs() {
     case "$VERSION" in
       */*|*..*|*" "*|*"	"*) die "Invalid version tag: ${VERSION}" ;;
     esac
-    if [ "$CHANNEL" = "canary" ] && [ "$VERSION" != "canary" ]; then
-      die "Cannot combine --canary / --channel canary with --version ${VERSION}."
+    if [ "$CHANNEL" = "canary" ]; then
+      case "$VERSION" in
+        canary|canary-*) ;;
+        *) die "Cannot combine --canary / --channel canary with --version ${VERSION}." ;;
+      esac
     fi
   fi
 
@@ -269,6 +272,23 @@ download_file() {
         -O "$_dest" "$_url"
     else
       wget -q -O "$_dest" "$_url"
+    fi
+  fi
+}
+
+fetch_url() {
+  _url="$1"
+  if [ "$DOWNLOADER" = "curl" ]; then
+    curl -fsSL --proto '=https' --tlsv1.2 \
+      -H "User-Agent: prefaix-installer" \
+      "$_url"
+  else
+    if [ "$WGET_TLS_FLAGS" = "1" ]; then
+      wget -q --https-only --secure-protocol=TLSv1_2 \
+        --user-agent="prefaix-installer" \
+        -O - "$_url"
+    else
+      wget -q -O - "$_url"
     fi
   fi
 }
@@ -390,10 +410,35 @@ pick_stable_release_tag() {
   '
 }
 
+# Extracts the first matching release tag from GitHub's public releases.atom
+# feed (which lists published non-draft releases without API rate limits).
+pick_atom_release_tag() {
+  _mode="$1"
+  awk -v mode="$_mode" '
+    {
+      line = $0
+      while (match(line, /<link[^>]*href="https:\/\/github\.com\/[^"\/]+\/[^"\/]+\/releases\/tag\/[^"]+"/)) {
+        tok = substr(line, RSTART, RLENGTH)
+        line = substr(line, RSTART + RLENGTH)
+        sub(/^.*\/releases\/tag\//, "", tok)
+        sub(/"$/, "", tok)
+        if (mode == "stable" && tok ~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.+-]+)?$/) {
+          print tok
+          exit
+        }
+        if (mode == "canary" && tok ~ /^canary(-[0-9]+-[0-9a-f]+(-[0-9]+)?)?$/) {
+          print tok
+          exit
+        }
+      }
+    }
+  '
+}
+
 resolve_stable_tag() {
   _tag=""
 
-  # Prefer redirect resolution on github.com/releases/latest (zero API rate limit).
+  # 1. Prefer redirect resolution on github.com/releases/latest (zero API rate limit).
   if [ "$DOWNLOADER" = "curl" ]; then
     _eff_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' \
       --proto '=https' --tlsv1.2 \
@@ -411,13 +456,28 @@ resolve_stable_tag() {
     esac
   fi
 
-  # Fall back to the GitHub Releases API to discover beta/prerelease versioned
-  # tags (e.g. v0.1.0-beta.1) while skipping canary builds.
+  # 2. Check GitHub's public releases.atom feed (zero API rate limit; includes prereleases).
   if [ -z "$_tag" ]; then
-    _api_json="$(fetch_api "https://api.github.com/repos/${REPO}/releases?per_page=50" 2>/dev/null || true)"
-    if [ -n "$_api_json" ]; then
-      _tag="$(printf '%s\n' "$_api_json" | pick_stable_release_tag | head -n 1)"
+    _atom_xml="$(fetch_url "https://github.com/${REPO}/releases.atom" 2>/dev/null || true)"
+    if [ -n "$_atom_xml" ]; then
+      _tag="$(printf '%s\n' "$_atom_xml" | pick_atom_release_tag stable | head -n 1)"
     fi
+  fi
+
+  # 3. Paginate the GitHub Releases API (up to 1,000 releases) so nightly canary
+  # builds never crowd an existing beta/RC versioned release off page 1.
+  if [ -z "$_tag" ]; then
+    _page=1
+    while [ "$_page" -le 10 ]; do
+      _api_json="$(fetch_api "https://api.github.com/repos/${REPO}/releases?per_page=100&page=${_page}" 2>/dev/null || true)"
+      [ -n "$_api_json" ] || break
+      _tag="$(printf '%s\n' "$_api_json" | pick_stable_release_tag | head -n 1)"
+      [ -z "$_tag" ] || break
+      if ! printf '%s' "$_api_json" | grep -q '"tag_name"'; then
+        break
+      fi
+      _page=$((_page + 1))
+    done
   fi
 
   case "$_tag" in
@@ -463,13 +523,38 @@ pick_canary_release_tag() {
 
 resolve_canary_tag() {
   _tag=""
-  _api_json="$(fetch_api "https://api.github.com/repos/${REPO}/releases?per_page=50" 2>/dev/null || true)"
-  if [ -n "$_api_json" ]; then
-    _tag="$(printf '%s\n' "$_api_json" | pick_canary_release_tag | head -n 1)"
+  _api_failed="0"
+
+  # 1. Prefer GitHub's public releases.atom feed (zero API rate limit).
+  _atom_xml="$(fetch_url "https://github.com/${REPO}/releases.atom" 2>/dev/null || true)"
+  if [ -n "$_atom_xml" ]; then
+    _tag="$(printf '%s\n' "$_atom_xml" | pick_atom_release_tag canary | head -n 1)"
+  fi
+
+  # 2. Fall back to paginated GitHub Releases API when no canary is in the newest Atom entries.
+  if [ -z "$_tag" ]; then
+    _page=1
+    while [ "$_page" -le 10 ]; do
+      if ! _api_json="$(fetch_api "https://api.github.com/repos/${REPO}/releases?per_page=100&page=${_page}" 2>/dev/null)"; then
+        _api_failed="1"
+        break
+      fi
+      _tag="$(printf '%s\n' "$_api_json" | pick_canary_release_tag | head -n 1)"
+      [ -z "$_tag" ] || break
+      if ! printf '%s' "$_api_json" | grep -q '"tag_name"'; then
+        break
+      fi
+      _page=$((_page + 1))
+    done
   fi
 
   case "$_tag" in
-    ""|*/*|*..*|*" "*) return 1 ;;
+    ""|*/*|*..*|*" "*)
+      if [ "$_api_failed" = "1" ]; then
+        return 2
+      fi
+      return 1
+      ;;
   esac
 
   printf '%s\n' "$_tag"
@@ -774,8 +859,12 @@ main() {
       die "No prebuilt canary binary is available for ${PLATFORM_OS}/${PLATFORM_ARCH}. Re-run with --from-source to build locally."
     fi
     require_downloader
-    _canary_tag="$(resolve_canary_tag || true)"
+    _canary_rc=0
+    _canary_tag="$(resolve_canary_tag)" || _canary_rc=$?
     if [ -z "$_canary_tag" ]; then
+      if [ "$_canary_rc" -eq 2 ]; then
+        die "Could not resolve the latest canary release for ${REPO} (GitHub API lookup failed or was rate-limited). Pass --version canary-YYYYMMDD-<sha> directly."
+      fi
       die "Could not find a published canary release for ${REPO}."
     fi
     install_from_release "$_canary_tag" "1"

@@ -51,7 +51,7 @@ jobs:
             exit 1
           fi
 
-          releases_json="$(gh api "repos/${GH_REPO}/releases?per_page=50")"
+          releases_json="$(gh api "repos/${GH_REPO}/releases?per_page=100")"
           last_canary_json="$(printf '%s' "$releases_json" | jq -c '
             [.[] | select((.draft == false) and (.tag_name | test("^canary(-[0-9]{8}-[0-9a-f]{7,40}(-[0-9]+)?)?$")))]
             | .[0] // empty
@@ -112,9 +112,16 @@ jobs:
           # Publish each canary build under its own immutable tag so GitHub
           # Immutable Releases can stay enabled without mutating older assets.
           canary_tag="canary-${build_date}-${short_sha}"
-          if printf '%s\n' "$all_tags" | grep -qxF "$canary_tag" || \
-             printf '%s' "$releases_json" | jq -e --arg t "$canary_tag" 'any(.[]; .tag_name == $t)' >/dev/null; then
-            canary_tag="${canary_tag}-${GITHUB_RUN_NUMBER}"
+          tag_exists() {
+            printf '%s\n' "$all_tags" | grep -qxF "$1" || \
+              printf '%s' "$releases_json" | jq -e --arg t "$1" 'any(.[]; .tag_name == $t)' >/dev/null
+          }
+          if tag_exists "$canary_tag"; then
+            suffix="${GITHUB_RUN_NUMBER}"
+            while tag_exists "${canary_tag}-${suffix}"; do
+              suffix="$((suffix + 1))"
+            done
+            canary_tag="${canary_tag}-${suffix}"
           fi
           version_string="${base_ver}-canary.${build_date}+${short_sha}"
 
