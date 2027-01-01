@@ -413,7 +413,25 @@ priv fn extract_atom_entry_title(entry_xml: str) -> Option<str> {
     if title.is_empty() { .None } else { .Some(title) }
 }
 
-/// Extracts the first matching release (tag + title) from GitHub's public `releases.atom` feed.
+/// Picks the better release candidate for `channel`:
+/// - On `.Stable`, picks the highest SemVer tag (so backports such as `v0.1.1`
+///   published after `v0.2.0-beta.2` never hide a higher beta/release).
+/// - On `.Canary`, keeps the first (newest-published) entry.
+priv fn prefer_release_candidate(
+    current: Option<ResolvedRelease>,
+    cand: ResolvedRelease,
+    channel: prefaix.core.UpdateChannel,
+) -> ResolvedRelease {
+    match current {
+        .None => cand.clone()
+        .Some(cur) => match channel {
+            .Canary => cur.clone()
+            .Stable => if higher_versioned_tag(cur.tag, cand.tag) == cur.tag { cur.clone() } else { cand.clone() }
+        }
+    }
+}
+
+/// Extracts the best matching release (tag + title) from GitHub's public `releases.atom` feed.
 pub fn pick_atom_release(
     xml: str,
     repo: str,
@@ -421,6 +439,7 @@ pub fn pick_atom_release(
     full_stable_only: bool,
 ) -> Option<ResolvedRelease> {
     let marker = "href=\"https://github.com/$repo/releases/tag/"
+    let best: Option<ResolvedRelease> = .None
     let pos: u64 = 0
     while pos < xml.len() {
         let .Ok(entry_start) = try xml.find_from("<entry>", pos) else { break }
@@ -439,7 +458,12 @@ pub fn pick_atom_release(
                     let tv: view str = elem[tag_start..q_end]
                     let tag = tv.to_owned()
                     if matches_channel_tag_filtered(tag, channel, full_stable_only) {
-                        return .Some(ResolvedRelease { tag, title: extract_atom_entry_title(entry) })
+                        let cand = ResolvedRelease { tag, title: extract_atom_entry_title(entry) }
+                        if channel == .Canary {
+                            return .Some(cand)
+                        }
+                        best = .Some(prefer_release_candidate(best, cand, channel))
+                        break
                     }
                 }
             }
@@ -447,15 +471,16 @@ pub fn pick_atom_release(
         }
         pos = entry_end + 8
     }
-    .None
+    best
 }
 
-/// Extracts the first matching non-draft release (tag + name) from a GitHub `/releases` JSON array.
+/// Extracts the best matching non-draft release (tag + name) from a GitHub `/releases` JSON array.
 pub fn pick_json_release(
     json: str,
     channel: prefaix.core.UpdateChannel,
     full_stable_only: bool,
 ) -> Option<ResolvedRelease> {
+    let best: Option<ResolvedRelease> = .None
     let cur = std.json.Cursor.new(json)
     while (try cur.next_elem()).ok() is .Some(el_opt) {
         let .Some(el) = el_opt else { break }
@@ -467,11 +492,15 @@ pub fn pick_json_release(
         if tag_opt is .Some(tag) {
             if matches_channel_tag_filtered(tag, channel, full_stable_only) {
                 let title = (try el.opt_str("name")).ok() ?? .None
-                return .Some(ResolvedRelease { tag, title })
+                let cand = ResolvedRelease { tag, title }
+                if channel == .Canary {
+                    return .Some(cand)
+                }
+                best = .Some(prefer_release_candidate(best, cand, channel))
             }
         }
     }
-    .None
+    best
 }
 
 pub fn json_array_has_elements(json: str) -> bool {
@@ -1004,6 +1033,7 @@ pub fn run_update_cmd(
                 err_str("prefaix update: cannot combine --channel stable with --version canary.\n")
                 return prefaix.core.EXIT_USAGE
             }
+            cli_channel = .Some(.Canary)
             effective_channel = .Canary
         } else if is_canary_release_tag(norm) {
             if cli_channel == .Some(.Stable) {

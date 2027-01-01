@@ -91,6 +91,10 @@ test "update Atom, JSON release discovery, and SHA256SUMS parsing" {
     <content type="html">&lt;link href=&quot;https://github.com/MiraiForge/prefaix/releases/tag/v9.9.9&quot;/&gt;</content>
   </entry>
   <entry>
+    <title>prefaix v0.1.1</title>
+    <link rel="alternate" type="text/html" href="https://github.com/MiraiForge/prefaix/releases/tag/v0.1.1"/>
+  </entry>
+  <entry>
     <title>prefaix v0.2.0-beta.1</title>
     <link rel="alternate" type="text/html" href="https://github.com/MiraiForge/prefaix/releases/tag/v0.2.0-beta.1"/>
   </entry>
@@ -105,14 +109,16 @@ test "update Atom, JSON release discovery, and SHA256SUMS parsing" {
 </feed>
 """
     assert pick_atom_release(atom, "MiraiForge/prefaix", .Canary, false) == .Some(ResolvedRelease { tag: "canary-20270101-742a5b8", title: .Some("prefaix canary (0.1.0-canary.20270101+742a5b8)") })
+    // Even when backport v0.1.1 appears ahead of v0.2.0-beta.1, highest SemVer wins for prerelease tracking.
     assert pick_atom_release(atom, "MiraiForge/prefaix", .Stable, false) == .Some(ResolvedRelease { tag: "v0.2.0-beta.1", title: .Some("prefaix v0.2.0-beta.1") })
-    assert pick_atom_release(atom, "MiraiForge/prefaix", .Stable, true) == .Some(ResolvedRelease { tag: "v0.1.0", title: .Some("prefaix v0.1.0") })
+    assert pick_atom_release(atom, "MiraiForge/prefaix", .Stable, true) == .Some(ResolvedRelease { tag: "v0.1.1", title: .Some("prefaix v0.1.1") })
 
     let json = """
 [
   {"tag_name": "canary-20270102-aaaaaaa", "draft": true, "prerelease": true},
   {"tag_name": "v0.2.0", "draft": true, "prerelease": false},
   {"tag_name": "canary-20270101-742a5b8", "name": "prefaix canary (0.1.0-canary.20270101+742a5b8)", "draft": false, "prerelease": true},
+  {"tag_name": "v0.1.1", "name": "prefaix v0.1.1", "draft": false, "prerelease": false},
   {"tag_name": "v0.2.0-beta.2", "name": "prefaix v0.2.0-beta.2", "draft": false, "prerelease": true},
   {"tag_name": "v0.1.0", "name": "prefaix v0.1.0", "draft": false, "prerelease": false},
   {"tag_name": "canary", "name": "prefaix canary (0.1.0-canary.20270101+190f2c2)", "draft": false, "prerelease": true}
@@ -120,7 +126,7 @@ test "update Atom, JSON release discovery, and SHA256SUMS parsing" {
 """
     assert pick_json_release(json, .Canary, false) == .Some(ResolvedRelease { tag: "canary-20270101-742a5b8", title: .Some("prefaix canary (0.1.0-canary.20270101+742a5b8)") })
     assert pick_json_release(json, .Stable, false) == .Some(ResolvedRelease { tag: "v0.2.0-beta.2", title: .Some("prefaix v0.2.0-beta.2") })
-    assert pick_json_release(json, .Stable, true) == .Some(ResolvedRelease { tag: "v0.1.0", title: .Some("prefaix v0.1.0") })
+    assert pick_json_release(json, .Stable, true) == .Some(ResolvedRelease { tag: "v0.1.1", title: .Some("prefaix v0.1.1") })
     assert json_array_has_elements(json)
     assert !json_array_has_elements("[]")
 
