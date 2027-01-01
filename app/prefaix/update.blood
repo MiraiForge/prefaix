@@ -40,6 +40,12 @@ pub struct CanaryStamp {
     pub has_suffix: bool
 }
 
+@derive(Eq, Show)
+pub struct ResolvedRelease {
+    pub tag: str
+    pub title: Option<str> = .None
+}
+
 @derive(Copy, Eq, Show)
 priv enum DownloaderKind {
     Curl
@@ -252,10 +258,56 @@ pub fn parse_canary_version(version: str) -> Option<CanaryStamp> {
     .Some(CanaryStamp { date, sha, has_suffix: false })
 }
 
+/// Extracts a canary stamp embedded in a release title such as
+/// `prefaix canary (0.1.0-canary.20270101+190f2c2)`.
+pub fn extract_canary_stamp_from_text(text: str) -> Option<CanaryStamp> {
+    let .Ok(idx) = try text.find("-canary.") else { return .None }
+    let after_v: view str = text[idx + 8..]
+    let after = after_v.to_owned()
+    if after.len() < 16 { return .None }
+    let date_v: view str = after[0..8]
+    let date = date_v.to_owned()
+    if !is_all_digits(date) || after.byte(8) != '+' { return .None }
+    let sha_start: u64 = 9
+    let sha_end = sha_start
+    while sha_end < after.len() && is_ascii_lower_hex(after.byte(sha_end)) && (sha_end - sha_start) < 40 {
+        sha_end += 1
+    }
+    if (sha_end - sha_start) < 7 { return .None }
+    let sha_v: view str = after[sha_start..sha_end]
+    .Some(CanaryStamp { date, sha: sha_v.to_owned(), has_suffix: false })
+}
+
 pub fn is_versioned_release_tag(tag: str) -> bool {
     if !tag.starts_with("v") || tag.contains("+") { return false }
     let rest_v: view str = tag[1..]
     parse_semver(rest_v.to_owned()) is .Some(_)
+}
+
+pub fn is_full_stable_tag(tag: str) -> bool {
+    if !tag.starts_with("v") || tag.contains("+") { return false }
+    let rest_v: view str = tag[1..]
+    match parse_semver(rest_v.to_owned()) {
+        .Some(sv) => sv.prerelease.is_empty()
+        .None => false
+    }
+}
+
+pub fn is_prerelease_stable_version(version: str) -> bool {
+    if infer_channel_from_version(version) != .Stable { return false }
+    match parse_semver(version) {
+        .Some(sv) => !sv.prerelease.is_empty()
+        .None => false
+    }
+}
+
+pub fn higher_versioned_tag(a: str, b: str) -> str {
+    let av: view str = if a.starts_with("v") { a[1..] } else { a[0..] }
+    let bv: view str = if b.starts_with("v") { b[1..] } else { b[0..] }
+    match (parse_semver(av.to_owned()), parse_semver(bv.to_owned())) {
+        (.Some(sa), .Some(sb)) => if compare_semver(sb, sa) == .Greater { b.clone() } else { a.clone() }
+        _ => a.clone()
+    }
 }
 
 pub fn is_canary_release_tag(tag: str) -> bool {
@@ -277,6 +329,17 @@ pub fn matches_channel_tag(tag: str, channel: prefaix.core.UpdateChannel) -> boo
     }
 }
 
+priv fn matches_channel_tag_filtered(
+    tag: str,
+    channel: prefaix.core.UpdateChannel,
+    full_stable_only: bool,
+) -> bool {
+    match channel {
+        .Stable => if full_stable_only { is_full_stable_tag(tag) } else { is_versioned_release_tag(tag) }
+        .Canary => is_canary_release_tag(tag)
+    }
+}
+
 pub fn platform_target(os: std.os.Os, arch: std.os.CpuArch) -> Option<str> {
     match (os, arch) {
         (.Linux, .X86_64) => .Some("linux-x86_64")
@@ -286,10 +349,10 @@ pub fn platform_target(os: std.os.Os, arch: std.os.CpuArch) -> Option<str> {
     }
 }
 
-/// Compares the running version against a candidate release tag on `target_channel`.
-pub fn compare_version_to_tag(
+/// Compares the running version against a resolved release on `target_channel`.
+pub fn compare_version_to_release(
     current_version: str,
-    target_tag: str,
+    release: ResolvedRelease,
     target_channel: prefaix.core.UpdateChannel,
 ) -> UpdateComparison {
     let current_channel = infer_channel_from_version(current_version)
@@ -298,11 +361,11 @@ pub fn compare_version_to_tag(
     }
     match target_channel {
         .Stable => {
-            let target_ver = if target_tag.starts_with("v") {
-                let v: view str = target_tag[1..]
+            let target_ver = if release.tag.starts_with("v") {
+                let v: view str = release.tag[1..]
                 v.to_owned()
             } else {
-                target_tag.clone()
+                release.tag.clone()
             }
             if current_version == target_ver {
                 return .UpToDate
@@ -317,7 +380,14 @@ pub fn compare_version_to_tag(
             }
         }
         .Canary => {
-            match (parse_canary_version(current_version), parse_canary_tag(target_tag)) {
+            let tgt_opt: Option<CanaryStamp> = match parse_canary_tag(release.tag) {
+                .Some(s) => .Some(s)
+                .None => match release.title {
+                    .Some(t) => extract_canary_stamp_from_text(t)
+                    .None => .None
+                }
+            }
+            match (parse_canary_version(current_version), tgt_opt) {
                 (.Some(cur), .Some(tgt)) => {
                     let same_sha = cur.sha == tgt.sha || cur.sha.starts_with(tgt.sha) || tgt.sha.starts_with(cur.sha)
                     if cur.date == tgt.date && same_sha {
@@ -334,48 +404,70 @@ pub fn compare_version_to_tag(
     }
 }
 
-/// Extracts the first matching release tag from GitHub's public `releases.atom` XML feed.
-pub fn pick_atom_release_tag(
+priv fn extract_atom_entry_title(entry_xml: str) -> Option<str> {
+    let .Ok(start) = try entry_xml.find("<title>") else { return .None }
+    let t_start = start + 7
+    let .Ok(end) = try entry_xml.find_from("</title>", t_start) else { return .None }
+    let tv: view str = entry_xml[t_start..end]
+    let title = tv.to_owned().trim()
+    if title.is_empty() { .None } else { .Some(title) }
+}
+
+/// Extracts the first matching release (tag + title) from GitHub's public `releases.atom` feed.
+pub fn pick_atom_release(
     xml: str,
     repo: str,
     channel: prefaix.core.UpdateChannel,
-) -> Option<str> {
+    full_stable_only: bool,
+) -> Option<ResolvedRelease> {
     let marker = "href=\"https://github.com/$repo/releases/tag/"
     let pos: u64 = 0
     while pos < xml.len() {
-        let .Ok(link_start) = try xml.find_from("<link", pos) else { return .None }
-        let .Ok(link_end) = try xml.find_from(">", link_start) else { return .None }
-        let elem_v: view str = xml[link_start..link_end]
-        let elem = elem_v.to_owned()
-        if (try elem.find(marker)).ok() is .Some(m_idx) {
-            let tag_start = m_idx + marker.len()
-            if (try elem.find_from("\"", tag_start)).ok() is .Some(q_end) {
-                let tv: view str = elem[tag_start..q_end]
-                let tag = tv.to_owned()
-                if matches_channel_tag(tag, channel) {
-                    return .Some(tag)
+        let .Ok(entry_start) = try xml.find_from("<entry>", pos) else { break }
+        let .Ok(entry_end) = try xml.find_from("</entry>", entry_start) else { break }
+        let entry_v: view str = xml[entry_start..entry_end]
+        let entry = entry_v.to_owned()
+        let lpos: u64 = 0
+        while lpos < entry.len() {
+            let .Ok(link_start) = try entry.find_from("<link", lpos) else { break }
+            let .Ok(link_end) = try entry.find_from(">", link_start) else { break }
+            let elem_v: view str = entry[link_start..link_end]
+            let elem = elem_v.to_owned()
+            if (try elem.find(marker)).ok() is .Some(m_idx) {
+                let tag_start = m_idx + marker.len()
+                if (try elem.find_from("\"", tag_start)).ok() is .Some(q_end) {
+                    let tv: view str = elem[tag_start..q_end]
+                    let tag = tv.to_owned()
+                    if matches_channel_tag_filtered(tag, channel, full_stable_only) {
+                        return .Some(ResolvedRelease { tag, title: extract_atom_entry_title(entry) })
+                    }
                 }
             }
+            lpos = link_end + 1
         }
-        pos = link_end + 1
+        pos = entry_end + 8
     }
     .None
 }
 
-/// Extracts the first matching non-draft release tag from a GitHub `/releases` JSON array.
-pub fn pick_json_release_tag(
+/// Extracts the first matching non-draft release (tag + name) from a GitHub `/releases` JSON array.
+pub fn pick_json_release(
     json: str,
     channel: prefaix.core.UpdateChannel,
-) -> Option<str> {
+    full_stable_only: bool,
+) -> Option<ResolvedRelease> {
     let cur = std.json.Cursor.new(json)
     while (try cur.next_elem()).ok() is .Some(el_opt) {
         let .Some(el) = el_opt else { break }
         let is_draft = (try el.bool_or("draft", false)).ok() ?? false
         if is_draft { continue }
+        let is_pre = (try el.bool_or("prerelease", false)).ok() ?? false
+        if full_stable_only && is_pre { continue }
         let tag_opt = (try el.opt_str("tag_name")).ok() ?? .None
         if tag_opt is .Some(tag) {
-            if matches_channel_tag(tag, channel) {
-                return .Some(tag)
+            if matches_channel_tag_filtered(tag, channel, full_stable_only) {
+                let title = (try el.opt_str("name")).ok() ?? .None
+                return .Some(ResolvedRelease { tag, title })
             }
         }
     }
@@ -624,46 +716,98 @@ priv fn resolve_latest_redirect_tag(
     if is_versioned_release_tag(cand) { .Some(cand) } else { .None }
 }
 
-/// Resolves the newest published release tag for `channel`.
-/// Returns `.Ok(.Some(tag))` on match, `.Ok(.None)` if no release exists,
-/// or `.Err(reason)` if network / API lookup failed.
-priv fn resolve_channel_tag(
+/// Resolves the newest published release for `channel`.
+/// On the stable channel:
+/// - Full stable installations (`0.1.0`) prefer non-prerelease `vX.Y.Z` tags
+///   consistently across `curl` and `wget`, falling back to beta/RC prereleases
+///   only when no full release exists yet.
+/// - Prerelease installations (`0.2.0-beta.1`) consider both newer prereleases
+///   and full releases and pick whichever has the highest SemVer.
+priv fn resolve_channel_release(
     dl: DownloaderKind,
     repo: str,
     channel: prefaix.core.UpdateChannel,
+    current_version: str,
     env_entries: Vec<str>,
-) -> Result<Option<str>, str> needs { std.sys.Process } {
-    // 1. Stable channel: prefer github.com/releases/latest redirect (zero API rate limit).
-    if channel == .Stable {
-        if resolve_latest_redirect_tag(dl, repo, env_entries) is .Some(tag) {
-            return .Ok(.Some(tag))
+) -> Result<Option<ResolvedRelease>, str> needs { std.sys.Process } {
+    let track_prereleases = channel == .Stable && is_prerelease_stable_version(current_version)
+    let latest_redirect: Option<str> = if channel == .Stable {
+        resolve_latest_redirect_tag(dl, repo, env_entries)
+    } else {
+        .None
+    }
+
+    // On a full stable release, `/releases/latest` (non-prerelease) wins immediately.
+    if channel == .Stable && !track_prereleases {
+        if latest_redirect is .Some(tag) {
+            return .Ok(.Some(ResolvedRelease { tag: tag.clone(), title: .None }))
         }
     }
 
-    // 2. Check GitHub's public releases.atom feed (zero API rate limit; includes prereleases and canaries).
+    // Check GitHub's public releases.atom feed (zero API rate limit).
     let atom_url = "https://github.com/$repo/releases.atom"
+    let atom_fallback: Option<ResolvedRelease> = .None
     if fetch_https_text(dl, atom_url, false, env_entries) is .Ok(xml) {
-        if pick_atom_release_tag(xml, repo, channel) is .Some(tag) {
-            return .Ok(.Some(tag))
+        if channel == .Stable && !track_prereleases {
+            // Prefer a full non-prerelease stable tag if present (keeps wget consistent with curl).
+            if pick_atom_release(xml, repo, .Stable, true) is .Some(rel) {
+                return .Ok(.Some(rel))
+            }
+            atom_fallback = pick_atom_release(xml, repo, .Stable, false)
+        } else if pick_atom_release(xml, repo, channel, false) is .Some(rel) {
+            if track_prereleases {
+                if latest_redirect is .Some(lt) {
+                    let best = higher_versioned_tag(rel.tag, lt)
+                    return .Ok(.Some(ResolvedRelease { tag: best, title: .None }))
+                }
+            }
+            return .Ok(.Some(rel))
         }
     }
 
-    // 3. Fall back to paginated GitHub Releases API (up to 1,000 releases).
+    // Fall back to paginated GitHub Releases API (up to 1,000 releases).
+    let api_fallback: Option<ResolvedRelease> = .None
     let page: u64 = 1
     while page <= 10 {
         let api_url = "https://api.github.com/repos/$repo/releases?per_page=100&page=$page"
         match fetch_https_text(dl, api_url, true, env_entries) {
             .Ok(json) => {
-                if pick_json_release_tag(json, channel) is .Some(tag) {
-                    return .Ok(.Some(tag))
+                if channel == .Stable && !track_prereleases {
+                    if pick_json_release(json, .Stable, true) is .Some(rel) {
+                        return .Ok(.Some(rel))
+                    }
+                    if api_fallback is .None {
+                        api_fallback = pick_json_release(json, .Stable, false)
+                    }
+                } else if pick_json_release(json, channel, false) is .Some(rel) {
+                    if track_prereleases {
+                        if latest_redirect is .Some(lt) {
+                            let best = higher_versioned_tag(rel.tag, lt)
+                            return .Ok(.Some(ResolvedRelease { tag: best, title: .None }))
+                        }
+                    }
+                    return .Ok(.Some(rel))
                 }
                 if !json_array_has_elements(json) {
-                    return .Ok(.None)
+                    break
                 }
             }
-            .Err(reason) => return .Err(reason)
+            .Err(reason) => {
+                if atom_fallback is .Some(rel) { return .Ok(.Some(rel.clone())) }
+                if api_fallback is .Some(rel) { return .Ok(.Some(rel.clone())) }
+                if latest_redirect is .Some(lt) {
+                    return .Ok(.Some(ResolvedRelease { tag: lt.clone(), title: .None }))
+                }
+                return .Err(reason)
+            }
         }
         page += 1
+    }
+
+    if atom_fallback is .Some(rel) { return .Ok(.Some(rel.clone())) }
+    if api_fallback is .Some(rel) { return .Ok(.Some(rel.clone())) }
+    if latest_redirect is .Some(lt) {
+        return .Ok(.Some(ResolvedRelease { tag: lt.clone(), title: .None }))
     }
     .Ok(.None)
 }
@@ -898,10 +1042,10 @@ pub fn run_update_cmd(
     }
 
     let explicit_pin = explicit_tag is .Some(_)
-    let target_tag = match explicit_tag {
-        .Some(t) => t.clone()
-        .None => match resolve_channel_tag(dl, repo, effective_channel, env_entries) {
-            .Ok(.Some(t)) => t
+    let target_release = match explicit_tag {
+        .Some(t) => ResolvedRelease { tag: t.clone(), title: .None }
+        .None => match resolve_channel_release(dl, repo, effective_channel, version, env_entries) {
+            .Ok(.Some(rel)) => rel
             .Ok(.None) => {
                 err_str("prefaix update: no published release found on the ${effective_channel.as_str()} channel for $repo.\n")
                 return prefaix.core.EXIT_AGENT_ERROR
@@ -913,8 +1057,9 @@ pub fn run_update_cmd(
             }
         }
     }
+    let target_tag = target_release.tag.clone()
 
-    let cmp = compare_version_to_tag(version, target_tag, effective_channel)
+    let cmp = compare_version_to_release(version, target_release, effective_channel)
 
     if check_only {
         match cmp {
@@ -923,7 +1068,9 @@ pub fn run_update_cmd(
             .ChannelSwitch => {
                 let cur_ch = infer_channel_from_version(version)
                 out_str("Channel switch available: ${cur_ch.as_str()} ($version) -> ${effective_channel.as_str()} ($target_tag)\n")
-                if cli_channel is .Some(_) {
+                if explicit_pin {
+                    out_str("Run `prefaix update --version $target_tag` to switch.\n")
+                } else if cli_channel is .Some(_) {
                     out_str("Run `prefaix update --channel ${effective_channel.as_str()}` to switch.\n")
                 } else {
                     out_str("Run `prefaix update` to switch.\n")
@@ -931,7 +1078,13 @@ pub fn run_update_cmd(
             }
             .UpdateAvailable => {
                 out_str("Update available (${effective_channel.as_str()} channel): $version -> $target_tag\n")
-                out_str("Run `prefaix update` to install.\n")
+                if explicit_pin {
+                    out_str("Run `prefaix update --version $target_tag` to install.\n")
+                } else if cli_channel is .Some(_) {
+                    out_str("Run `prefaix update --channel ${effective_channel.as_str()}` to install.\n")
+                } else {
+                    out_str("Run `prefaix update` to install.\n")
+                }
             }
         }
         return prefaix.core.EXIT_OK
