@@ -93,5 +93,5 @@ test "init_shell generates zsh, fish, and bash scripts" {
     assert f.contains("__prefaix_accept_line")
     let b = init_shell(.Bash, cfg, paths)?
     assert b.contains("__prefaix_dispatch")
-    assert b.contains("if [[ $$line == :* ]]; then __prefaix_run \"$$line\"")
+    assert b.contains("if [[ $$line == :[[:alpha:]?/]* ]]; then __prefaix_run \"$$line\"")
 }

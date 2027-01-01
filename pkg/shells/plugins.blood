@@ -367,7 +367,7 @@ pfx() {
   local line
   if (( $# )); then line="$*"; else IFS= read -e -r -p ': ' line || return; fi
   READLINE_LINE=''
-  if [[ $line == :* ]]; then __prefaix_run "$line"; else __prefaix_run ": $line"; fi
+  if [[ $line == :[[:alpha:]?/]* ]]; then __prefaix_run "$line"; else __prefaix_run ": $line"; fi
   [[ -z $READLINE_LINE ]] || printf '%s\n' "$READLINE_LINE"
 }
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
