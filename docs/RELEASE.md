@@ -24,11 +24,15 @@ Future changes use PRs and must satisfy the check. This completes the required-
 checks gate, not human acceptance or publishing approval. Earlier unprotected-
 main observations are historical.
 
-`prefaix.dev` did not resolve in the implementation environment. Its placeholder
-is prepared in `site/index.html`, with a direct link to the README and no build
-step or external assets. Deploy the `site` directory to the approved static host
-and connect the domain as part of release preparation. Deployment and live
-verification still need approval before release.
+The `prefaix.dev` landing page lives in `site/`. Open `site/index.html` locally
+to preview it. The page links to the README and needs no build or external
+assets. The shell examples are illustrative and never contact a model.
+The site is configured in `cloudflare.config.ts` for
+[Cloudflare Workers Static Assets](https://developers.cloudflare.com/workers/static-assets/)
+(`cf deploy site`), serving `prefaix.dev` and `www.prefaix.dev` with
+`workers.dev` and preview URLs disabled. It is deployed behind a Cloudflare
+Access application (`Prefaix — Private preview`) restricted to Allan; removing
+the Access gate for public launch still needs approval before release.
 
 Allan explicitly allowlisted Node major 26 for daemon idle RSS. Its measured
 overrun of the <60 MB target (60,000,000 bytes, or 57.22MiB) is now an approved
@@ -67,5 +71,5 @@ its `v0.1.0` tag. These are release actions and require the same approval.
 The workflow publishes, installs the exact registry version into a clean
 prefix, checks the CLI and all init outputs, and creates a GitHub release from
 `docs/releases/0.1.0.md`. Inspect the npm provenance and complete the README
-walkthrough on a clean machine. Confirm that the prefaix.dev placeholder links
+walkthrough on a clean machine. Confirm that the prefaix.dev landing page links
 to the README. Record URLs and results before closing M3.

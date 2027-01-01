@@ -1083,7 +1083,7 @@ GitHub Actions matrix `{ubuntu-latest, macos-latest} × {node 22, node 24}`:
 ## 13. Distribution
 
 - `npm i -g @miraiforge/prefaix`, then `prefaix init <shell>` in the rc. `prefaix setup` (M3) appends that line interactively, with a backup and an idempotent marker.
-- Later: a Homebrew tap (`miraiforge/tap/prefaix`), a fisher-compatible repo layout for fish users, and prefaix.dev (Cloudflare Pages) with docs, install, and a Forge migration table.
+- Later: a Homebrew tap (`miraiforge/tap/prefaix`), a fisher-compatible repo layout for fish users, and prefaix.dev (Cloudflare Workers Static Assets) with docs, install, and a Forge migration table.
 - Versioning is semver. The protocol `v` bumps only on breaking wire changes. The first public release is `0.1.0` after the M3 gate. **Nothing is published before then** (`"private": true` stays until then).
 
 ---
