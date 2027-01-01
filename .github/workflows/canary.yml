@@ -1,0 +1,197 @@
+name: Canary Nightly
+
+on:
+  schedule:
+    # Daily at 05:00 UTC (midnight EST). Skips automatically if main is unchanged.
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Publish canary even if main has no new commits since the last canary"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canary-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Check whether main changed since last canary
+    runs-on: ubuntu-latest
+    outputs:
+      should_publish: ${{ steps.check.outputs.should_publish }}
+      target_sha: ${{ steps.check.outputs.target_sha }}
+      version_string: ${{ steps.check.outputs.version_string }}
+      build_date: ${{ steps.check.outputs.build_date }}
+      last_canary_sha: ${{ steps.check.outputs.last_canary_sha }}
+      prev_version_tag: ${{ steps.check.outputs.prev_version_tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Resolve canary plan
+        id: check
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "Canary releases must run from main (got ${GITHUB_REF})." >&2
+            exit 1
+          fi
+
+          last_sha=""
+          ref_json="$(gh api "repos/${GH_REPO}/git/ref/tags/canary" 2>/dev/null || true)"
+          if [ -n "$ref_json" ]; then
+            obj_type="$(printf '%s' "$ref_json" | jq -r '.object.type // empty')"
+            obj_sha="$(printf '%s' "$ref_json" | jq -r '.object.sha // empty')"
+            if [ "$obj_type" = "tag" ] && [ -n "$obj_sha" ]; then
+              last_sha="$(gh api "repos/${GH_REPO}/git/tags/${obj_sha}" --jq '.object.sha' 2>/dev/null || true)"
+            else
+              last_sha="$obj_sha"
+            fi
+          fi
+
+          release_exists="false"
+          if gh release view canary --repo "$GH_REPO" >/dev/null 2>&1; then
+            release_exists="true"
+          fi
+
+          if [ "$FORCE" != "true" ] && [ "$release_exists" = "true" ] && [ "$last_sha" = "$TARGET_SHA" ]; then
+            echo "Canary is already up to date at ${TARGET_SHA}; skipping nightly publish."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          base_ver="$(sed -n 's/^pub const VERSION: str = "\([^"]*\)"$/\1/p' app/prefaix/main.blood | head -n 1)"
+          base_ver="${base_ver%%-*}"
+          base_ver="${base_ver%%+*}"
+          if ! printf '%s' "$base_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Could not read base semver from app/prefaix/main.blood: '${base_ver}'" >&2
+            exit 1
+          fi
+
+          build_date="$(date -u +%Y%m%d)"
+          short_sha="$(printf '%s' "$TARGET_SHA" | cut -c1-7)"
+          version_string="${base_ver}-canary.${build_date}+${short_sha}"
+
+          prev_version_tag="$(gh api "repos/${GH_REPO}/releases?per_page=30" --jq '[.[] | select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+")))][0].tag_name // empty' 2>/dev/null || true)"
+
+          {
+            echo "should_publish=true"
+            echo "target_sha=${TARGET_SHA}"
+            echo "version_string=${version_string}"
+            echo "build_date=${build_date}"
+            echo "last_canary_sha=${last_sha}"
+            echo "prev_version_tag=${prev_version_tag}"
+          } >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: plan
+    if: needs.plan.outputs.should_publish == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [plan, verify]
+    if: needs.plan.outputs.should_publish == 'true'
+    uses: ./.github/workflows/build-release-assets.yml
+    with:
+      tag: canary
+      version_string: ${{ needs.plan.outputs.version_string }}
+      ref: ${{ needs.plan.outputs.target_sha }}
+
+  publish-canary:
+    name: Publish rolling canary release
+    needs: [plan, build]
+    if: needs.plan.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Update canary tag and publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+          VERSION_STRING: ${{ needs.plan.outputs.version_string }}
+          LAST_CANARY_SHA: ${{ needs.plan.outputs.last_canary_sha }}
+          PREV_VERSION_TAG: ${{ needs.plan.outputs.prev_version_tag }}
+        run: |
+          cd release-assets
+          cat prefaix-canary-*.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+          if gh api "repos/${GH_REPO}/git/ref/tags/canary" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/canary" \
+              -f sha="$TARGET_SHA" \
+              -F force=true >/dev/null
+          else
+            gh api -X POST "repos/${GH_REPO}/git/refs" \
+              -f ref="refs/tags/canary" \
+              -f sha="$TARGET_SHA" >/dev/null
+          fi
+
+          built_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            echo "Automated nightly canary build from \`main\`."
+            echo ""
+            echo "- **Version:** \`${VERSION_STRING}\`"
+            echo "- **Commit:** \`${TARGET_SHA}\`"
+            echo "- **Built:** ${built_at}"
+            if [ -n "$PREV_VERSION_TAG" ]; then
+              echo "- **Changes since ${PREV_VERSION_TAG}:** https://github.com/${GH_REPO}/compare/${PREV_VERSION_TAG}...${TARGET_SHA}"
+            elif [ -n "$LAST_CANARY_SHA" ] && [ "$LAST_CANARY_SHA" != "$TARGET_SHA" ]; then
+              echo "- **Changes since previous canary:** https://github.com/${GH_REPO}/compare/${LAST_CANARY_SHA}...${TARGET_SHA}"
+            fi
+            echo ""
+            echo "## Install canary"
+            echo ""
+            echo '```sh'
+            echo "curl -fsSL https://raw.githubusercontent.com/${GH_REPO}/main/scripts/install.sh | sh -s -- --canary"
+            echo '```'
+            echo ""
+            echo '```powershell'
+            echo "\$env:PREFAIX_CHANNEL = 'canary'; irm https://raw.githubusercontent.com/${GH_REPO}/main/scripts/install.ps1 | iex"
+            echo '```'
+          } > notes.md
+
+          title="prefaix canary (${VERSION_STRING})"
+          if gh release view canary --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload canary prefaix-canary-*.tar.gz \
+              --repo "$GH_REPO" \
+              --clobber
+            gh release upload canary SHA256SUMS.txt \
+              --repo "$GH_REPO" \
+              --clobber
+            gh release edit canary \
+              --repo "$GH_REPO" \
+              --target "$TARGET_SHA" \
+              --title "$title" \
+              --notes-file notes.md \
+              --prerelease \
+              --latest=false
+          else
+            gh release create canary \
+              prefaix-canary-*.tar.gz SHA256SUMS.txt \
+              --repo "$GH_REPO" \
+              --target "$TARGET_SHA" \
+              --title "$title" \
+              --notes-file notes.md \
+              --prerelease \
+              --latest=false
+          fi

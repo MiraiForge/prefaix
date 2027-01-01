@@ -78,9 +78,11 @@ sentence-style subject, such as `Document prefaix agent conventions.` Keep each
 commit focused; explain non-obvious rationale and validation in the body. Follow
 the Session Completion protocol below for commit and push authority.
 
-**Never publish without Allan's explicit approval.** Creating a release tag or
-triggering a publish workflow is part of the release action; implementation work
-alone does not authorize it.
+**Never publish a versioned release without Allan's explicit approval.**
+Creating a `v*` release tag or triggering `.github/workflows/release.yml` is a
+release action; implementation work alone does not authorize it. Rolling
+`canary` nightlies are published automatically from `main` by
+`.github/workflows/canary.yml`.
 
 ## Non-Interactive Shell Commands
 
