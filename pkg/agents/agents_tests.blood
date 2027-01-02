@@ -61,6 +61,31 @@ test "FakeSession abort settles with Aborted and frees session" {
     assert !s.state().busy
 }
 
+test "FakeSession honors pacing_ms and settles aborts immediately" {
+    let s = FakeSession.new(
+        "s-pace",
+        prefaix.core.OpenOptions { root: "/tmp", env: Map.new() },
+        "hello",
+        .None,
+    )
+    s.pacing_ms = 200
+    s.start_prompt(prefaix.core.PromptInput { text: "hi", context: test_context() })?
+
+    // First step emits immediately and schedules the next step 200ms later.
+    let e0 = s.poll_events_at(1000)
+    assert e0.len() == 1 && e0[0] == .TurnStart
+    // Polling before 1200ms yields nothing.
+    assert s.poll_events_at(1150).is_empty()
+    // Polling at 1200ms advances to the next step.
+    let e1 = s.poll_events_at(1200)
+    assert e1.len() == 1 && (e1[0] is .TextDelta { .. })
+
+    // Aborts bypass pacing immediately.
+    s.abort()
+    let ab = s.poll_events_at(1210)
+    assert ab.len() == 1 && ab[0] == .Settled { stop_reason: .Aborted, error: .None }
+}
+
 test "Registry.Layer satisfies AgentDriver contract end-to-end" {
     let config = prefaix.core.default_config()
     config.agent.backend = .Fake

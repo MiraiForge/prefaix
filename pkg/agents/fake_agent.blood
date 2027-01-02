@@ -62,6 +62,8 @@ pub struct FakeSession {
     pub context_pct: f64
     pub scenario_name: str
     pub command_proposal: Option<str>
+    pub pacing_ms: u64
+    pub next_step_at_ms: u64
     pub closed: bool
     pub busy: bool
     pub aborted: bool
@@ -95,6 +97,8 @@ pub fn FakeSession.new(
         context_pct: 0.0,
         scenario_name: scenario_name.clone(),
         command_proposal: command_proposal.clone(),
+        pacing_ms: 0,
+        next_step_at_ms: 0,
         closed: false,
         busy: false,
         aborted: false,
@@ -141,6 +145,7 @@ pub fn FakeSession.start_prompt(mut s: FakeSession, input: prefaix.core.PromptIn
         s.steps = scenario_steps(s.scenario_name)?
     }
     s.step_idx = 0
+    s.next_step_at_ms = 0
 }
 
 priv fn record_event(mut s: FakeSession, ev: prefaix.core.AgentEvent) {
@@ -175,8 +180,14 @@ priv fn record_event(mut s: FakeSession, ev: prefaix.core.AgentEvent) {
     }
 }
 
-/// Advances the scripted fake turn by one step (or settles on abort / completion).
+/// Advances the scripted fake turn by one step without pacing delay.
 pub fn FakeSession.poll_events(mut s: FakeSession) -> Vec<prefaix.core.AgentEvent> {
+    s.poll_events_at(0)
+}
+
+/// Advances the scripted fake turn by one step, honoring `pacing_ms` when `now_ms > 0`
+/// (except aborts, which settle immediately).
+pub fn FakeSession.poll_events_at(mut s: FakeSession, now_ms: u64) -> Vec<prefaix.core.AgentEvent> {
     if !s.busy {
         return []
     }
@@ -184,6 +195,9 @@ pub fn FakeSession.poll_events(mut s: FakeSession) -> Vec<prefaix.core.AgentEven
         let ev = prefaix.core.AgentEvent.Settled { stop_reason: .Aborted }
         record_event(mut s, ev)
         return [ev]
+    }
+    if s.pacing_ms > 0 && now_ms > 0 && s.next_step_at_ms > 0 && now_ms < s.next_step_at_ms {
+        return []
     }
     if s.step_idx < s.steps.len() {
         let step = s.steps[s.step_idx].clone()
@@ -200,6 +214,9 @@ pub fn FakeSession.poll_events(mut s: FakeSession) -> Vec<prefaix.core.AgentEven
                 }
                 s.pending_ui = .None
                 s.step_idx += 1
+                if s.pacing_ms > 0 && now_ms > 0 {
+                    s.next_step_at_ms = now_ms + s.pacing_ms
+                }
                 let out: Vec<prefaix.core.AgentEvent> = []
                 if into is .Some(spec) {
                     let ans_s = answer_text(ans)
@@ -217,6 +234,9 @@ pub fn FakeSession.poll_events(mut s: FakeSession) -> Vec<prefaix.core.AgentEven
             }
             .Event { event } => {
                 s.step_idx += 1
+                if s.pacing_ms > 0 && now_ms > 0 {
+                    s.next_step_at_ms = now_ms + s.pacing_ms
+                }
                 if event is .Usage { .. } { s.saw_usage = true }
                 record_event(mut s, event)
                 return [event]
