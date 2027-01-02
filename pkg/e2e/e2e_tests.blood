@@ -490,6 +490,33 @@ test "e2e: zsh, fish, bash setup and uninstall round-trip" {
             assert r3.stdout.contains("prefaix init")
             assert !r3.stdout.contains(bin_dir)
 
+            // An older block without the PATH line is repaired in place. A file that can't run doesn't count as prefaix.
+            let init_line = match sh {
+                .Fish => "prefaix init fish | source"
+                .Zsh | .Bash => "eval \"$$(prefaix init ${sh.as_str()})\""
+            }
+            let old_block = "# >>> prefaix init >>>\n$init_line\n# <<< prefaix init <<<\n"
+            let _ = (try std.sys.write_text(rc_path, "# user header\n$old_block# user footer\n")).ok()
+            let _ = (try std.sys.write_text(std.path.join(tmp, "prefaix"), "not a program\n")).ok()
+            let off_path: Vec<str> = env_entries.clone()
+            off_path.push("PATH=/usr/bin:$tmp")
+            for expected in ["Installed prefaix", "already installed"] {
+                let repair_cmd = std.sys.Command {
+                    program: bin.clone(),
+                    args: ["setup", "--shell", sh.as_str(), "--yes"],
+                    cwd: tmp.clone(),
+                    env: .Some(off_path.clone()),
+                    stdout: std.sys.Stream.Capture,
+                    stderr: std.sys.Stream.Capture,
+                    timeout_ns: 5_000_000_000,
+                }
+                let r4 = std.sys.Process.run(repair_cmd)?
+                assert r4.status == .Code { code: 0u8 }
+                assert r4.stdout.contains(expected)
+                let repaired = (try std.sys.Fs.read_text(rc_path)).ok() ?? ""
+                assert repaired == "# user header\n# >>> prefaix init >>>\n$path_line\n$init_line\n# <<< prefaix init <<<\n# user footer\n"
+            }
+
             let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
         }
     }

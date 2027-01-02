@@ -84,12 +84,13 @@ priv fn is_setup_path_line(line: str) -> bool {
     (line.starts_with("export PATH=\"") && line.ends_with(":$$PATH\"")) || line.starts_with("fish_add_path --global \"")
 }
 
-/// The directory of this binary when no PATH entry has a prefaix, so new shells could not find it.
+/// The directory of this binary when no PATH entry has a runnable prefaix, so new shells could not find it.
 priv fn dir_missing_from_path(env: Map<str, str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     let path = match env.get_view("PATH") { .Some(v) => v.to_owned(), .None => "" }
     for entry in path.split(":") {
-        if entry.starts_with("/") && ((try std.sys.Fs.exists(std.path.join(entry, "prefaix"))).ok() ?? false) {
-            return .None
+        if !entry.starts_with("/") { continue }
+        if (try std.sys.Fs.stat(std.path.join(entry, "prefaix"))).ok() is .Some(st) {
+            if st.kind == .File && (st.mode & 0o111u16) != 0u16 { return .None }
         }
     }
     let .Ok(self_bin) = try std.sys.Process.self_path() else { return .None }
@@ -124,6 +125,17 @@ priv fn count_occurrences(text: str, needle: str) -> u64 {
     count
 }
 
+/// The PATH line inside an existing managed block.
+priv fn installed_path_line(text: str) -> Option<str> {
+    let inside = false
+    for line in text.lines() {
+        if line == SETUP_START { inside = true }
+        else if line == SETUP_END { inside = false }
+        else if inside && is_setup_path_line(line) { return .Some(line.clone()) }
+    }
+    .None
+}
+
 pub fn remove_setup_block(text: str, shell: prefaix.core.ShellKind) -> str fails { prefaix.core.PrefaixError } {
     let starts = count_occurrences(text, SETUP_START)
     let ends = count_occurrences(text, SETUP_END)
@@ -131,13 +143,7 @@ pub fn remove_setup_block(text: str, shell: prefaix.core.ShellKind) -> str fails
     if starts != 1 || ends != 1 {
         fail prefaix.core.PrefaixError.new(.Usage, "The prefaix rc markers are incomplete or duplicated. Repair the marked block manually first.")
     }
-    let path_line: Option<str> = .None
-    let inside = false
-    for line in text.lines() {
-        if line == SETUP_START { inside = true }
-        else if line == SETUP_END { inside = false }
-        else if inside && is_setup_path_line(line) { path_line = .Some(line.clone()) }
-    }
+    let path_line = installed_path_line(text)
     let opts: Vec<bool> = [false, true]
     for joined in opts {
         let block = setup_block(shell, joined, path_line)
@@ -301,13 +307,6 @@ Add this line to the first existing file among ~/.bash_profile, ~/.bash_login, a
 "#)
     }
 
-    if (uninstall && removed == before_text) || (!uninstall && removed != before_text) {
-        out_str(if uninstall { "prefaix is not installed in this rc file.\n" } else { "prefaix is already installed in this rc file.\n" })
-        return prefaix.core.EXIT_OK
-    }
-
-    let needs_sep = !before_text.is_empty() && !before_text.ends_with("\n")
-    let sep = if needs_sep { "\n" } else { "" }
     let path_line: Option<str> = .None
     if !uninstall {
         if dir_missing_from_path(env) is .Some(dir) {
@@ -317,8 +316,30 @@ Add this line to the first existing file among ~/.bash_profile, ~/.bash_login, a
             }
         }
     }
+    // An existing block from before the PATH line, or from another directory, gets the line new shells need.
+    let installed_line = installed_path_line(before_text)
+    let repair = !uninstall && removed != before_text && path_line is .Some(_) && path_line != installed_line
+
+    if !repair && ((uninstall && removed == before_text) || (!uninstall && removed != before_text)) {
+        out_str(if uninstall { "prefaix is not installed in this rc file.\n" } else { "prefaix is already installed in this rc file.\n" })
+        return prefaix.core.EXIT_OK
+    }
+
+    let needs_sep = !before_text.is_empty() && !before_text.ends_with("\n")
+    let sep = if needs_sep { "\n" } else { "" }
     let block = setup_block(shell, needs_sep, path_line)
-    let after_text = if uninstall { removed.clone() } else { "$before_text$sep$block" }
+    let after_text = if uninstall {
+        removed.clone()
+    } else if repair {
+        let fixed = before_text.clone()
+        let opts: Vec<bool> = [false, true]
+        for joined in opts {
+            fixed = fixed.replace(setup_block(shell, joined, installed_line), setup_block(shell, joined, path_line))
+        }
+        fixed
+    } else {
+        "$before_text$sep$block"
+    }
 
     let changed_block = if uninstall {
         let s_idx = (try before_text.find(SETUP_START)).ok() ?? 0
@@ -326,11 +347,14 @@ Add this line to the first existing file among ~/.bash_profile, ~/.bash_login, a
         let end_clamped = if e_idx <= before_text.len() { e_idx } else { before_text.len() }
         let v: view str = before_text[s_idx..end_clamped]
         v.to_owned()
+    } else if repair {
+        path_line ?? ""
     } else {
         block.trim()
     }
 
     out_str("--- \"$file\"\n+++ \"$file\"\n@@ prefaix $action @@\n")
+    if repair && installed_line is .Some(old) { out_str("-$old\n") }
     let prefix = if uninstall { "-" } else { "+" }
     for line in changed_block.lines() {
         out_str("$prefix$line\n")

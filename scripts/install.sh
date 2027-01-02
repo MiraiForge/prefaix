@@ -560,6 +560,24 @@ resolve_canary_tag() {
   printf '%s\n' "$_tag"
 }
 
+# A verified download can still be unable to start here: the Linux builds need
+# glibc 2.34 or newer. Checked from the install directory, since the temporary
+# one may not allow execution, and before replacing a working install.
+check_binary_runs() {
+  if _run_error="$("$1" --version 2>&1)"; then
+    return 0
+  fi
+  if [ "$PLATFORM_OS" = "Linux" ] && ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+    die "The prebuilt prefaix binary cannot run on this system. It needs glibc, and this distribution uses musl (Alpine and similar are not supported yet). Nothing was installed."
+  fi
+  case "$_run_error" in
+    *GLIBC_*)
+      die "The prebuilt prefaix binary cannot run on this system. It needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35, or later). Nothing was installed."
+      ;;
+  esac
+  die "The prebuilt prefaix binary cannot run from ${INSTALL_DIR}. Nothing was installed. The system reported: ${_run_error:-no error message}"
+}
+
 install_binary() {
   _src_bin="$1"
   [ -f "$_src_bin" ] || die "Expected binary at ${_src_bin}"
@@ -574,24 +592,11 @@ install_binary() {
     die "Permission denied writing to ${INSTALL_DIR}. Re-run with sudo or pass --dir \"\$HOME/.local/bin\"."
   fi
   chmod 0755 "$STAGE_BIN"
+  if [ "${2:-}" = "prebuilt" ]; then
+    check_binary_runs "$STAGE_BIN"
+  fi
   mv -f "$STAGE_BIN" "${INSTALL_DIR}/prefaix"
   STAGE_BIN=""
-}
-
-# A verified download can still be unable to start here: the Linux builds need
-# glibc 2.34 or newer. Find out before replacing a working install.
-check_binary_runs() {
-  chmod 0755 "$1"
-  if "$1" --version >/dev/null 2>&1; then
-    return 0
-  fi
-  if [ "$PLATFORM_OS" = "Linux" ]; then
-    if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
-      die "The prebuilt prefaix binary cannot run on this system. It needs glibc, and this distribution uses musl (Alpine and similar are not supported yet). Nothing was installed."
-    fi
-    die "The prebuilt prefaix binary cannot run on this system. It needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35, or later). Nothing was installed."
-  fi
-  die "The prebuilt prefaix binary cannot run on this system. Nothing was installed."
 }
 
 install_from_release() {
@@ -632,8 +637,7 @@ install_from_release() {
     die "Release archive ${_archive} did not contain a prefaix binary."
   fi
 
-  check_binary_runs "${TMP_DIR}/extract/prefaix"
-  install_binary "${TMP_DIR}/extract/prefaix"
+  install_binary "${TMP_DIR}/extract/prefaix" prebuilt
   INSTALLED_SOURCE="release ${_tag}"
   return 0
 }
