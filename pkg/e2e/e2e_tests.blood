@@ -533,7 +533,8 @@ test "e2e: zsh, fish, bash setup and uninstall round-trip" {
                 stderr: std.sys.Stream.Capture,
                 timeout_ns: 5_000_000_000,
             }
-            assert (try std.sys.Process.run(edited_cmd)).is_err()
+            let refused: Option<std.sys.Output> = try std.sys.Process.run(edited_cmd)
+            assert refused is .None
             assert ((try std.sys.Fs.read_text(rc_path)).ok() ?? "") == edited
 
             let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
