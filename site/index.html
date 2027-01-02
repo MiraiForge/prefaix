@@ -8,11 +8,13 @@
     <title>Prefaix — A coding agent in your shell</title>
     <link rel="stylesheet" href="style.css" />
     <script src="page.js" defer></script>
+    <script src="valley.js" defer></script>
   </head>
   <body id="top">
     <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
       <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13" /></symbol>
       <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2" /><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1" /></symbol>
+      <symbol id="check" viewBox="0 0 24 24"><path pathLength="1" d="m4.5 12.5 5 5 10-11" /></symbol>
       <symbol id="prompt" viewBox="0 0 24 24"><path d="m5 5 7 7-7 7" /></symbol>
     </svg>
     <a class="skip" href="#setup">Skip to setup</a>
@@ -31,8 +33,9 @@
     <main>
       <section class="hero" aria-labelledby="title">
         <h1 id="title">A coding agent <br />in your shell</h1>
-        <p>Type <kbd>:</kbd> and a space to talk to <a href="https://pi.dev">pi</a> from your usual prompt.<br /> Prefaix streams the answer right there in zsh, fish, or bash.</p>
+        <p>Type <kbd>:</kbd> and a space to talk to <a href="https://pi.dev">pi</a> from your usual prompt.<br /> Prefaix streams the answer right there in zsh, fish, or bash. <span class="agents">Pi is the only supported agent for now. More integrations are planned.</span></p>
         <div class="actions">
+          <div class="valley" aria-hidden="true"></div>
           <a class="button primary" href="#setup">Get started <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v17m-7-7 7 7 7-7" /></svg></a>
           <a class="button" href="https://github.com/MiraiForge/prefaix#readme"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14" /></svg>Read the docs</a>
         </div>
@@ -50,18 +53,18 @@
               <p><svg aria-hidden="true"><use href="#prompt" /></svg>git status --short</p>
               <samp> <em>M</em> src/auth.ts<br /> <em>M</em> tests/auth.test.ts</samp>
               <p><svg aria-hidden="true"><use href="#prompt" /></svg><b>:</b> what changed in the auth code?</p>
-              <samp>Expired tokens now return <strong>401</strong> instead of <strong>500</strong>.<br />There’s a new test for that case in <strong>tests/auth.test.ts</strong>.</samp>
+              <samp data-agent>Expired tokens now return <strong>401</strong> instead of <strong>500</strong>.<br />There’s a new test for that case in <strong>tests/auth.test.ts</strong>.</samp>
               <p><svg aria-hidden="true"><use href="#prompt" /></svg><span class="cursor"></span></p>
             </div>
             <div id="suggest" aria-hidden="true">
               <p><svg aria-hidden="true"><use href="#prompt" /></svg><b>:suggest</b> list files changed in the last commit</p>
-              <p><svg aria-hidden="true"><use href="#prompt" /></svg>git diff --name-only HEAD~1 HEAD<span class="cursor"></span></p>
+              <p data-agent><svg aria-hidden="true"><use href="#prompt" /></svg>git diff --name-only HEAD~1 HEAD<span class="cursor"></span></p>
               <p class="note">The suggestion is in your shell’s input line. Edit it, press Enter to run it, or clear it with Ctrl+C.</p>
             </div>
             <div id="commit" aria-hidden="true">
               <p><svg aria-hidden="true"><use href="#prompt" /></svg>git add src/auth.ts tests/auth.test.ts</p>
               <p><svg aria-hidden="true"><use href="#prompt" /></svg><b>:commit</b></p>
-              <p><svg aria-hidden="true"><use href="#prompt" /></svg>git commit -m <strong>'Return 401 for expired tokens.'</strong><span class="cursor"></span></p>
+              <p data-agent><svg aria-hidden="true"><use href="#prompt" /></svg>git commit -m <strong>'Return 401 for expired tokens.'</strong><span class="cursor"></span></p>
               <p class="note">Prefaix sends the staged diff to your model. Review the draft before pressing Enter to commit.</p>
             </div>
           </div>
@@ -71,7 +74,7 @@
             <button aria-controls="commit" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5"/><path d="M2 12h5m10 0h5" /></svg>Draft a commit</button>
           </div>
         </div>
-        <p class="license">Free and open source <span>·</span> <a href="https://github.com/MiraiForge/prefaix/blob/main/LICENSE">Apache 2.0</a></p>
+        <p class="license">Free and open source <span>·</span> <a href="https://github.com/MiraiForge/prefaix/blob/main/LICENSE">Apache 2.0</a> <span id="scenery" hidden><span>·</span> <button type="button">Pause scenery</button></span></p>
       </section>
 
       <section class="guide" id="setup">
