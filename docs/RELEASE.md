@@ -30,9 +30,9 @@ assets. The shell examples are illustrative and never contact a model.
 The site is configured in `cloudflare.config.ts` for
 [Cloudflare Workers Static Assets](https://developers.cloudflare.com/workers/static-assets/)
 (`cf deploy site`), serving `prefaix.dev` and `www.prefaix.dev` with
-`workers.dev` and preview URLs disabled. It is deployed behind a Cloudflare
-Access application (`Prefaix — Private preview`) restricted to Allan; removing
-the Access gate for public launch still needs approval before release.
+`workers.dev` and preview URLs disabled. The site is public: Allan approved
+removing its Cloudflare Access gate (`Prefaix — Private preview`) on 2027-01-01.
+That approval covers the landing page only, not a versioned release.
 
 Allan explicitly allowlisted Node major 26 for daemon idle RSS. Its measured
 overrun of the <60 MB target (60,000,000 bytes, or 57.22MiB) is now an approved
