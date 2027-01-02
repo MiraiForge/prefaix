@@ -80,8 +80,17 @@ pub fn setup_path_line(shell: prefaix.core.ShellKind, dir: str, home: str) -> Op
     })
 }
 
+/// Whether setup wrote this line: one quoted directory and nothing else. An edited line belongs to the user.
 priv fn is_setup_path_line(line: str) -> bool {
-    (line.starts_with("export PATH=\"") && line.ends_with(":$$PATH\"")) || line.starts_with("fish_add_path --global \"")
+    let forms: Vec<(str, str)> = [("export PATH=\"", ":$$PATH\""), ("fish_add_path --global \"", "\"")]
+    for (head, tail) in forms {
+        if line.starts_with(head) && line.ends_with(tail) && line.len() > head.len() + tail.len() {
+            let v: view str = line[head.len()..(line.len() - tail.len())]
+            let dir = v.to_owned()
+            return !dir.contains(":") && !dir.contains("\"")
+        }
+    }
+    false
 }
 
 /// The directory of this binary when no PATH entry has a runnable prefaix, so new shells could not find it.

@@ -517,6 +517,25 @@ test "e2e: zsh, fish, bash setup and uninstall round-trip" {
                 assert repaired == "# user header\n# >>> prefaix init >>>\n$path_line\n$init_line\n# <<< prefaix init <<<\n# user footer\n"
             }
 
+            // A PATH line the user has added to is theirs: setup refuses and changes nothing.
+            let edited_line = match sh {
+                .Fish => "fish_add_path --global \"/opt/old\" \"/other/bin\""
+                .Zsh | .Bash => "export PATH=\"/opt/old:/other/bin:$$PATH\""
+            }
+            let edited = "# >>> prefaix init >>>\n$edited_line\n$init_line\n# <<< prefaix init <<<\n"
+            let _ = (try std.sys.write_text(rc_path, edited)).ok()
+            let edited_cmd = std.sys.Command {
+                program: bin.clone(),
+                args: ["setup", "--shell", sh.as_str(), "--yes"],
+                cwd: tmp.clone(),
+                env: .Some(off_path.clone()),
+                stdout: std.sys.Stream.Capture,
+                stderr: std.sys.Stream.Capture,
+                timeout_ns: 5_000_000_000,
+            }
+            assert (try std.sys.Process.run(edited_cmd)).is_err()
+            assert ((try std.sys.Fs.read_text(rc_path)).ok() ?? "") == edited
+
             let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
         }
     }
