@@ -74,6 +74,13 @@ def test_terminal_screen_basics_and_sgr() -> None:
     assert_eq(scr2.grid[0][4].ch, "a", "ascii after wide chars")
     assert_eq(scr2.visible_text(), "漢字a", "wide visible text")
 
+    # Alternate screen buffer resets cleanly on TerminalScreen.reset()
+    scr3 = rd.TerminalScreen(cols=20, rows=4)
+    scr3.feed(b"old-chapter\x1b[?1049hALT")
+    scr3.reset()
+    scr3.feed(b"new-chapter\x1b[?1049l")
+    assert "new-chapter" in scr3.visible_text() and "old-chapter" not in scr3.visible_text(), "alt screen cleared on reset"
+
     # DSR (\x1b[6n) and OSC 11 (\x1b]11;?\x07) replies
     scr.feed(b"\x1b[6n\x1b]11;?\x07")
     assert any(r.startswith(b"\x1b[") and r.endswith(b"R") for r in replies), "DSR reply sent"
@@ -83,6 +90,7 @@ def test_terminal_screen_basics_and_sgr() -> None:
 def test_asciinema_cast_writer() -> None:
     with tempfile.TemporaryDirectory(prefix="prefaix-cast-test-") as td:
         cast_path = os.path.join(td, "demo.cast")
+        raw_glyph = "⏺ ok\r\n".encode("utf-8")
         rd.write_asciinema_cast(
             cast_path,
             80,
@@ -90,11 +98,12 @@ def test_asciinema_cast_writer() -> None:
             [
                 (0.0, "chapter", b"Intro"),
                 (0.1, "clear", b""),
-                (0.25, "data", b"hello\r\n"),
+                (0.2, "data", raw_glyph[:2]),
+                (0.25, "data", raw_glyph[2:]),
             ],
         )
         lines = Path(cast_path).read_text(encoding="utf-8").splitlines()
-        assert_eq(len(lines), 3, "header + 2 output events")
+        assert_eq(len(lines), 3, "header + clear + joined split UTF-8 event")
         header = json.loads(lines[0])
         assert_eq(header["version"], 2, "asciinema v2")
         assert_eq(header["width"], 80, "cast width")
@@ -102,7 +111,7 @@ def test_asciinema_cast_writer() -> None:
         ev1 = json.loads(lines[1])
         ev2 = json.loads(lines[2])
         assert_eq(ev1[1], "o", "clear output event")
-        assert_eq(ev2, [0.25, "o", "hello\r\n"], "data event")
+        assert_eq(ev2, [0.25, "o", "⏺ ok\r\n"], "split UTF-8 data event decoded cleanly")
 
 
 def test_cli_smoke_against_binary() -> None:
@@ -143,7 +152,9 @@ def test_cli_smoke_against_binary() -> None:
         else:
             cmd.append("--no-video")
 
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        env_with_pi = os.environ.copy()
+        env_with_pi["PREFAIX_AGENT_BACKEND"] = "pi"
+        res = subprocess.run(cmd, env=env_with_pi, capture_output=True, text=True, timeout=60)
         if res.returncode != 0:
             raise AssertionError(f"record-demo.py quick suite failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
         assert "visual/PTY assertions passed" in res.stdout, f"unexpected stdout: {res.stdout!r}"
@@ -155,20 +166,23 @@ def test_cli_smoke_against_binary() -> None:
             png_bytes = Path(png_path).read_bytes()
             assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n"), "valid PNG filmstrip"
 
-        # Declarative custom scenario JSON file test (--no-video for speed)
+        # Declarative custom scenario JSON file test (2 turns with same needle + pause mark)
         scenario_path = os.path.join(td, "custom.json")
         Path(scenario_path).write_text(
             json.dumps(
                 {
                     "chapters": [
                         {
-                            "title": "Custom scenario",
+                            "title": "Custom multi-turn scenario",
                             "fresh_daemon": True,
                             "env": {"PREFAIX_FAKE_SCENARIO": "hello", "PREFAIX_FAKE_PACING_MS": "40"},
                             "steps": [
-                                {"action": "type_line", "text": ": hello", "char_delay_s": 0.01},
+                                {"action": "type_line", "text": ": first", "char_delay_s": 0.01},
                                 {"action": "wait_for_prompt", "needle": "Hello from the fake backend."},
-                                {"action": "assert", "contains": ["Hello from the fake backend."], "cursor_visible": True},
+                                {"action": "type_line", "text": ": second", "char_delay_s": 0.01},
+                                {"action": "wait_for_prompt", "needle": "Hello from the fake backend."},
+                                {"action": "assert", "contains": [": first", ": second", "Hello from the fake backend."], "cursor_visible": True},
+                                {"action": "pause", "seconds": 0.2},
                             ],
                         }
                     ]
@@ -178,12 +192,39 @@ def test_cli_smoke_against_binary() -> None:
         )
         res2 = subprocess.run(
             [sys.executable, str(SCRIPT), "--bin", str(prefaix_bin), "--scenario-file", scenario_path, "--no-video"],
+            env=env_with_pi,
             capture_output=True,
             text=True,
             timeout=45,
         )
         if res2.returncode != 0:
             raise AssertionError(f"custom scenario failed:\nSTDOUT:\n{res2.stdout}\nSTDERR:\n{res2.stderr}")
+
+        # Scenario attempting to override backend away from fake must be rejected.
+        bad_scenario = os.path.join(td, "bad-backend.json")
+        Path(bad_scenario).write_text(
+            json.dumps(
+                {
+                    "chapters": [
+                        {
+                            "title": "Forbidden live backend",
+                            "env": {"PREFAIX_AGENT_BACKEND": "pi"},
+                            "steps": [],
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        res3 = subprocess.run(
+            [sys.executable, str(SCRIPT), "--bin", str(prefaix_bin), "--scenario-file", bad_scenario, "--no-video"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert res3.returncode != 0 and "only permits fake backend" in res3.stderr, (
+            f"expected live backend override to fail cleanly, got rc={res3.returncode} stderr={res3.stderr!r}"
+        )
 
 
 def main() -> None:

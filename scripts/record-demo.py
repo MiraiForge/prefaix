@@ -177,7 +177,11 @@ class TerminalScreen:
         self.cy = 0
         self.style = DEFAULT_STYLE
         self.cursor_visible = True
+        self.autowrap = True
         self.pending_wrap = False
+        self.saved_state = (0, 0, DEFAULT_STYLE, False)
+        self._alt_saved = None
+        self._decoder.reset()
         self._state = "ground"
         self._buf = ""
 
@@ -829,6 +833,7 @@ class DemoRecorder:
         self._start_t = time.monotonic()
         self._clock_pause_accum = 0.0
         self._last_t = 0.0
+        self._submit_line_idx = -1
         self._master_fd: Optional[int] = None
         self._proc: Optional[subprocess.Popen] = None
         self._tmp_dir: Optional[str] = None
@@ -855,6 +860,7 @@ class DemoRecorder:
         self.timeline.append((t, "chapter", title.encode("utf-8")))
         if clear_screen:
             self.screen.reset()
+            self._submit_line_idx = -1
             self.timeline.append((t, "clear", b""))
 
     def capture_keyframe(self, label: str) -> None:
@@ -883,10 +889,11 @@ class DemoRecorder:
         wrapper = os.path.join(bin_dir, "prefaix")
         with open(wrapper, "w", encoding="utf-8") as fh:
             fh.write(f"#!/bin/sh\nexec '{self.prefaix_bin}' \"$@\"\n")
-        os.chmod(wrapper, 0o755)
+        os.chmod(wrapper, 0o700)
 
         env = os.environ.copy()
-        for k in ("NO_COLOR", "PREFAIX_PLAIN", "PREFAIX_CONVERSATION_ID", "PREFAIX_SHELL_ID", "PREFAIX_PLUGIN_LOADED"):
+        env.pop("NO_COLOR", None)
+        for k in [k for k in env if k.startswith("PREFAIX_")]:
             env.pop(k, None)
         env.update(
             {
@@ -898,12 +905,21 @@ class DemoRecorder:
                 "XDG_STATE_HOME": state_dir,
                 "XDG_CACHE_HOME": cache_dir,
                 "XDG_DATA_HOME": os.path.join(tmp, "data"),
+                "PREFAIX_AGENT_BACKEND": "fake",
                 "PREFAIX_BACKEND": "fake",
                 "PREFAIX_UI_OSC133": "off",
             }
         )
         if extra_env:
+            for bk in ("PREFAIX_AGENT_BACKEND", "PREFAIX_BACKEND"):
+                val = extra_env.get(bk)
+                if val is not None and val != "fake":
+                    raise ValueError(
+                        f"Offline recorder only permits fake backend; refusing {bk}={val!r}."
+                    )
             env.update(extra_env)
+        env["PREFAIX_AGENT_BACKEND"] = "fake"
+        env["PREFAIX_BACKEND"] = "fake"
         self._env_base = env
 
         args: list[str]
@@ -978,6 +994,7 @@ class DemoRecorder:
         self.timeline.append((t_now, "clear", b""))
         prompt_ansi = "\x1b[36m~/demo\x1b[0m \x1b[32m❯\x1b[0m ".encode("utf-8")
         self.screen.reset()
+        self._submit_line_idx = -1
         self.screen.feed(prompt_ansi)
         self.timeline.append((t_now, "data", prompt_ansi))
 
@@ -1053,6 +1070,7 @@ class DemoRecorder:
             if rem <= 0:
                 break
             self.pump(min(0.03, rem), record=True)
+        self.timeline.append((self._now(), "mark", b""))
 
     def type_text(self, text: str, char_delay_s: float = 0.038) -> None:
         for ch in text:
@@ -1066,6 +1084,7 @@ class DemoRecorder:
     def type_line(self, line: str, char_delay_s: float = 0.038) -> None:
         self.type_text(line, char_delay_s=char_delay_s)
         self.pause(0.18)
+        self._submit_line_idx = len(self.screen.scrollback) + self.screen.cy
         self._write_raw(b"\r")
 
     def wait_for(
@@ -1122,7 +1141,9 @@ class DemoRecorder:
                     if w in txt and w not in captured_live:
                         captured_live.add(w)
                         self.capture_keyframe(lbl)
-            lines = self.screen.visible_lines()
+            all_lines = self.screen.scrollback + self.screen.visible_lines()
+            start_idx = max(0, self._submit_line_idx + 1)
+            lines = all_lines[start_idx:]
             prompt_marker = PROMPT_PLAIN.strip()
             needle_row = -1
             for idx in range(len(lines) - 1, -1, -1):
@@ -1356,10 +1377,15 @@ def run_custom_scenario_file(rec: DemoRecorder, path: str) -> None:
         rec.set_chapter(chapter.get("title", ""), clear_screen=chapter.get("clear", True))
         if chapter.get("start_shell", True):
             ch_env = chapter.get("env", {})
-            default_fresh = any(k.startswith("PREFAIX_FAKE_") for k in ch_env)
+            has_fake_override = any(k.startswith("PREFAIX_FAKE_") for k in ch_env)
+            if has_fake_override and chapter.get("fresh_daemon") is False:
+                raise ValueError(
+                    "Chapter sets PREFAIX_FAKE_* overrides with fresh_daemon=false; "
+                    "set fresh_daemon=true (or omit it) so the daemon picks up the new fake settings."
+                )
             rec.start_shell(
                 extra_env=ch_env,
-                fresh_daemon=bool(chapter.get("fresh_daemon", default_fresh)),
+                fresh_daemon=bool(chapter.get("fresh_daemon", has_fake_override)),
             )
         for step in chapter.get("steps", []):
             action = step["action"]
@@ -1415,13 +1441,25 @@ def write_asciinema_cast(path: str, cols: int, rows: int, timeline: list[tuple[f
         "title": "Prefaix terminal demo",
         "env": {"TERM": "xterm-256color"},
     }
+    dec = codecs.getincrementaldecoder("utf-8")("replace")
+    last_t = 0.0
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(header) + "\n")
         for t, kind, payload in timeline:
+            last_t = t
             if kind == "clear":
+                tail = dec.decode(b"", final=True)
+                if tail:
+                    fh.write(json.dumps([round(t, 4), "o", tail]) + "\n")
+                dec.reset()
                 fh.write(json.dumps([round(t, 4), "o", "\x1b[2J\x1b[H"]) + "\n")
             elif kind == "data" and payload:
-                fh.write(json.dumps([round(t, 4), "o", payload.decode("utf-8", "replace")]) + "\n")
+                chunk = dec.decode(payload, final=False)
+                if chunk:
+                    fh.write(json.dumps([round(t, 4), "o", chunk]) + "\n")
+        tail = dec.decode(b"", final=True)
+        if tail:
+            fh.write(json.dumps([round(last_t, 4), "o", tail]) + "\n")
 
 
 def render_mp4(
@@ -1440,7 +1478,7 @@ def render_mp4(
 
     renderer = VideoFrameRenderer(cols=cols, rows=rows, font_size=font_size, shell_label=shell_label)
     screen = TerminalScreen(cols=cols, rows=rows)
-    total_dur = max(0.5, (timeline[-1][0] if timeline else 0.5) + 0.25)
+    total_dur = max(0.5, timeline[-1][0] if timeline else 0.5)
     total_frames = max(1, int(math.ceil(total_dur * fps)))
 
     cmd = [
@@ -1512,9 +1550,15 @@ def render_mp4(
             last_raw_bytes = img.tobytes()
             last_render_key = (False, cursor_on, prog_step, chapter)
 
-        proc.stdin.write(last_raw_bytes)
+        try:
+            proc.stdin.write(last_raw_bytes)
+        except BrokenPipeError:
+            break
 
-    proc.stdin.close()
+    try:
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
     err = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
     rc = proc.wait()
     if rc != 0:
