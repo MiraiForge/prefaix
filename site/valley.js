@@ -1,7 +1,9 @@
 // Brings the pixel landscape to life. Everything is drawn at the artwork's own size, so lights stay on its grid.
 // The CSS background is the same picture: without JS or motion, the scene is simply still.
 const valley = document.querySelector('.valley');
+const scenery = document.querySelector('#scenery');
 const still = window.matchMedia('(prefers-reduced-motion: reduce)');
+const PAUSED = 'prefaix-scenery-paused';
 
 const CROSSES = [[231, 27], [158, 38], [572, 41], [656, 57], [611, 72], [93, 73], [25, 94], [697, 131], [567, 135], [86, 142], [153, 149]];
 const STARS = [[592, 15], [425, 18], [196, 22], [327, 28], [45, 39], [32, 42], [30, 75], [648, 78], [681, 87], [663, 95]];
@@ -24,7 +26,11 @@ function animateValley(image) {
   if (!ctx || !base) return;
   base.drawImage(image, 0, 0);
 
+  const toggle = scenery.querySelector('button');
   let visible = false;
+  let paused = false;
+  // Storage can be blocked. The choice then lasts for this visit.
+  try { paused = localStorage.getItem(PAUSED) === 'true'; } catch {}
   let timer = 0;
   let frame = 0;
   let flight;
@@ -105,6 +111,8 @@ function animateValley(image) {
   function update() {
     clearTimeout(timer);
     cancelAnimationFrame(frame);
+    scenery.hidden = still.matches;
+    toggle.textContent = paused ? 'Play scenery' : 'Pause scenery';
     if (still.matches) canvas.remove();
     else {
       if (!canvas.isConnected) {
@@ -112,15 +120,20 @@ function animateValley(image) {
         ctx.drawImage(sky, 0, 0);
         valley.append(canvas);
       }
-      if (visible) schedule();
+      if (visible && !paused) schedule();
     }
   }
 
   new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; update(); }).observe(valley);
   still.addEventListener('change', update);
+  toggle.addEventListener('click', () => {
+    paused = !paused;
+    try { localStorage.setItem(PAUSED, String(paused)); } catch {}
+    update();
+  });
 }
 
-if (valley) {
+if (valley && scenery) {
   const image = new Image();
   image.addEventListener('load', () => animateValley(image));
   image.src = 'valley.png';

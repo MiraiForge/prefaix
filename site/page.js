@@ -90,12 +90,12 @@ function runDemo([next, ...rest]) {
 
 if (examples && replay && screen && current) {
   const choices = examples.querySelectorAll('button');
-  // One performance, the first time the terminal is properly in view.
+  // One performance, as soon as any of the terminal is in view: a waiting stage would look like an empty terminal.
   const firstView = new IntersectionObserver(([entry]) => {
-    if (entry.intersectionRatio < .35) return;
+    if (!entry.isIntersecting) return;
     firstView.disconnect();
     runDemo(opening);
-  }, { threshold: .35 });
+  });
   let opening = [];
 
   function playDemo() {
@@ -127,8 +127,9 @@ if (examples && replay && screen && current) {
       current.setAttribute('aria-hidden', 'true');
       current = target;
       current.removeAttribute('aria-hidden');
-      // The marker under the new choice starts where the old one was.
-      if (previous && !motion.matches) {
+      // The marker over the new choice starts where the old one was. Browsers that can't animate a pseudo-element would
+      // move the whole button instead, so they skip it.
+      if (previous && !motion.matches && 'pseudoElement' in KeyframeEffect.prototype) {
         const shift = previous.offsetLeft - choice.offsetLeft;
         const stretch = previous.offsetWidth / choice.offsetWidth;
         choice.animate([{ transform: `translateX(${shift}px) scaleX(${stretch})` }, { transform: 'none' }], {
