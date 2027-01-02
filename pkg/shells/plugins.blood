@@ -70,7 +70,8 @@ __prefaix_accept_line() {
     command prefaix classify -- "$line" </dev/null
     local classification=$?
     if (( classification == 1 )); then zle accept-line; return; fi
-    if (( classification != 0 )); then zle reset-prompt; return; fi
+    # After zle -I, zle redraws the prompt itself. reset-prompt would start too high and erase output.
+    if (( classification != 0 )); then return; fi
   fi
   local __prefaix_nonce="$PREFAIX_SHELL_ID-$((++__prefaix_sequence))-$RANDOM$RANDOM"
   local __prefaix_file="$__prefaix_runtime/shells/$PREFAIX_SHELL_ID/directives"
@@ -85,7 +86,11 @@ __prefaix_accept_line() {
   local code=$?
   __prefaix_osc "D;$code"
   __prefaix_directives
-  if [[ -n $BUFFER ]]; then zle reset-prompt; else zle accept-line; fi
+  # After zle -I, zle redraws the prompt itself. reset-prompt would start too high and erase output.
+  [[ -n $BUFFER ]] && return
+  # accept-line runs the prompt hooks. Draw this line without a prompt first, so no empty one is left behind.
+  () { local PROMPT='' RPROMPT=''; zle -R; }
+  zle accept-line
 }
 
 __prefaix_bind() {
@@ -406,9 +411,16 @@ __prefaix_dispatch() {
   __prefaix_in_turn=1
   history -s -- "$line"
   READLINE_LINE=''
-  printf '\n'
+  # Readline has cleared the line to run this. Put back what was typed.
+  local prompt=${PS1@P}
+  prompt=${prompt//[$'\001\002']/}
+  printf '%s%s\n' "${prompt##*$'\n'}" "$line"
   __prefaix_run "$line"
-  [[ -z $READLINE_LINE ]] || __prefaix_step2 edit
+  if [[ -n $READLINE_LINE ]]; then __prefaix_step2 edit
+  else
+    # accept-line runs the prompt hooks but leaves an empty prompt behind, for __prefaix_precmd to clear.
+    __prefaix_stale=1
+  fi
   __prefaix_in_turn=''
 }
 __prefaix_bind() {
@@ -436,6 +448,10 @@ __prefaix_precmd() {
     __prefaix_command=''
   fi
   __prefaix_at_prompt=1 __prefaix_continuation=''
+  if [[ -n ${__prefaix_stale-} ]]; then
+    printf '\e[A\r\e[J\n'
+    __prefaix_stale=''
+  fi
   prefaix_prompt_info >/dev/null
   return "$code"
 }

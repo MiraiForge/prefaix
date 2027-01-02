@@ -172,4 +172,19 @@ stamp_source_version "${_tmp}/src" "v0.1.0-beta.1"
 _stamped_line="$(grep '^pub const VERSION:' "${_tmp}/src/app/prefaix/main.blood")"
 assert_eq "$_stamped_line" 'pub const VERSION: str = "0.1.0-beta.1"' "stamp_source_version updates VERSION constant"
 
+# A binary that cannot start is refused, with the reason, and the existing install stays
+INSTALL_DIR="${_tmp}/bin"
+PLATFORM_OS="Other"
+printf '#!/bin/sh\necho 1.0.0\n' > "${_tmp}/runs"
+printf '#!/bin/sh\necho "libc.so.6: version GLIBC_2.34 not found" >&2\nexit 1\n' > "${_tmp}/old-glibc"
+printf '#!/bin/sh\necho "some other problem" >&2\nexit 1\n' > "${_tmp}/broken"
+install_binary "${_tmp}/runs" prebuilt
+for _case in "old-glibc:glibc 2.34 or newer" "broken:some other problem"; do
+  if _out="$( (install_binary "${_tmp}/${_case%%:*}" prebuilt) 2>&1 )"; then
+    fail "expected ${_case%%:*} to be refused"
+  fi
+  printf '%s\n' "$_out" | grep -q "${_case#*:}" || fail "expected the refusal to say: ${_case#*:}"
+  assert_eq "$("${INSTALL_DIR}/prefaix" --version)" "1.0.0" "existing install survives ${_case%%:*}"
+done
+
 printf 'ok: scripts/install.sh checks passed\n'

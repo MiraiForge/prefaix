@@ -121,6 +121,35 @@ guideline = "Review carefully."
     assert persona_spec(res.config, "review") is .Some(_)
     assert persona_spec(res.config, "ask") is .Some(_)
 
+    // Every override in docs/CONFIGURATION.md that takes a list, a name, or a persona.
+    let more: Map<str, str> = Map.new()
+    more.insert("PREFAIX_UI_FOOTER", "[\"tools\"]")
+    more.insert("PREFAIX_UI_WIDGETS", "info")
+    more.insert("PREFAIX_AGENT_PI_EXTRA_ARGS", "[\"--no-extensions\"]")
+    more.insert("PREFAIX_COMMANDS_SUGGEST_MODEL", "fake/fast")
+    more.insert("PREFAIX_PERSONAS_REVIEW_TOOLS", "[\"ls\"]")
+    more.insert("PREFAIX_PERSONAS_ASK_GUIDELINE", "Answer briefly.")
+    more.insert("PREFAIX_PERSONAS_NOBODY_TOOLS", "[\"bash\"]")
+    let over = resolve_config(toml_src, more, "/home/alice")
+    assert over.diagnostics.is_empty()
+    assert over.config.ui.footer == ["tools"]
+    assert over.config.ui.widgets == .Info
+    assert over.config.agent.pi.extra_args == ["--no-extensions"]
+    assert over.config.commands.suggest.model == .Some("fake/fast")
+    let .Some(review) = over.config.personas.get_cloned("review") else { assert false; return }
+    assert review.tools == .Some(["ls"])
+    assert review.guideline == .Some("Review carefully.")
+    let .Some(ask) = over.config.personas.get_cloned("ask") else { assert false; return }
+    assert ask.guideline == .Some("Answer briefly.")
+    assert over.config.personas.get_cloned("nobody") is .None
+
+    let wrong: Map<str, str> = Map.new()
+    wrong.insert("PREFAIX_UI_FOOTER", "[\"tokens\"]")
+    wrong.insert("PREFAIX_AGENT_PI_EXTRA_ARGS", "--no-extensions")
+    let rejected = resolve_config("", wrong, "/home/alice")
+    assert rejected.diagnostics.len() == 2
+    assert rejected.config.ui.footer.len() == 5
+
     let bad = resolve_config("[env]\npassthrough = \"allowlist\"\n", Map.new(), "/home/alice")
     assert bad.diagnostics.len() == 1
     assert bad.diagnostics[0].path == "env.allowlist"

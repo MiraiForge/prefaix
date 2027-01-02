@@ -111,6 +111,52 @@ test "e2e: zsh, fish, bash Esc abort restores tty" {
     }
 }
 
+test "e2e: zsh, fish, bash keep the typed prompt and the footer, and leave no empty prompt behind" {
+    provide {
+        pty.PtySys
+        std.os.Libc
+        std.sys.Clock.Live
+        std.sys.SystemEnv
+        std.sys.SystemFs
+        std.sys.SystemProcess
+        std.sys.Random.Live
+        std.sys.SystemStdio
+    } {
+        for sh in all_shells() {
+            if !shell_available(sh) { continue }
+            let s = ShellSession.spawn(sh, "hello", [("PREFAIX_FAKE_PROPOSAL", "echo drafted")])?
+            errdefer s.close()
+
+            // Enter follows once the shell has drawn the text, as it would for a person.
+            s.send(": hi")?
+            let _ = s.wait_for("__pfx : hi", 10_000)?
+            s.send("\r")?
+            // The blank line comes from the final prompt. Typing before it is drawn would be type-ahead.
+            let _ = s.wait_for("fake-fast\n\n__pfx", 15_000)?
+            s.send_line("echo next-command")?
+            let _ = s.wait_for("\nnext-command", 10_000)?
+            s.send(":s anything")?
+            let _ = s.wait_for("__pfx :s anything", 10_000)?
+            s.send("\r")?
+            let screen = s.wait_for("__pfx echo drafted", 15_000)?
+
+            let empty_prompts: u64 = 0
+            let footers: u64 = 0
+            for line in screen.lines() {
+                if line.trim() == "__pfx" { empty_prompts += 1 }
+                if line.starts_with("── ") { footers += 1 }
+            }
+            assert screen.contains("__pfx : hi")
+            assert screen.contains("__pfx :s anything")
+            assert empty_prompts == 0
+            assert footers == 2
+
+            s.cancel_line()?
+            s.close()
+        }
+    }
+}
+
 test "e2e: zsh, fish, bash :suggest stays editable and never auto-executes" {
     provide {
         pty.PtySys
@@ -404,13 +450,20 @@ test "e2e: zsh, fish, bash setup and uninstall round-trip" {
             let after_setup = (try std.sys.Fs.read_text(rc_path)).ok() ?? ""
             assert after_setup.contains("# >>> prefaix init >>>")
             assert after_setup.contains("# user header")
+            // No PATH entry has a prefaix here, so the block adds the binary's own directory.
+            let bin_dir = std.path.parent(bin)?
+            let path_line = match sh {
+                .Fish => "fish_add_path --global \"$bin_dir\""
+                .Zsh | .Bash => "export PATH=\"$bin_dir:$$PATH\""
+            }
+            assert after_setup.contains(path_line)
 
             // Uninstall with --yes preserves user header and removes managed block
             let un_cmd = std.sys.Command {
                 program: bin.clone(),
                 args: ["uninstall", "--shell", sh.as_str(), "--yes"],
                 cwd: tmp.clone(),
-                env: .Some(env_entries),
+                env: .Some(env_entries.clone()),
                 stdout: std.sys.Stream.Capture,
                 stderr: std.sys.Stream.Capture,
                 timeout_ns: 5_000_000_000,
@@ -418,8 +471,71 @@ test "e2e: zsh, fish, bash setup and uninstall round-trip" {
             let r2 = std.sys.Process.run(un_cmd)?
             assert r2.status == .Code { code: 0u8 }
             let after_un = (try std.sys.Fs.read_text(rc_path)).ok() ?? ""
-            assert !after_un.contains("# >>> prefaix init >>>")
-            assert after_un.contains("# user header")
+            assert after_un == "# user header\n"
+
+            // With prefaix already on PATH, the block stays a single init line.
+            let on_path: Vec<str> = env_entries.clone()
+            on_path.push("PATH=/usr/bin:$bin_dir")
+            let dry_cmd = std.sys.Command {
+                program: bin.clone(),
+                args: ["setup", "--shell", sh.as_str(), "--dry-run"],
+                cwd: tmp.clone(),
+                env: .Some(on_path),
+                stdout: std.sys.Stream.Capture,
+                stderr: std.sys.Stream.Capture,
+                timeout_ns: 5_000_000_000,
+            }
+            let r3 = std.sys.Process.run(dry_cmd)?
+            assert r3.status == .Code { code: 0u8 }
+            assert r3.stdout.contains("prefaix init")
+            assert !r3.stdout.contains(bin_dir)
+
+            // An older block without the PATH line is repaired in place. A file that can't run doesn't count as prefaix.
+            let init_line = match sh {
+                .Fish => "prefaix init fish | source"
+                .Zsh | .Bash => "eval \"$$(prefaix init ${sh.as_str()})\""
+            }
+            let old_block = "# >>> prefaix init >>>\n$init_line\n# <<< prefaix init <<<\n"
+            let _ = (try std.sys.write_text(rc_path, "# user header\n$old_block# user footer\n")).ok()
+            let _ = (try std.sys.write_text(std.path.join(tmp, "prefaix"), "not a program\n")).ok()
+            let off_path: Vec<str> = env_entries.clone()
+            off_path.push("PATH=/usr/bin:$tmp")
+            for expected in ["Installed prefaix", "already installed"] {
+                let repair_cmd = std.sys.Command {
+                    program: bin.clone(),
+                    args: ["setup", "--shell", sh.as_str(), "--yes"],
+                    cwd: tmp.clone(),
+                    env: .Some(off_path.clone()),
+                    stdout: std.sys.Stream.Capture,
+                    stderr: std.sys.Stream.Capture,
+                    timeout_ns: 5_000_000_000,
+                }
+                let r4 = std.sys.Process.run(repair_cmd)?
+                assert r4.status == .Code { code: 0u8 }
+                assert r4.stdout.contains(expected)
+                let repaired = (try std.sys.Fs.read_text(rc_path)).ok() ?? ""
+                assert repaired == "# user header\n# >>> prefaix init >>>\n$path_line\n$init_line\n# <<< prefaix init <<<\n# user footer\n"
+            }
+
+            // A PATH line the user has added to is theirs: setup refuses and changes nothing.
+            let edited_line = match sh {
+                .Fish => "fish_add_path --global \"/opt/old\" \"/other/bin\""
+                .Zsh | .Bash => "export PATH=\"/opt/old:/other/bin:$$PATH\""
+            }
+            let edited = "# >>> prefaix init >>>\n$edited_line\n$init_line\n# <<< prefaix init <<<\n"
+            let _ = (try std.sys.write_text(rc_path, edited)).ok()
+            let edited_cmd = std.sys.Command {
+                program: bin.clone(),
+                args: ["setup", "--shell", sh.as_str(), "--yes"],
+                cwd: tmp.clone(),
+                env: .Some(off_path.clone()),
+                stdout: std.sys.Stream.Capture,
+                stderr: std.sys.Stream.Capture,
+                timeout_ns: 5_000_000_000,
+            }
+            let refused: Option<std.sys.Output> = try std.sys.Process.run(edited_cmd)
+            assert refused is .None
+            assert ((try std.sys.Fs.read_text(rc_path)).ok() ?? "") == edited
 
             let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
         }
