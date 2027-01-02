@@ -6,11 +6,25 @@ pub struct Registry {
     pub runtime_dir: str
     pub fake_scenario: str
     pub fake_proposal: Option<str>
+    pub fake_pacing_ms: u64
     pub next_handle: u64
     pub fake_sessions: Map<u64, FakeSession>
     pub pi_handles: Map<u64, u64>
     pub pi_slots: Vec<Option<PiSession>>
     pub ulid_gen: prefaix.core.UlidGen
+}
+
+priv fn parse_fake_pacing(env: Map<str, str>, fallback: u64) -> u64 {
+    match env.get_view("PREFAIX_FAKE_PACING_MS") {
+        .Some(v) => {
+            let parsed: Option<u64> = try std.num.parse_u64(v.to_owned().trim())
+            match parsed {
+                .Some(ms) => if ms > 5_000 { 5_000 } else { ms }
+                .None => fallback
+            }
+        }
+        .None => fallback
+    }
 }
 
 pub fn Registry.from_config(
@@ -30,12 +44,14 @@ pub fn Registry.from_config(
     } else {
         .None
     }
+    let pacing = parse_fake_pacing(env, 0)
     Registry {
         backend: config.agent.backend,
         pi_config: config.agent.pi.clone(),
         runtime_dir: runtime_dir.clone(),
         fake_scenario: scenario,
         fake_proposal: proposal,
+        fake_pacing_ms: pacing,
         next_handle: 0,
         fake_sessions: Map.new(),
         pi_handles: Map.new(),
@@ -114,7 +130,23 @@ pub fn Registry.open(
     let id = r.next_handle
     match r.backend {
         .Fake => {
-            let _ = scenario_steps(r.fake_scenario)?
+            let eff_scenario = match options.env.get_view("PREFAIX_FAKE_SCENARIO") {
+                .Some(v) => {
+                    let s = v.to_owned().trim()
+                    if s.is_empty() { r.fake_scenario.clone() } else { s }
+                }
+                .None => r.fake_scenario.clone()
+            }
+            let eff_proposal: Option<str> = if eff_scenario == DEFAULT_SCENARIO {
+                match options.env.get_view("PREFAIX_FAKE_PROPOSAL") {
+                    .Some(v) => .Some(v.to_owned())
+                    .None => r.fake_proposal.clone()
+                }
+            } else {
+                .None
+            }
+            let eff_pacing = parse_fake_pacing(options.env, r.fake_pacing_ms)
+            let _ = scenario_steps(eff_scenario)?
             let sid = match options.resume {
                 .Some(nr) => match nr.session_id {
                     .Some(existing) => existing.clone()
@@ -128,7 +160,8 @@ pub fn Registry.open(
                     "pfx-$u"
                 }
             }
-            let s = FakeSession.new(sid, options, r.fake_scenario, r.fake_proposal)
+            let s = FakeSession.new(sid, options, eff_scenario, eff_proposal)
+            s.pacing_ms = eff_pacing
             r.fake_sessions.insert(id, move s)
         }
         .Pi => {
@@ -201,7 +234,7 @@ pub fn Registry.poll_events(
     now_ms: u64,
 ) -> Vec<prefaix.core.AgentEvent> needs { std.sys.Fs, std.sys.Process } {
     if r.fake_sessions.remove(h.id) is .Some(s) {
-        let evs = s.poll_events()
+        let evs = s.poll_events_at(now_ms)
         r.fake_sessions.insert(h.id, move s)
         return evs
     }

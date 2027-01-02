@@ -104,9 +104,6 @@ zvm_after_init_commands=(${zvm_after_init_commands:#__prefaix_bind} __prefaix_bi
 if [[ $__prefaix_rprompt == on && ${RPROMPT-} != *__prefaix_prompt_status* ]]; then
   setopt promptsubst
   RPROMPT='${__prefaix_prompt_status}'${RPROMPT:+" $RPROMPT"}
-elif [[ $__prefaix_rprompt == auto && -n ${RPROMPT-}${P9K_VERSION-}${STARSHIP_SHELL-} && -z ${__prefaix_prompt_hint-} ]]; then
-  print -u2 -- 'prefaix: keeping your right prompt; use prefaix_prompt_info in your theme.'
-  __prefaix_prompt_hint=1
 fi
 if (( $+functions[forge-accept-line] || $+functions[__forge_accept_line] )); then
   export PREFAIX_FORGE_CONFLICT=1

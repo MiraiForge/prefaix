@@ -848,6 +848,56 @@ recovery assertions passed. Earlier failed and interrupted attempts remain
 separate and do not count toward this result. Final performance, package,
 check, coverage, and regression logs are in `build/m3-validation`.
 
+## Repeatable PTY visual testing and video recording
+
+`scripts/record-demo.py` provides an automated, repeatable headless PTY test
+runner and video recorder that exercises the compiled `./build/prefaix` binary
+inside a real interactive shell (`zsh`, `fish`, or `bash`) against `FakeAgent`
+with deterministic step pacing (`PREFAIX_FAKE_PACING_MS`) — **zero paid model
+requests**, zero GUI/browser dependencies, and zero manual screen-recording
+steps.
+
+Every run drives the real shell over a Unix PTY, feeds output through a
+built-in ANSI/VT100 terminal emulator, asserts both live in-flight states
+(spinner frames, live tool previews, thinking snippets, in-place `Select`
+dialog cursor movement) and settled screen invariants (rendered Markdown,
+right-aligned tool completion rows, footer metadata, Esc abort, restored cursor
+visibility), and optionally renders:
+
+- **MP4 video** (`--out`, H.264 `yuv420p` + `faststart` via `ffmpeg`)
+- **Animated GIF** (`--gif`, 2-pass palette via `ffmpeg`)
+- **Asciinema v2 `.cast`** (`--cast`)
+- **Keyframe contact-sheet PNG** (`--filmstrip`, 2-column visual overview)
+
+Common invocations (after `blood build --release prefaix.main -o build/prefaix`):
+
+```sh
+# Full 5-chapter UX showcase (assertions + MP4 + GIF + .cast + keyframe sheet):
+python3 scripts/record-demo.py \
+  --suite ux-showcase \
+  --out build/demos/prefaix-ux-showcase.mp4 \
+  --gif build/demos/prefaix-ux-showcase.gif \
+  --cast build/demos/prefaix-ux-showcase.cast \
+  --filmstrip build/demos/prefaix-ux-showcase-frames.png
+
+# Fast 1-chapter visual smoke (~4s) on zsh, fish, or bash:
+python3 scripts/record-demo.py --suite quick --shell zsh --no-video
+python3 scripts/record-demo.py --suite quick --shell fish --no-video
+python3 scripts/record-demo.py --suite quick --shell bash --no-video
+
+# Custom declarative JSON scenario (for new UX features or bug reproductions):
+python3 scripts/record-demo.py \
+  --scenario-file path/to/scenario.json \
+  --out build/demos/custom.mp4 \
+  --filmstrip build/demos/custom-frames.png
+```
+
+`scripts/test-record-demo.py` validates the VT100 emulator, asciinema `.cast`
+writer, live `--suite quick` PTY smoke, and declarative `--scenario-file`
+execution (and verifies MP4/PNG output whenever `ffmpeg` and Pillow are
+installed). Generated recordings under `build/demos/` are gitignored and can be
+attached directly to GitHub PR Artifacts with `gh pr-artifact publish --name visual-proof --attach build/demos/prefaix-ux-showcase.mp4`.
+
 ## Evidence that automation cannot replace
 
 The roadmap separately requires Allan's README-only fresh-machine walkthrough,
