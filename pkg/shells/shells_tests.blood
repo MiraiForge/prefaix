@@ -88,6 +88,7 @@ test "init_shell generates zsh, fish, and bash scripts" {
     assert z.contains("__prefaix_runtime='/home/alice/.local/state/prefaix/run'")
     assert z.contains("prefaix-accept-line")
     assert z.contains("zle -I\n  BUFFER=''")
+    assert !z.contains("keeping your right prompt")
     let f = init_shell(.Fish, cfg, paths)?
     assert f.contains("set -g __prefaix_runtime")
     assert f.contains("__prefaix_accept_line")
