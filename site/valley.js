@@ -35,7 +35,10 @@ function animateValley(image) {
   let frame = 0;
   let flight;
   let painted = true;
-  let nextFlight = performance.now() + 7000;
+  let nextFlight = 7000;
+  // The scene's own clock, in milliseconds. It stands still while nothing is drawn, so a pause resumes where it stopped.
+  let clock = 0;
+  let drawn = 0;
 
   // A light dims by blending the artwork right beside it over the top.
   function cover(x, y, from, alpha, width = 1, height = 1) {
@@ -78,7 +81,9 @@ function animateValley(image) {
 
   function draw() {
     const now = performance.now();
-    const seconds = now / 1000;
+    clock += Math.min(now - drawn, 200);
+    drawn = now;
+    const seconds = clock / 1000;
     ctx.globalAlpha = 1;
     ctx.drawImage(sky, 0, 0);
     CROSSES.forEach(([x, y], i) => {
@@ -101,7 +106,7 @@ function animateValley(image) {
     ctx.fillStyle = '#0a1115';
     ctx.fillRect(54, 191, 40, 11);
     cover(91, 157, 2, 1 - pulse(seconds, 0, 3));
-    drawMeteor(now);
+    drawMeteor(clock);
     schedule();
   }
 
