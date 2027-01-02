@@ -52,9 +52,11 @@ The installer downloads the latest SHA-256-verified stable/beta release binary
 rolling `canary` nightlies unless explicitly requested. On platforms without a
 prebuilt archive (or if no versioned release exists yet), it falls back to
 building from source (bootstrapping a temporary SHA-256-verified Blood `0.0.26`
-toolchain if needed; requires `clang` and `git`). On Windows, Prefaix runs
-inside WSL (zsh, fish, or bash); `install.ps1` detects your WSL distribution
-and delegates installation there.
+toolchain if needed; requires `clang` and `git`). The prebuilt Linux binaries
+need glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35, or later); musl
+distributions such as Alpine are not supported yet. On Windows, Prefaix runs
+inside WSL (zsh, fish, or bash); `install.ps1` detects your WSL distribution and
+delegates installation there.
 
 Optional flags and environment overrides:
 
@@ -122,8 +124,9 @@ Add **one** line to your shell's rc file, then open a new shell:
 | bash | `~/.bashrc` | `eval "$(prefaix init bash)"` |
 
 Or run `prefaix setup --shell zsh` (also `fish` / `bash`). It previews the rc
-change, asks before writing, and saves a backup. `--dry-run` only previews;
-`--yes` applies without a prompt. Repeating setup is safe.
+change, asks before writing, and saves a backup. If no `PATH` entry has
+`prefaix`, the block also adds the directory it is installed in. `--dry-run`
+only previews; `--yes` applies without a prompt. Repeating setup is safe.
 `prefaix uninstall --shell zsh` removes its managed block while retaining other
 settings, conversations, and pi.
 

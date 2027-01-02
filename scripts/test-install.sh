@@ -172,4 +172,15 @@ stamp_source_version "${_tmp}/src" "v0.1.0-beta.1"
 _stamped_line="$(grep '^pub const VERSION:' "${_tmp}/src/app/prefaix/main.blood")"
 assert_eq "$_stamped_line" 'pub const VERSION: str = "0.1.0-beta.1"' "stamp_source_version updates VERSION constant"
 
+# A binary that cannot start is refused before it replaces anything
+PLATFORM_OS="Linux"
+printf '#!/bin/sh\nexit 0\n' > "${_tmp}/runs"
+printf '#!/nonexistent/loader\n' > "${_tmp}/broken"
+check_binary_runs "${_tmp}/runs" || fail "expected a working binary to be accepted"
+if _out="$( (check_binary_runs "${_tmp}/broken") 2>&1 )"; then
+  fail "expected a binary that cannot start to be refused"
+fi
+printf '%s\n' "$_out" | grep -q 'glibc' || fail "expected the refusal to name glibc"
+printf '%s\n' "$_out" | grep -q 'Nothing was installed' || fail "expected the refusal to say nothing was installed"
+
 printf 'ok: scripts/install.sh checks passed\n'

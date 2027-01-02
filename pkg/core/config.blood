@@ -497,6 +497,15 @@ priv fn is_footer_field(s: str) -> bool {
     }
 }
 
+priv fn footer_problem(xs: Vec<str>) -> Option<str> {
+    for i in 0..xs.len() {
+        if !is_footer_field(xs[i]) {
+            return .Some("item ${i + 1} must be one of (time, tools, cost, context, model), got \"${xs[i]}\"")
+        }
+    }
+    .None
+}
+
 priv fn parse_string_list_toml(v: toml.Value, path: str, mut diags: Vec<ConfigDiagnostic>) -> Option<Vec<str>> {
     match v {
         .Array { items } => {
@@ -741,15 +750,9 @@ priv fn apply_ui_toml(val: toml.Value, mut ui: UiConfig, mut diags: Vec<ConfigDi
             }
             "footer" => {
                 if parse_string_list_toml(e.value, "ui.footer", mut diags) is .Some(xs) {
-                    let ok = for i in 0..xs.len() {
-                        if !is_footer_field(xs[i]) {
-                            add_file_diag(mut diags, "ui.footer", "item ${i + 1} must be one of (time, tools, cost, context, model), got \"${xs[i]}\"")
-                            break false
-                        }
+                    if footer_problem(xs) is .Some(msg) {
+                        add_file_diag(mut diags, "ui.footer", msg)
                     } else {
-                        true
-                    }
-                    if ok {
                         ui.footer = xs
                         from_file.push("ui.footer")
                     }
@@ -1031,6 +1034,53 @@ priv fn env_opt(env: Map<str, str>, primary: str, alias: Option<str>) -> Option<
     .None
 }
 
+/// Reads a list override: blank means empty, anything else must be a JSON array of strings.
+priv fn env_str_list(env: Map<str, str>, name: str, path: str, mut diags: Vec<ConfigDiagnostic>) -> Option<Vec<str>> {
+    let .Some(v) = env.get_view(name) else { return .None }
+    let raw = v.to_owned()
+    if raw.trim().is_empty() { return .Some([]) }
+    let parsed = parse_json_str_list(raw)
+    if parsed is .None {
+        add_env_diag(mut diags, path, name, "expected a JSON array of strings, got \"$raw\"")
+    }
+    parsed
+}
+
+/// The environment form of a persona name: upper case, with every other character as an underscore.
+priv fn persona_env_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(name) {
+        if b >= 97u8 && b <= 122u8 { out.push_byte(b - 32u8) }
+        else if (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) { out.push_byte(b) }
+        else { out.push_byte(95u8) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Overrides can alter a configured persona but never introduce one.
+priv fn apply_persona_env(
+    env: Map<str, str>,
+    mut personas: Map<str, PersonaEntry>,
+    mut diags: Vec<ConfigDiagnostic>,
+    mut applied: Vec<AppliedOverride>,
+) {
+    let names: Vec<str> = []
+    for k in personas.keys_view() { names.push(k.clone()) }
+    for name in names {
+        let prefix = "PREFAIX_PERSONAS_${persona_env_name(name)}"
+        let .Some(entry) = personas.get_cloned(name) else { continue }
+        if env_str_list(env, "${prefix}_TOOLS", "personas.$name.tools", mut diags) is .Some(xs) {
+            entry.tools = .Some(xs)
+            applied.push(AppliedOverride { env: "${prefix}_TOOLS", path: "personas.$name.tools" })
+        }
+        if env_opt(env, "${prefix}_GUIDELINE", .None) is .Some((env_name, raw)) {
+            entry.guideline = if raw.is_empty() { .None } else { .Some(raw) }
+            applied.push(AppliedOverride { env: env_name, path: "personas.$name.guideline" })
+        }
+        personas.insert(name.clone(), move entry)
+    }
+}
+
 priv fn parse_u64_opt(s: str) -> Option<u64> {
     let v: Option<u64> = try std.num.parse_u64(s)
     v
@@ -1056,6 +1106,10 @@ priv fn apply_env_overrides(
     if env_opt(env, "PREFAIX_AGENT_PI_MODEL", .None) is .Some((name, raw)) {
         cfg.agent.pi.model = if raw.is_empty() { .None } else { .Some(raw) }
         applied.push(AppliedOverride { env: name, path: "agent.pi.model" })
+    }
+    if env_str_list(env, "PREFAIX_AGENT_PI_EXTRA_ARGS", "agent.pi.extra_args", mut diags) is .Some(xs) {
+        cfg.agent.pi.extra_args = xs
+        applied.push(AppliedOverride { env: "PREFAIX_AGENT_PI_EXTRA_ARGS", path: "agent.pi.extra_args" })
     }
     if env_opt(env, "PREFAIX_AGENT_PI_THINKING", .None) is .Some((name, raw)) {
         cfg.agent.pi.thinking = if raw.is_empty() { .None } else { .Some(raw) }
@@ -1118,6 +1172,21 @@ priv fn apply_env_overrides(
             "summary" => { cfg.ui.thinking = .Summary; applied.push(AppliedOverride { env: name, path: "ui.thinking" }) }
             "stream" => { cfg.ui.thinking = .Stream; applied.push(AppliedOverride { env: name, path: "ui.thinking" }) }
             _ => add_env_diag(mut diags, "ui.thinking", name, "must be one of (hidden, summary, stream), got \"$raw\"")
+        }
+    }
+    if env_str_list(env, "PREFAIX_UI_FOOTER", "ui.footer", mut diags) is .Some(xs) {
+        if footer_problem(xs) is .Some(msg) {
+            add_env_diag(mut diags, "ui.footer", "PREFAIX_UI_FOOTER", msg)
+        } else {
+            cfg.ui.footer = xs
+            applied.push(AppliedOverride { env: "PREFAIX_UI_FOOTER", path: "ui.footer" })
+        }
+    }
+    if env_opt(env, "PREFAIX_UI_WIDGETS", .None) is .Some((name, raw)) {
+        match raw {
+            "ignore" => { cfg.ui.widgets = .Ignore; applied.push(AppliedOverride { env: name, path: "ui.widgets" }) }
+            "info" => { cfg.ui.widgets = .Info; applied.push(AppliedOverride { env: name, path: "ui.widgets" }) }
+            _ => add_env_diag(mut diags, "ui.widgets", name, "must be one of (ignore, info), got \"$raw\"")
         }
     }
     if env_opt(env, "PREFAIX_UI_RPROMPT", .None) is .Some((name, raw)) {
@@ -1224,6 +1293,11 @@ priv fn apply_env_overrides(
             cfg.grammar.passthrough = raw
             applied.push(AppliedOverride { env: name, path: "grammar.passthrough" })
         }
+    }
+    apply_persona_env(env, mut cfg.personas, mut diags, mut applied)
+    if env_opt(env, "PREFAIX_COMMANDS_SUGGEST_MODEL", .None) is .Some((name, raw)) {
+        cfg.commands.suggest.model = if raw.is_empty() { .None } else { .Some(raw) }
+        applied.push(AppliedOverride { env: name, path: "commands.suggest.model" })
     }
     if env_opt(env, "PREFAIX_COMMANDS_COMMIT_MAX_DIFF_BYTES", .None) is .Some((name, raw)) {
         match parse_u64_opt(raw.trim()) {

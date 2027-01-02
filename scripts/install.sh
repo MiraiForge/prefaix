@@ -578,6 +578,22 @@ install_binary() {
   STAGE_BIN=""
 }
 
+# A verified download can still be unable to start here: the Linux builds need
+# glibc 2.34 or newer. Find out before replacing a working install.
+check_binary_runs() {
+  chmod 0755 "$1"
+  if "$1" --version >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ "$PLATFORM_OS" = "Linux" ]; then
+    if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+      die "The prebuilt prefaix binary cannot run on this system. It needs glibc, and this distribution uses musl (Alpine and similar are not supported yet). Nothing was installed."
+    fi
+    die "The prebuilt prefaix binary cannot run on this system. It needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35, or later). Nothing was installed."
+  fi
+  die "The prebuilt prefaix binary cannot run on this system. Nothing was installed."
+}
+
 install_from_release() {
   _tag="$1"
   _strict="$2"
@@ -616,6 +632,7 @@ install_from_release() {
     die "Release archive ${_archive} did not contain a prefaix binary."
   fi
 
+  check_binary_runs "${TMP_DIR}/extract/prefaix"
   install_binary "${TMP_DIR}/extract/prefaix"
   INSTALLED_SOURCE="release ${_tag}"
   return 0
@@ -825,13 +842,13 @@ maybe_run_setup() {
   _bin="${INSTALL_DIR}/prefaix"
   if is_truthy "$AUTO_YES"; then
     info "Running prefaix setup --yes..."
-    PATH="${INSTALL_DIR}:${PATH}" "$_bin" setup --yes
+    "$_bin" setup --yes
   elif [ -t 0 ]; then
     info "Running prefaix setup..."
-    PATH="${INSTALL_DIR}:${PATH}" "$_bin" setup
+    "$_bin" setup
   elif [ -r /dev/tty ]; then
     info "Running prefaix setup..."
-    PATH="${INSTALL_DIR}:${PATH}" "$_bin" setup </dev/tty
+    "$_bin" setup </dev/tty
   else
     warn "No interactive TTY available for --setup; run \`${_bin} setup\` (or pass --yes)."
   fi
